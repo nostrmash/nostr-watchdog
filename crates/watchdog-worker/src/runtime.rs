@@ -361,7 +361,13 @@ async fn run_operational_cycle(
     started: i64,
 ) {
     let http = WorkerHttp;
-    let health_deadline = started + 12_000;
+    // Allow room for Blossom readiness and liveness without shortening later checks.
+    let health_budget_ms = if get("ENABLE_SFS_BLOSSOM") == "true" {
+        18_000
+    } else {
+        12_000
+    };
+    let health_deadline = started + health_budget_ms;
     notifier.deadline_ms.set(health_deadline);
     if let Err(error) = run_check_cycle(
         store,
@@ -377,7 +383,7 @@ async fn run_operational_cycle(
     {
         console_log!("monitoring cycle failed: {error}");
     }
-    let message_deadline = started + 17_000;
+    let message_deadline = health_deadline + 5_000;
     notifier.deadline_ms.set(message_deadline);
     for (destination, critical, other) in [
         ("telegram", 2_usize, 1_usize),
@@ -405,7 +411,7 @@ async fn run_operational_cycle(
             console_log!("dispatch failed: {error}");
         }
     }
-    let push_deadline = started + 20_000;
+    let push_deadline = message_deadline + 3_000;
     notifier.deadline_ms.set(push_deadline);
     if let Err(error) = dispatch_transport(
         store,

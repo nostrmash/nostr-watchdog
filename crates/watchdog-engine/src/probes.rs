@@ -6,9 +6,10 @@ use watchdog_core::classify::{
     classify_alby, classify_btcpay, parse_alarms, parse_alby_info, parse_node_ready,
     parse_server_info, parse_synchronized,
 };
+use watchdog_core::clock::system_unix_ms;
 use watchdog_core::domain::{
-    misconfigured, network_failure, unknown_result, CheckResult, HttpCheckSpec, MonitorDefinition,
-    MonitorStatus,
+    check_result, misconfigured, network_failure, unknown_result, CheckResult, HttpCheckSpec,
+    MonitorDefinition, MonitorStatus,
 };
 use watchdog_core::heartbeat::{evaluate_heartbeat, HeartbeatRow};
 use watchdog_core::http_judge::{judge_http, HttpObservation};
@@ -43,17 +44,33 @@ pub struct ProbeResponse {
     pub too_large: bool,
 }
 
-pub async fn probe_monitor<H: HttpClient>(
+const BLOSSOM_MONITOR_ID: &str = "sfs-blossom";
+const BLOSSOM_READY_TIMEOUT_MS: i64 = 10_000;
+const BLOSSOM_HEALTH_TIMEOUT_MS: i64 = 1_000;
+
+#[derive(Clone, Copy)]
+struct ReadinessTiming {
+    timeout_ms: i64,
+    deadline_ms: Option<i64>,
+}
+
+pub(crate) struct ProbeBudget {
+    pub default_timeout_ms: i64,
+    pub cycle_remaining_ms: i64,
+}
+
+pub(crate) async fn probe_monitor<H: HttpClient>(
     monitor: &MonitorDefinition,
     get: &impl Fn(&str) -> String,
     private_network: bool,
-    timeout_ms: i64,
+    budget: ProbeBudget,
     now: i64,
     stale_seconds: i64,
     progress_seconds: i64,
     heartbeat: Option<&HeartbeatStored>,
     http: &H,
 ) -> CheckResult {
+    let timeout_ms = budget.default_timeout_ms;
     match monitor.kind {
         watchdog_core::CheckKind::HttpJson => {
             let Some(spec) = &monitor.http else {
@@ -68,7 +85,8 @@ pub async fn probe_monitor<H: HttpClient>(
                 spec,
                 &get(spec.url_var),
                 private_network,
-                timeout_ms,
+                budget,
+                monitor.id == BLOSSOM_MONITOR_ID,
                 &get,
                 http,
             )
@@ -118,7 +136,8 @@ async fn run_http<H: HttpClient>(
     spec: &HttpCheckSpec,
     url: &str,
     private_network: bool,
-    timeout_ms: i64,
+    budget: ProbeBudget,
+    blossom: bool,
     get: &impl Fn(&str) -> String,
     http: &H,
 ) -> CheckResult {
@@ -145,19 +164,112 @@ async fn run_http<H: HttpClient>(
         );
     }
     let bearer = spec.bearer_secret.map(get).unwrap_or_default();
-    fetch_checked(spec, target, private_network, timeout_ms, &bearer, http, 0).await
+    if !blossom {
+        return fetch_checked(
+            spec,
+            target,
+            private_network,
+            ReadinessTiming {
+                timeout_ms: budget.default_timeout_ms,
+                deadline_ms: None,
+            },
+            &bearer,
+            http,
+            0,
+        )
+        .await;
+    }
+
+    let available_ms = budget.cycle_remaining_ms;
+    let timeout_ms = (available_ms - BLOSSOM_HEALTH_TIMEOUT_MS).min(BLOSSOM_READY_TIMEOUT_MS);
+    if timeout_ms <= 0 {
+        return unknown_result(
+            "The check cycle ran out of time for Blossom readiness.",
+            "budget",
+            None,
+        );
+    }
+    let started = system_unix_ms();
+    let mut result = fetch_checked(
+        spec,
+        target.clone(),
+        private_network,
+        ReadinessTiming {
+            timeout_ms,
+            deadline_ms: Some(started + timeout_ms),
+        },
+        &bearer,
+        http,
+        0,
+    )
+    .await;
+    if matches!(
+        result.status,
+        MonitorStatus::Healthy | MonitorStatus::Misconfigured
+    ) {
+        return result;
+    }
+    let timed_out = result.error_class.as_deref() == Some("timeout");
+    if timed_out && timeout_ms < BLOSSOM_READY_TIMEOUT_MS {
+        result = unknown_result(
+            "The check cycle ended before Blossom's full readiness timeout.",
+            "budget",
+            result.latency_ms,
+        );
+    } else if timed_out {
+        result.summary = "Blossom readiness timed out after 10 seconds.".to_string();
+    }
+    let health_timeout_ms =
+        (started + available_ms - system_unix_ms()).min(BLOSSOM_HEALTH_TIMEOUT_MS);
+    if health_timeout_ms > 0 {
+        let mut health_url = target;
+        health_url.set_path("/health");
+        health_url.set_query(None);
+        health_url.set_fragment(None);
+        let healthy = http
+            .send(ProbeRequest {
+                method: "GET",
+                url: health_url.to_string(),
+                headers: HashMap::from([
+                    ("accept".to_string(), "text/plain".to_string()),
+                    ("cache-control".to_string(), "no-cache".to_string()),
+                ]),
+                timeout: Duration::from_millis(health_timeout_ms as u64),
+                max_bytes: 64,
+                allow_private: private_network,
+            })
+            .await
+            .is_ok_and(|response| {
+                response.status == 200
+                    && !response.too_large
+                    && String::from_utf8_lossy(&response.body).trim() == "OK"
+            });
+        let liveness = if healthy {
+            "Blossom is responding."
+        } else {
+            "Blossom liveness could not be confirmed."
+        };
+        result.summary = format!("{} {liveness}", result.summary);
+    }
+    result
 }
 
 async fn fetch_checked<H: HttpClient>(
     spec: &HttpCheckSpec,
     target: url::Url,
     private_network: bool,
-    timeout_ms: i64,
+    timing: ReadinessTiming,
     bearer: &str,
     http: &H,
     hop: u8,
 ) -> CheckResult {
-    let started = watchdog_core::clock::system_unix_ms();
+    let started = system_unix_ms();
+    let remaining_ms = timing
+        .deadline_ms
+        .map_or(timing.timeout_ms, |deadline| deadline - started);
+    if remaining_ms <= 0 {
+        return network_failure("probe_timeout", "", timing.timeout_ms);
+    }
     let mut headers = HashMap::from([
         ("accept".to_string(), "application/json".to_string()),
         ("cache-control".to_string(), "no-cache".to_string()),
@@ -170,7 +282,7 @@ async fn fetch_checked<H: HttpClient>(
             method: "GET",
             url: target.to_string(),
             headers,
-            timeout: Duration::from_millis(timeout_ms as u64),
+            timeout: Duration::from_millis(remaining_ms as u64),
             max_bytes: spec.max_bytes,
             allow_private: private_network,
         })
@@ -228,12 +340,15 @@ async fn fetch_checked<H: HttpClient>(
             spec,
             next,
             private_network,
-            timeout_ms,
+            timing,
             bearer,
             http,
             hop + 1,
         ))
         .await;
+    }
+    if timing.deadline_ms.is_some() && response.status == 503 {
+        return blossom_unavailable(&response, latency);
     }
     if response.too_large {
         return judge_http(
@@ -265,6 +380,57 @@ async fn fetch_checked<H: HttpClient>(
             not_json,
             latency_ms: latency,
         },
+    )
+}
+
+fn blossom_unavailable(response: &ProbeResponse, latency: i64) -> CheckResult {
+    let mut failures = Vec::new();
+    if let Ok(body) = parse_body(response) {
+        let checks = &body["checks"];
+        let failed = |name| {
+            body["failedChecks"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(name)))
+        };
+        if failed("db") || checks["db"].as_bool() == Some(false) {
+            failures.push("database");
+        }
+        if failed("storage") || checks["storage"].as_bool() == Some(false) {
+            failures.push(match checks["storageError"].as_str() {
+                Some("timeout") => "R2 storage timed out",
+                Some("access_denied") => "R2 storage access denied",
+                Some("network") => "R2 storage network error",
+                _ => "R2 storage unavailable",
+            });
+        }
+        if failed("policy") || checks["policy"].as_str() == Some("unavailable") {
+            failures.push(if checks["policyError"].as_str() == Some("timeout") {
+                "upload policy timed out"
+            } else {
+                "upload policy unavailable"
+            });
+        }
+        if failed("pending_commits") {
+            failures.push("pending commit backlog");
+        }
+        if failed("dead_letter_commits") {
+            failures.push("dead-letter commit backlog");
+        }
+    }
+    let summary = if failures.is_empty() {
+        "Blossom readiness returned HTTP 503.".to_string()
+    } else {
+        format!(
+            "Blossom readiness returned HTTP 503 ({}).",
+            failures.join(", ")
+        )
+    };
+    check_result(
+        MonitorStatus::Down,
+        Some("http_status"),
+        summary,
+        Some(latency),
+        None,
     )
 }
 
@@ -642,5 +808,113 @@ fn vendor_error(error: &str, latency_ms: i64) -> CheckResult {
         )
     } else {
         network_failure(error, "", latency_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use watchdog_core::catalog::monitor_by_id;
+
+    struct ScriptedHttp {
+        responses: RefCell<VecDeque<Result<ProbeResponse, String>>>,
+        requests: RefCell<Vec<ProbeRequest>>,
+    }
+
+    impl HttpClient for ScriptedHttp {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            self.requests.borrow_mut().push(request);
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected HTTP request")
+        }
+    }
+
+    fn response(status: u16, body: &str) -> Result<ProbeResponse, String> {
+        Ok(ProbeResponse {
+            status,
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+            too_large: false,
+        })
+    }
+
+    async fn blossom(
+        responses: impl IntoIterator<Item = Result<ProbeResponse, String>>,
+        cycle_remaining_ms: i64,
+    ) -> (CheckResult, Vec<ProbeRequest>) {
+        let http = ScriptedHttp {
+            responses: RefCell::new(responses.into_iter().collect()),
+            requests: RefCell::new(Vec::new()),
+        };
+        let monitor = monitor_by_id(BLOSSOM_MONITOR_ID).unwrap();
+        let get = |_: &str| "https://blossom.example.com/ready?source=watchdog".to_string();
+        let result = probe_monitor(
+            &monitor,
+            &get,
+            false,
+            ProbeBudget {
+                default_timeout_ms: 5_000,
+                cycle_remaining_ms,
+            },
+            0,
+            0,
+            0,
+            None,
+            &http,
+        )
+        .await;
+        assert!(http.responses.borrow().is_empty());
+        (result, http.requests.into_inner())
+    }
+
+    #[tokio::test]
+    async fn blossom_uses_a_longer_ready_timeout_and_checks_liveness_on_failure() {
+        let (result, requests) =
+            blossom([Err("probe_timeout".into()), response(200, "OK")], 13_000).await;
+        assert_eq!(result.status, MonitorStatus::Down);
+        assert_eq!(result.error_class.as_deref(), Some("timeout"));
+        assert_eq!(
+            result.summary,
+            "Blossom readiness timed out after 10 seconds. Blossom is responding."
+        );
+        assert!(requests[0].timeout.as_millis() > 5_000);
+        assert!(requests[0].timeout.as_millis() <= 10_000);
+        assert_eq!(requests[1].url, "https://blossom.example.com/health");
+        assert!(requests[1].timeout.as_millis() <= 1_000);
+        assert!(!requests[1].headers.contains_key("authorization"));
+    }
+
+    #[tokio::test]
+    async fn blossom_reports_allowlisted_dependencies_and_requires_a_real_liveness_response() {
+        let (result, _) = blossom([
+            response(503, r#"{"status":"not_ready","checks":{"storage":false,"storageError":"access_denied","policy":"unavailable","policyError":"timeout"},"failedChecks":["pending_commits","sensitive response text"]}"#),
+            response(200, "proxy error page"),
+        ], 13_000).await;
+        assert_eq!(result.status, MonitorStatus::Down);
+        assert!(result
+            .summary
+            .contains("R2 storage access denied, upload policy timed out, pending commit backlog"));
+        assert!(result.summary.contains("liveness could not be confirmed"));
+        assert!(!result.summary.contains("sensitive response text"));
+    }
+
+    #[tokio::test]
+    async fn blossom_distinguishes_a_short_check_cycle_from_a_full_timeout() {
+        let (result, requests) =
+            blossom([Err("probe_timeout".into()), response(200, "OK")], 7_000).await;
+        assert_eq!(result.status, MonitorStatus::Unknown);
+        assert_eq!(result.error_class.as_deref(), Some("budget"));
+        assert!(requests[0].timeout.as_millis() <= 6_000);
+    }
+
+    #[tokio::test]
+    async fn blossom_skips_liveness_after_a_successful_readiness_probe() {
+        let (result, requests) = blossom([response(200, r#"{"status":"ready"}"#)], 11_000).await;
+        assert_eq!(result.status, MonitorStatus::Healthy);
+        assert_eq!(requests.len(), 1);
     }
 }
