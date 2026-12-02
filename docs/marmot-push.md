@@ -33,3 +33,9 @@ Group creation uses the official runtime, which publishes the creator's key pack
 Welcome processing on native stays inside `marmot-app` catch-up. On Cloudflare the SQLite-backed sender restores its group and operation history from sealed state. An authorized retry keeps the original ciphertext and event identity. A revoked capability discovered during reconciliation is excluded before further publication.
 
 Operator diagnostics require `OPERATOR_TOKEN` and expose readiness without exposing token bytes. The control fixture checked relay retrieval, independent decryption, notification gift-wrap structure, and restart. A recorded observation on the test phone is the physical gate. [Integration evidence](integration.md) · [Acceptance procedure](acceptance.md)
+
+## Direct and named conversations
+
+Both conversation modes use the same authenticated kind-447 through kind-449 token gossip and kind-446 notification triggers carried by kind-1059 gift wrap. The authorized recipient remains one account per project, and tokens are scoped to active MLS leaves. A device contributes its own token while conversation classification counts distinct accounts. Token owner proofs, revocations and notification server inbox discovery still apply.
+
+Cloudflare confirms each exact signed trigger event and reconciles failed targets independently across restart. During migration the existing route remains active, and the controlled test uses the same push pipeline in the candidate. A relay acknowledgement records transport acceptance. The owner verifies actual delivery on the locked iPhone. The native transport continues to report push acknowledgement as `unobservable`. [Migration procedure](deployment.md#migrate-the-existing-production-conversations)

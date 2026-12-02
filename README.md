@@ -22,6 +22,8 @@ Marmot delivery on the native process goes through `watchdog-marmot`, a separate
 
 On Cloudflare, the operational Worker runs the shared engine and D1 outbox. It contacts the private Marmot Durable Object through `MARMOT_SENDER`. Local workerd tests exercised a scheduled incident, independent MDK decryption, trigger recovery, and restart. See [integration evidence](docs/integration.md) and [deployment](docs/deployment.md).
 
+New Marmot conversations are direct by default. WhiteNoise displays the project's existing Nostr identity as the chat peer. Set a project mode to `group` and supply a group name to create a named chat. Existing conversations keep receiving alerts until the operator explicitly switches the route. [Configuration and migration](docs/deployment.md#marmot-conversation-modes)
+
 ## Requirements
 
 - Rust 1.100.0, pinned in `rust-toolchain.toml`. The workspace MSRV is 1.91.
@@ -42,18 +44,21 @@ curl -sS http://127.0.0.1:8787/healthz
 
 Configuration is environment variables, with the same names as the TypeScript Worker, plus:
 
-| Variable | Meaning |
-| --- | --- |
-| `DATABASE_PATH` | SQLite file. Default `data/watchdog.sqlite`. |
-| `LISTEN_ADDR` | Default `127.0.0.1:8787`. |
-| `WATCHDOG_CONFIG` | Optional TOML file whose `[vars]` table is loaded before the environment. Environment variables win. |
-| `ENABLE_MARMOT` | `true` queues Marmot alerts. Delivery needs the helper below. |
-| `ENABLE_NIP17` | Set to `false` to stop NIP-17. Default is on. |
-| `MARMOT_ROOT` | Directory for the helper's SQLCipher state. Mode `0700`. |
-| `MARMOT_SOCKET` | Unix socket. Default `$MARMOT_ROOT/watchdog.sock`. |
-| `MARMOT_HELPER` | Path to `watchdog-marmot`. The native process spawns it when the socket is absent. |
-| `MARMOT_SYNC_SECONDS` | How often the native process asks the helper to catch up. Clamped to 30–3600. Default 60. |
-| `NOTIFY_<PROJECT>_<TRANSPORT>` | Optional per-project override. `false` disables that transport. `true` allows every severity. A comma list such as `warning,critical` filters. Empty inherits the global default. |
+| Variable                             | Meaning                                                                                                                                                                           |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_PATH`                      | SQLite file. Default `data/watchdog.sqlite`.                                                                                                                                      |
+| `LISTEN_ADDR`                        | Default `127.0.0.1:8787`.                                                                                                                                                         |
+| `WATCHDOG_CONFIG`                    | Optional TOML file whose `[vars]` table is loaded before the environment. Environment variables win.                                                                              |
+| `ENABLE_MARMOT`                      | `true` queues Marmot alerts. Delivery needs the helper below.                                                                                                                     |
+| `ENABLE_NIP17`                       | Set to `false` to stop NIP-17. Default is on.                                                                                                                                     |
+| `MARMOT_ROOT`                        | Directory for the helper's SQLCipher state. Mode `0700`.                                                                                                                          |
+| `MARMOT_SOCKET`                      | Unix socket. Default `$MARMOT_ROOT/watchdog.sock`.                                                                                                                                |
+| `MARMOT_CONVERSATION_MODE`           | Global default. Valid values are `direct` and `group`. Defaults to `direct`.                                                                                                      |
+| `MARMOT_<PROJECT>_CONVERSATION_MODE` | Optional project override. Use `SMARTFLOWSOCIAL` or `NOSTRMASH`.                                                                                                                  |
+| `MARMOT_<PROJECT>_GROUP_NAME`        | Required when the effective project mode is `group`.                                                                                                                              |
+| `MARMOT_HELPER`                      | Path to `watchdog-marmot`. The native process spawns it when the socket is absent.                                                                                                |
+| `MARMOT_SYNC_SECONDS`                | How often the native process asks the helper to catch up. Clamped to 30–3600. Default 60.                                                                                         |
+| `NOTIFY_<PROJECT>_<TRANSPORT>`       | Optional per-project override. `false` disables that transport. `true` allows every severity. A comma list such as `warning,critical` filters. Empty inherits the global default. |
 
 Build the helper with the Odin compiler MDK pins (`dev-2026-10`, commit `84bc3fc`). The upstream installer is `scripts/install-odin.sh` in the MDK checkout:
 

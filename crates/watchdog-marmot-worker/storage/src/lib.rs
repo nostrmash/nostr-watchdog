@@ -54,7 +54,7 @@ use state::{
 
 pub use state::{
     HistoryManifest,
-    AccountBinding, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord,
+    AccountBinding, ConversationMigration, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord,
     ServerRelays, StoredWake, SyncCursor,
 };
 
@@ -295,13 +295,27 @@ impl MemoryMdkStorage {
     }
 
     pub fn welcome_publication(&self) -> StorageResult<Option<PreparedPublication>> {
+        let binding = self.binding()?;
+        match binding.group_id_hex {
+            Some(group) => self.welcome_publication_for_group(&group),
+            None => Ok(None),
+        }
+    }
+
+    pub fn welcome_publication_for_group(&self, group: &str) -> StorageResult<Option<PreparedPublication>> {
         Ok(self
             .lock()?
             .state
             .journal
             .iter()
-            .find(|row| row.operation_kind == "welcome")
+            .find(|row| row.operation_kind == "welcome" && hex::encode(row.group_id.as_slice()) == group)
             .cloned())
+    }
+
+    pub fn group_has_unsettled_publications(&self, group: &str) -> StorageResult<bool> {
+        Ok(self.lock()?.state.journal.iter().any(|row| {
+            hex::encode(row.group_id.as_slice()) == group && !row.settled()
+        }))
     }
 
     pub fn export_tombstones(&self) -> StorageResult<Vec<OperationTombstone>> {
@@ -509,7 +523,7 @@ impl MemoryMdkStorage {
                 .find(|item| item.stream == cursor.stream)
             {
                 *existing = cursor;
-            } else if state.sync_cursors.len() >= 32 {
+            } else if state.sync_cursors.len() >= 2 * state::MAX_GROUPS + 3 {
                 return Err(StorageError::Backend("sync cursor table is full".into()));
             } else {
                 state.sync_cursors.push(cursor);
