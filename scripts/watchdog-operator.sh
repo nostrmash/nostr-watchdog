@@ -13,10 +13,11 @@ printf '\n' >/dev/tty
 trap 'unset watchdog_operator_token' EXIT
 
 watchdog_get() {
-    local status_option=(--fail-with-body)
-    if [ "$1" = /v1/status ]; then status_option=(); fi
+    local route=$1
+    shift
+    if [ "$route" != /v1/status ]; then set -- --fail-with-body; fi
     printf 'Authorization: Bearer %s\n' "$watchdog_operator_token" |
-        curl "${status_option[@]}" --silent --show-error --max-time 25 --header @- "$watchdog_url$1"
+        curl "$@" --silent --show-error --max-time 25 --header @- "$watchdog_url$route"
 }
 
 case "${1:-overview}" in
