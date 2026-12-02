@@ -948,6 +948,7 @@ impl Session {
         event_id: &str,
         destination: &str,
         attempt_id: &str,
+        reason: &str,
     ) -> Result<(), SessionError> {
         let Some(mut existing) = self.storage.publication(operation_id).map_err(map_storage)? else {
             return Err(SessionError::MissingPublication(operation_id.to_owned()));
@@ -965,6 +966,12 @@ impl Session {
             return Ok(());
         }
         let now = clock::unix_ms();
+        let reason = match reason {
+            "publication_timeout" => "publication_timeout",
+            "relay_disconnected" => "relay_disconnected",
+            "relay_rejected" => "relay_rejected",
+            _ => "",
+        };
         if let Some(record) = existing
             .publications
             .iter_mut()
@@ -975,6 +982,7 @@ impl Session {
             }
             record.phase = outcome.to_owned();
             record.destination = destination.to_owned();
+            record.reason = reason.to_owned();
             record.finished_at_ms = now;
         } else {
             existing.publications.push(PublicationRecord {
@@ -984,7 +992,7 @@ impl Session {
                 destination: destination.to_owned(),
                 phase: outcome.to_owned(),
                 server: String::new(),
-                reason: String::new(),
+                reason: reason.to_owned(),
                 started_at_ms: now,
                 finished_at_ms: now,
             });
@@ -1413,6 +1421,9 @@ impl Session {
         };
         map.insert("evidence".into(), serde_json::json!(evidence));
         map.insert("error".into(), serde_json::json!(error));
+        if let Some(failure) = publication_failure(&row) {
+            map.insert("failure".into(), serde_json::json!(failure));
+        }
         map.insert("settled".into(), serde_json::json!(settled));
         map.insert(
             "disposition".into(),
@@ -1866,6 +1877,30 @@ fn push_error(row: &PreparedPublication) -> Option<String> {
     }
 }
 
+fn publication_failure(row: &PreparedPublication) -> Option<marmot_failure::Failure> {
+    use marmot_failure::{Admission, Code, Failure, Stage};
+    let (code, stage) = match row.message_phase.as_str() {
+        "rejected" => (Code::RelayPublicationRejected, Stage::PublishMessage),
+        "completion_unknown" if row.publications.iter().rev()
+            .find(|record| record.role == row.operation_kind && record.phase == "completion_unknown")
+            .is_some_and(|record| record.reason == "publication_timeout") =>
+            (Code::RelayPublicationTimedOut, Stage::PublishMessage),
+        "completion_unknown" => (Code::RelayPublicationUncertain, Stage::PublishMessage),
+        "relay_accepted" => match row.push_phase.as_str() {
+            "token_unavailable" => (Code::RecipientTokenUnavailable, Stage::PreparePush),
+            "unobservable" if row.publications.iter().any(|record| {
+                record.role == "push" && record.event_id.starts_with("gap:")
+                    && record.phase == "unobservable" && record.reason == "push_unobservable"
+            }) => (Code::NotificationServerDiscoveryFailed, Stage::DiscoverNotificationServer),
+            "rejected" | "unobservable" | "terminal_failure" =>
+                (Code::NotificationTriggerPublicationFailed, Stage::PublishPush),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Failure::new(code, stage, !row.settled(), Admission::Admitted))
+}
+
 pub fn publication_counters(row: &PreparedPublication) -> serde_json::Value {
     serde_json::json!({
         "messageAttempts": row.message_attempts,
@@ -2026,7 +2061,7 @@ mod tests {
             .put_publication(stored_chat("alert-1", "event-1"))
             .unwrap();
         session
-            .note_message_outcome("alert-1", "relay_accepted", "event-1", "wss://later.example", "attempt-2")
+            .note_message_outcome("alert-1", "relay_accepted", "event-1", "wss://later.example", "attempt-2", "")
             .await
             .unwrap();
         session
@@ -2036,13 +2071,14 @@ mod tests {
                 "event-1",
                 "wss://earlier.example",
                 "attempt-1",
+                "publication_timeout",
             )
             .await
             .unwrap();
         let row = session.storage().publication("alert-1").unwrap().unwrap();
         assert_eq!(row.message_phase, "relay_accepted");
         assert!(session
-            .note_message_outcome("alert-1", "relay_accepted", "other-event", "wss://x.example", "attempt-3")
+            .note_message_outcome("alert-1", "relay_accepted", "other-event", "wss://x.example", "attempt-3", "")
             .await
             .is_err());
     }
@@ -2167,6 +2203,7 @@ mod tests {
                 first["id"].as_str().unwrap(),
                 "wss://relay.example",
                 "attempt-1",
+                "relay_rejected",
             )
             .await
             .unwrap();

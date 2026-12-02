@@ -1997,6 +1997,14 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
     assert_eq!(inspected["conversationId"], hex::encode(group.as_slice()), "{inspected}");
     assert!(!inspected.to_string().contains(row["payload_text"].as_str().unwrap()));
     assert!(inspected.get("targets").is_none());
+    let delivery = worker_json(
+        &format!("{worker_url}/v1/outbox/{}", row["id"].as_str().unwrap()),
+        None,
+    );
+    assert_eq!(delivery["transportFailure"]["code"], "notification_trigger_publication_failed");
+    assert_eq!(delivery["transportFailure"]["admission"], "admitted");
+    assert_eq!(delivery["transportFailure"]["httpStatus"], 200);
+    assert_eq!(delivery["messageState"], "relay_accepted");
     let events = query_relay(
         &worker_dir,
         &relay.url,
