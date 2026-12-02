@@ -144,7 +144,7 @@ impl MemoryMdkStorage {
         })
     }
 
-    pub fn capacity_usage(&self) -> StorageResult<[(&'static str, CapacityReading); 7]> {
+    pub fn capacity_usage(&self) -> StorageResult<[(&'static str, CapacityReading); 8]> {
         let bag = self.lock()?;
         let state = &bag.state;
         let mls = self.shared.mls.values.read()
@@ -166,6 +166,10 @@ impl MemoryMdkStorage {
                 state::MAX_SNAPSHOTS_PER_GROUP,
             )),
             ("activeJournal", reading(state.journal.len(), state::MAX_ACTIVE_JOURNAL)),
+            ("unresolvedJournal", reading(
+                state.journal.iter().filter(|row| !row.settled()).count(),
+                state::MAX_ACTIVE_JOURNAL,
+            )),
             ("targetJournal", reading(state.journal.len(), state::MAX_JOURNAL)),
         ])
     }

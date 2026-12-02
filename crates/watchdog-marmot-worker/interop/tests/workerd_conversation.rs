@@ -814,6 +814,7 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     let total: u128 = latencies_ms.iter().sum();
     eprintln!("capacity sample: 62 settled sends took {total} ms, median {median} ms, p95 {p95} ms");
     let full_journal = capacity_sample(sender, "at-journal-target");
+    assert_eq!(full_journal["unresolvedJournal"]["used"], 0);
     assert_eq!(full_journal["targetJournal"]["used"], 64);
     assert!(full_journal["warnings"].as_array().unwrap().iter().any(|item| item == "targetJournal"));
 
@@ -2204,6 +2205,52 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(other_recipient.ingest(ciphertext).await.unwrap(), [text]);
     assert_eq!(assert_delivered(&named_alert).0.envelope, named_route);
     assert_eq!(assert_delivered(&test_alert["alertId"]).0.envelope, direct_route);
+
+    let health = || worker_json(&format!("{worker_url}/v1/status/transports"), None);
+    let health_tick = || {
+        query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name = 'transport-health'");
+        tick();
+    };
+    health_tick();
+    assert_eq!(health()["projects"][0]["transports"]["nostr"]["health"], "disabled");
+    assert_eq!(health()["projects"][1]["transports"]["marmot"]["health"], "healthy");
+    query("INSERT INTO alert_outbox (id, alert_class, monitor_id, project_id, dedupe_key,
+        destination, severity, state, payload_text, next_attempt_at, created_at, updated_at)
+        SELECT 'health-test-' || id, 'outage', 'sfs-web', 'smartflowsocial', 'health-test-' || id,
+            'marmot', 'critical', 'failed', '', 0, 0, unixepoch() * 1000
+        FROM (SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3)");
+    for _ in 0..5 { health_tick(); }
+    let health_rows = || query("SELECT destination, state, dedupe_key FROM alert_outbox
+        WHERE alert_class = 'transport_health' AND monitor_id = 'transport-health-marmot'
+        ORDER BY created_at");
+    let opened = health_rows();
+    assert_eq!(opened.as_array().unwrap().len(), 1, "{opened}");
+    assert_eq!(opened[0]["destination"], "telegram", "{opened}");
+    assert_eq!(opened[0]["state"], "relay_accepted", "{opened}");
+    let transports = health()["projects"][0]["transports"].clone();
+    assert_eq!(transports["marmot"]["health"], "degraded", "{transports}");
+    assert_eq!(transports["marmot"]["independentChannel"], "Telegram", "{transports}");
+    assert_eq!(transports["marmot"]["consecutiveUnsuccessfulOperations"], 3, "{transports}");
+    let repair_test = worker_json(&format!("{worker_url}/v1/diagnostics/test-alert"),
+        Some(&json!({"projectId": "smartflowsocial", "transport": "marmot", "dispatch": "scheduled"})));
+    tick();
+    assert_delivered(&repair_test["alertId"]);
+    for _ in 0..4 { health_tick(); }
+    let recovered = health_rows();
+    assert_eq!(recovered.as_array().unwrap().len(), 2, "{recovered}");
+    assert_eq!(recovered[1]["destination"], "telegram", "{recovered}");
+    assert_eq!(recovered[1]["state"], "relay_accepted", "{recovered}");
+    assert!(recovered[1]["dedupe_key"].as_str().unwrap().ends_with(":recovery"));
+
+    // At retention time the accepted rows can expire before older dead letters.
+    // The last confirmed receipt still proves those earlier failures were cleared.
+    query("DELETE FROM alert_outbox WHERE project_id = 'smartflowsocial'
+        AND destination = 'marmot' AND state = 'relay_accepted'");
+    for _ in 0..4 { health_tick(); }
+    let quiet = health()["projects"][0]["transports"]["marmot"].clone();
+    assert_eq!(quiet["health"], "healthy", "{quiet}");
+    assert_eq!(quiet["consecutiveUnsuccessfulOperations"], 0, "{quiet}");
+    assert_eq!(health_rows().as_array().unwrap().len(), 2);
     stop_child(&mut worker.0);
 
 }
