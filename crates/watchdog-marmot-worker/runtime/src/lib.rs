@@ -414,7 +414,11 @@ impl Session {
                     let group_hex = hex::encode(group_id.as_slice());
                     for leaf in leaves {
                         self.storage
-                            .retire_leaf(&group_hex, leaf.leaf_index)
+                            .retire_leaf(
+                                &group_hex,
+                                &hex::encode(leaf.member.as_slice()),
+                                leaf.leaf_index,
+                            )
                             .map_err(map_storage)?;
                     }
                 }
@@ -448,6 +452,7 @@ impl Session {
                                 &app.content,
                                 sender_leaf_index,
                                 &sender_hex,
+                                epoch,
                             )?;
                         }
                     }
@@ -1235,9 +1240,14 @@ impl Session {
         let sender = self.public_key_hex();
 
         let group_hex = hex::encode(group_id.as_slice());
+        let observed = self.storage.observed_leaves().map_err(map_storage)?;
         let mut selected = Vec::new();
         for wake in self.storage.wakes().map_err(map_storage)? {
-            if wake.removed || wake.group_id_hex != group_hex || wake.member_id_hex == sender {
+            if wake.removed
+                || wake.leaf_retired
+                || wake.group_id_hex != group_hex
+                || wake.member_id_hex == sender
+            {
                 continue;
             }
             if binding.recipient_hex != wake.member_id_hex {
@@ -1247,6 +1257,14 @@ impl Session {
                 .iter()
                 .any(|(member, leaf)| member == &wake.member_id_hex && *leaf == wake.leaf_index)
             {
+                continue;
+            }
+            if observed.iter().any(|leaf| {
+                leaf.removed
+                    && leaf.group_id_hex == group_hex
+                    && leaf.member_id_hex == wake.member_id_hex
+                    && leaf.leaf_index == wake.leaf_index
+            }) {
                 continue;
             }
             selected.push(wake);
@@ -1281,51 +1299,51 @@ impl Session {
         content: &str,
         sender_leaf: Option<u32>,
         sender_hex: &str,
+        epoch: EpochId,
     ) -> Result<(), SessionError> {
         let group_hex = hex::encode(group_id.as_slice());
         let records = push::records_from_gossip(kind, &group_hex, content)
             .map_err(|error| SessionError::Engine(error))?;
-        let mut leaves = self.active_leaves(group_id)?;
-        if let Some(leaf) = sender_leaf {
-            leaves.push((sender_hex.to_owned(), leaf));
-        }
-        let mut directory = directory_from_wakes(&self.storage.wakes().map_err(map_storage)?);
+        let leaves = self.active_leaves(group_id)?;
+        let newest_epoch = self.storage.get_group(group_id).map_err(map_storage)?.epoch;
+        let previous = self.storage.wakes().map_err(map_storage)?;
+        let mut directory = directory_from_wakes(&previous);
         for record in records {
             if record.member_id_hex == self.public_key_hex() {
                 continue;
             }
+            let retired_version = previous
+                .iter()
+                .find(|wake| wake.leaf_retired && same_wake_slot(wake, &record));
+            if let Some(retired) = retired_version {
+                // Only a newer proof announced directly by the owner from this
+                // canonical leaf can authorize a replacement after retirement.
+                if !record.removed
+                    && (record.owner_ts <= retired.owner_ts
+                        || epoch != newest_epoch
+                        || record.member_id_hex != sender_hex
+                        || Some(record.leaf_index) != sender_leaf)
+                {
+                    continue;
+                }
+            }
             let _ = directory.admit(record, &leaves);
         }
         self.storage
-            .put_wakes(wakes_from_directory(&directory))
+            .put_wakes(wakes_from_directory(&directory, &previous))
             .map_err(map_storage)?;
         Ok(())
     }
 
     fn active_leaves(&self, group_id: &GroupId) -> Result<Vec<(String, u32)>, SessionError> {
         let engine = self.engine()?;
-        let own = engine.own_leaf_index(group_id).map_err(map_engine)?;
-        let members = engine.members(group_id).map_err(map_engine)?;
-        let member_ids = members.iter().map(member_hex).collect::<Vec<_>>();
-        drop(engine);
-        let current_epoch = self.storage.get_group(group_id).map_err(map_storage)?.epoch.0;
-        let group_hex = hex::encode(group_id.as_slice());
-        let mut leaves = vec![(self.public_key_hex(), own)];
-        for observed in self.storage.observed_leaves().map_err(map_storage)? {
-            if observed.removed || observed.group_id_hex != group_hex || observed.epoch < current_epoch {
-                continue;
-            }
-            if !member_ids.iter().any(|member| member == &observed.member_id_hex) {
-                continue;
-            }
-            if leaves.iter().any(|(member, leaf)| {
-                member == &observed.member_id_hex && *leaf == observed.leaf_index
-            }) {
-                continue;
-            }
-            leaves.push((observed.member_id_hex, observed.leaf_index));
+        let membership = engine.canonical_group_membership(group_id).map_err(map_engine)?;
+        if !membership.local_leaf_active {
+            return Ok(Vec::new());
         }
-        Ok(leaves)
+        Ok(membership.member_leaves.into_iter()
+            .map(|leaf| (hex::encode(leaf.member.as_slice()), leaf.leaf_index))
+            .collect())
     }
 
     pub fn onboarding_view(&self) -> Result<serde_json::Value, SessionError> {
@@ -1752,7 +1770,15 @@ fn directory_from_wakes(wakes: &[StoredWake]) -> push::PushDirectory {
     directory
 }
 
-fn wakes_from_directory(directory: &push::PushDirectory) -> Vec<StoredWake> {
+fn same_wake_slot(wake: &StoredWake, record: &push::TokenRecord) -> bool {
+    wake.group_id_hex == record.group_id_hex
+        && wake.member_id_hex == record.member_id_hex
+        && wake.leaf_index == record.leaf_index
+        && wake.platform == record.platform.name()
+        && wake.server_pubkey_hex == record.server_pubkey_hex
+}
+
+fn wakes_from_directory(directory: &push::PushDirectory, previous: &[StoredWake]) -> Vec<StoredWake> {
     directory
         .records()
         .iter()
@@ -1768,6 +1794,9 @@ fn wakes_from_directory(directory: &push::PushDirectory) -> Vec<StoredWake> {
             encrypted_token: record.encrypted_token.clone(),
             owner_sig: record.owner_sig.clone(),
             removed: record.removed,
+            leaf_retired: previous.iter().any(|wake| {
+                wake.leaf_retired && wake.owner_ts >= record.owner_ts && same_wake_slot(wake, record)
+            }),
         })
         .collect()
 }

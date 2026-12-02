@@ -1,6 +1,6 @@
 # Marmot and WhiteNoise push
 
-Marmot is the preferred transport because device tests of ordinary NIP-17 clients did not wake Damus or 0xChat, while WhiteNoise messages did. Those tests were of the clients, not of this Rust branch. This branch has not delivered a Marmot alert to a phone.
+Marmot is the preferred transport for WhiteNoise lock-screen delivery. On December 2, 2026, the owner confirmed locked-screen notifications from the production SmartFlowSocial and NostrMash direct-conversation tests. The outbox records relay and trigger acknowledgements separately from phone observations.
 
 ## What the protocol requires
 
@@ -19,6 +19,13 @@ From that MDK tree at the pinned revision, the push path uses:
 The native helper calls `MarmotAppRuntime::submit_text` with the alert ID as the client token. The pinned runtime accepts the application message independently of push and gives the helper no alert-specific push acknowledgement. The helper reports `token_unavailable` or `unobservable` as appropriate.
 
 The Cloudflare Marmot Worker processes signed recipient gossip, checks the active group, leaf and full capability identity, and generates kind-446 notification rumors. It publishes each gift wrap, records the relay acknowledgement for its exact event ID, and retries unresolved targets independently. Telegram fallback uses an independent outbox row. Both operational stores keep sanitized evidence.
+
+The sender reads MDK's authenticated canonical device roster to check existing
+wake capabilities after an epoch changes. An eligible device can keep its
+capability through key updates that preserve its leaf. If MDK reports that a
+device leaf left or was replaced, the authority retires the stored capability.
+It requires a newer owner-signed announcement from the current device before
+using that slot again. Signed token revocations remain enforced independently.
 
 ## Identity
 

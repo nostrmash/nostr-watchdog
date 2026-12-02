@@ -186,29 +186,53 @@ async fn recipient_token_gossip_is_admitted_for_the_sender() {
         selected.len()
     );
     assert!(selected.iter().all(|wake| wake.leaf_index == leaf));
+
+    // An ordinary MLS epoch change leaves the recipient's canonical leaf
+    // intact. The sender can still use the authenticated capability after
+    // reopening its sealed snapshot, without asking the phone for new gossip.
+    let before = cloud.epoch(&group_id).unwrap();
+    let (commit, _) = cloud.self_update("advance-epoch", &group_id).await.unwrap();
+    cloud.confirm("advance-epoch").await.unwrap();
+    assert!(cloud.epoch(&group_id).unwrap() > before);
+    native.ingest(commit).await.unwrap();
+    native.settle(&group_id).await.unwrap();
+    let sealing_key = [22u8; 32];
+    let sealed = cloud.seal(&sealing_key, "watchdog").unwrap();
+    let restarted = Session::open(&sealing_key, "watchdog", &cloud.public_key_hex(), &sealed).unwrap();
+    assert_eq!(restarted.select_push_tokens(&group_id).unwrap(), selected);
 }
 
 #[tokio::test]
-async fn an_unobserved_leaf_is_not_authorized_and_a_second_device_is_not_a_new_account() {
+async fn a_noncanonical_leaf_is_not_authorized_and_a_second_device_is_not_a_new_account() {
     use marmot_worker_runtime::push::{self, Platform, TokenRecord};
     use nostr::key::{Keys, SecretKey};
     let cloud = Session::generate().unwrap();
     let native = OfficialRecipient::generate().unwrap();
+    let sibling = native.second_device().unwrap();
     let mut package = native.fresh_key_package().await.unwrap();
     package.source = Some(KeyPackageSource {
         event_id: MessageId::new(vec![0x46; 32]),
+    });
+    let mut sibling_package = sibling.fresh_key_package().await.unwrap();
+    sibling_package.source = Some(KeyPackageSource {
+        event_id: MessageId::new(vec![0x47; 32]),
     });
     cloud
         .configure("watchdog", &native.public_key_hex(), &["wss://relay.example".into()], false)
         .unwrap();
     let (group_id, welcomes) = cloud
-        .create_group("create-1", "watchdog", vec![package], vec!["wss://relay.example".into()])
+        .create_group("create-1", "watchdog", vec![package, sibling_package], vec!["wss://relay.example".into()])
         .await
         .unwrap();
     native.join_welcome(welcomes[0].clone()).await.unwrap();
+    sibling.join_welcome(welcomes[1].clone()).await.unwrap();
     let leaf = native.own_leaf(&group_id).unwrap();
-    let members = cloud.member_ids(&group_id).unwrap();
+    let sibling_leaf = sibling.own_leaf(&group_id).unwrap();
+    assert_ne!(leaf, sibling_leaf);
+    let members = cloud.member_ids(&group_id).unwrap().into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(members.len(), 2);
+    assert_eq!(cloud.conversation_membership(&group_id).unwrap(), Some(2));
     let server = Keys::new(SecretKey::from_slice(&[8u8; 32]).unwrap());
     let server_hex = hex::encode(server.public_key().to_bytes());
     let mut records = Vec::new();
@@ -261,14 +285,9 @@ async fn an_unobserved_leaf_is_not_authorized_and_a_second_device_is_not_a_new_a
             cloud.epoch(&group_id).unwrap(),
         )
         .unwrap();
-    let mut second = records.clone();
-    for record in second.iter_mut() {
-        record.owner_ts = 12;
-        record.owner_sig = push::sign_owner_proof(native.keys(), record, false).unwrap();
-    }
-    let second_content = serde_json::json!({
+    let second_content = |record: &TokenRecord| serde_json::json!({
         "v": "marmot-push-v1",
-        "tokens": second.iter().map(|record| serde_json::json!({
+        "tokens": [{
             "member_id_hex": record.member_id_hex,
             "leaf_index": record.leaf_index,
             "platform": "fcm",
@@ -278,24 +297,41 @@ async fn an_unobserved_leaf_is_not_authorized_and_a_second_device_is_not_a_new_a
             "encrypted_token": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &record.encrypted_token),
             "owner_ts": record.owner_ts,
             "owner_sig": record.owner_sig
-        })).collect::<Vec<_>>()
-    })
-    .to_string();
+        }]
+    }).to_string();
+    let mut second = records[1].clone();
+    second.leaf_index = sibling_leaf;
+    second.owner_ts = 12;
+    second.owner_sig = push::sign_owner_proof(sibling.keys(), &second, false).unwrap();
     cloud
-        .ingest(native.send_app(&group_id, 447, &second_content).await.unwrap())
+        .ingest(sibling.send_app(&group_id, 447, &second_content(&second)).await.unwrap())
         .await
         .unwrap();
     let selected = cloud.select_push_tokens(&group_id).unwrap();
     assert_eq!(selected.len(), 2);
+    assert!(selected.iter().any(|wake| wake.leaf_index == sibling_leaf));
     assert!(selected.iter().all(|wake| wake.member_id_hex == native.public_key_hex()));
-    assert_eq!(cloud.member_ids(&group_id).unwrap().len(), 2);
+    assert_eq!(cloud.conversation_membership(&group_id).unwrap(), Some(2));
     cloud
         .storage()
-        .retire_leaf(&hex::encode(group_id.as_slice()), leaf)
+        .retire_leaf(&hex::encode(group_id.as_slice()), &native.public_key_hex(), leaf)
         .unwrap();
+    let replay = native.send_app(&group_id, 448, &second_content(&records[0])).await.unwrap();
+    cloud.ingest(replay).await.unwrap();
     let selected = cloud.select_push_tokens(&group_id).unwrap();
     assert!(selected.iter().all(|wake| wake.leaf_index != leaf));
     assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].leaf_index, sibling_leaf);
+
+    let mut renewed = records[0].clone();
+    renewed.owner_ts += 1;
+    renewed.owner_sig = push::sign_owner_proof(native.keys(), &renewed, false).unwrap();
+    let echoed = sibling.send_app(&group_id, 448, &second_content(&renewed)).await.unwrap();
+    cloud.ingest(echoed).await.unwrap();
+    assert_eq!(cloud.select_push_tokens(&group_id).unwrap().len(), 1);
+    let renewed_by_owner = native.send_app(&group_id, 447, &second_content(&renewed)).await.unwrap();
+    cloud.ingest(renewed_by_owner).await.unwrap();
+    assert_eq!(cloud.select_push_tokens(&group_id).unwrap().len(), 2);
 }
 
 #[tokio::test]
