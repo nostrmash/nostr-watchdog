@@ -4,6 +4,7 @@ use std::ops::Deref;
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::{GroupId, KeyPackage, KeyPackageSource, MessageId, TransportMessage};
 use marmot_worker_runtime::inbox::{self, InboxChoice};
+use marmot_worker_runtime::marmot_failure::{Admission, Code, Failure, Stage};
 use marmot_worker_runtime::publication::{self, revalidate_trigger_envelope};
 use marmot_worker_runtime::push::{capability_identity, notification_gift_wrap, CapabilityId, Platform, TokenRecord};
 use marmot_worker_runtime::{
@@ -41,6 +42,74 @@ struct Gate {
     pull: Option<Pull>,
     hide: bool,
     follow_push: bool,
+}
+
+struct GateFailure {
+    stage: Stage,
+    detail: String,
+}
+
+impl GateFailure {
+    fn at(stage: Stage) -> impl FnOnce(String) -> Self {
+        move |detail| Self { stage, detail }
+    }
+
+    fn classified(&self) -> Failure {
+        let (code, retryable, admission) = match self.detail.as_str() {
+            "account is not initialized" => (Code::AccountUninitialized, false, Admission::NotAttempted),
+            "sender identity mismatch" | "sender_identity_mismatch" | "active conversation changed"
+                | "project identity mismatch" => (Code::ConversationIdentityMismatch, false, Admission::NotAttempted),
+            "recipient identity mismatch" | "recipient is not a current group member"
+                | "group contains a member outside the authorized set" =>
+                    (Code::RecipientAuthorizationFailed, false, Admission::NotAttempted),
+            "groupIdHex is required" | "engine: unknown group" | "group id is missing" =>
+                (Code::ConversationUnavailable, false, Admission::NotAttempted),
+            "storage: storage document is corrupt" | "epoch floor metadata is corrupt"
+                | "account row is malformed" | "account snapshot is missing from existing history" =>
+                    (Code::SnapshotIntegrityFailed, false, Admission::Unknown),
+            "account history integrity check failed" | "legacy operation history requires recovery" =>
+                (Code::HistoricalIndexIntegrityFailed, false, Admission::Unknown),
+            "storage: storage capacity exhausted" | "history capacity exhausted"
+                | "sealed account capacity exhausted" =>
+                    (Code::StorageCapacityExhausted, false, Admission::Unknown),
+            "group epoch is unsettled" => (Code::EpochUnsettled, true, Admission::NotAttempted),
+            "group epoch changed before encryption" => (Code::EpochChanged, true, Admission::NotAttempted),
+            "group epoch requires repair" | "refusing to persist an earlier MLS epoch" =>
+                (Code::EpochRepairRequired, false, Admission::Unknown),
+            "operationId is required" | "operation id is invalid" | "alert text is too large" =>
+                (Code::InvalidRequest, false, Admission::NotAttempted),
+            _ => match self.stage {
+                Stage::VerifyHistory => (Code::HistoricalIndexIntegrityFailed, false, Admission::Unknown),
+                Stage::OpenAccount => (Code::AccountUnavailable, true, Admission::Unknown),
+                Stage::Admit => (Code::AdmissionRejected, true, Admission::Unknown),
+                Stage::PublishMessage => (Code::AdmissionUncertain, true, Admission::Admitted),
+                Stage::Invoke => (Code::InvocationFailed, true, Admission::Unknown),
+                _ => (Code::AdmissionUncertain, true, Admission::Unknown),
+            },
+        };
+        Failure::new(code, self.stage, retryable, admission)
+    }
+}
+
+impl From<String> for GateFailure {
+    fn from(detail: String) -> Self {
+        Self { stage: Stage::Admit, detail }
+    }
+}
+
+impl From<&str> for GateFailure {
+    fn from(detail: &str) -> Self {
+        detail.to_owned().into()
+    }
+}
+
+fn failure_response(project: &str, operation: Option<&str>, status: u16, failure: Failure) -> Result<Response> {
+    let response = json!({"ok": false, "projectId": project, "operationId": operation, "failure": failure});
+    console_log!("{}", json!({
+        "event": "marmot_authority_failure", "projectId": project, "operationId": operation,
+        "failure": failure.with_status(status), "observedAt": marmot_worker_runtime::clock::unix_ms()
+    }));
+    Ok(Response::from_json(&response)?.with_status(status))
 }
 
 struct Pull {
@@ -220,38 +289,58 @@ impl DurableObject for MarmotSender {
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         let url = req.url()?;
+        let project = query_value(&url, "sender").filter(|name| valid_name(name)).unwrap_or_default();
         if url.scheme() == "http" && !(self.allow_loopback && is_loopback_host(&url)) {
-            return Response::error("https is required", 403);
+            return failure_response(&project, None, 403, Failure::new(Code::InvalidRequest, Stage::Request, false, Admission::NotAttempted));
         }
         if !authorized(req.headers().get("authorization")?, &self.operator_token) {
-            return Response::error("unauthorized", 401);
+            return failure_response(&project, None, 401, Failure::new(Code::InternalAuthenticationRejected, Stage::Authenticate, false, Admission::NotAttempted));
         }
         let Some(storage_key) = self.storage_key else {
-            return Response::error("marmot secrets are not configured", 503);
+            return failure_response(&project, None, 503, Failure::new(Code::AccountUnavailable, Stage::OpenAccount, false, Admission::Unknown));
         };
-        if self.operator_token.is_empty() {
-            return Response::error("marmot secrets are not configured", 503);
-        }
-        let project = query_value(&url, "sender").unwrap_or_default();
-        if !valid_name(&project) {
-            return Response::error("sender name is invalid", 400);
+        let invalid = |status| failure_response(&project, None, status, Failure::new(Code::InvalidRequest, Stage::Request, false, Admission::NotAttempted));
+        if project.is_empty() {
+            return invalid(400);
         }
         if let Some(length) = req.headers().get("content-length")? {
             if length.parse::<usize>().unwrap_or(usize::MAX) > MAX_BODY {
-                return Response::error("request body is too large", 413);
+                return invalid(413);
             }
         }
         let bytes = match read_limited(&mut req).await {
             Ok(bytes) => bytes,
             Err(error) if error.to_string().contains("too large") => {
-                return Response::error("request body is too large", 413);
+                return invalid(413);
             }
-            Err(error) => return Err(error),
+            Err(_) => return invalid(400),
         };
-        let command: Command = serde_json::from_slice(&bytes).map_err(|_| Error::RustError("invalid json".into()))?;
+        let Ok(command) = serde_json::from_slice::<Command>(&bytes) else {
+            return invalid(400);
+        };
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref());
+        if operation.is_some_and(|id| !valid_name(id)) {
+            return invalid(400);
+        }
+        let operation = operation.map(str::to_owned);
+        let legacy_fixture = self.allow_loopback && is_loopback_host(&url);
+        let result = self.process_command(&project, storage_key, command, legacy_fixture).await;
+        match result {
+            Ok(response) => Ok(response),
+            Err(error) if legacy_fixture => Err(error),
+            Err(_) => failure_response(&project, operation.as_deref(), 500, Failure::new(Code::InvocationFailed, Stage::Invoke, true, Admission::Unknown)),
+        }
+    }
+}
+
+impl MarmotSender {
+    async fn process_command(&self, project: &str, storage_key: [u8; 32], command: Command, legacy_fixture: bool) -> Result<Response> {
         let sql = self.sql.clone();
         let allow_loopback = self.allow_loopback;
+        let project = project.to_owned();
         let project_for_gate = project.clone();
+        let operation = command.operation_id.clone().or_else(|| command.operation_id_camel.clone());
+        let inspection = command.op == "inspect_operation";
         let gate = self
             .state
             .block_concurrency_while(async move {
@@ -260,10 +349,14 @@ impl DurableObject for MarmotSender {
             .await?;
         let gate = match gate {
             Ok(gate) => gate,
-            Err(error) => return Response::error(sanitize(&error), 400),
+            Err(error) if legacy_fixture => return Response::error(sanitize(&error.detail), 400),
+            Err(error) => return failure_response(&project, operation.as_deref(), 400, error.classified()),
         };
         if gate.hide {
             return Response::error("crash_injected:after_store", 500);
+        }
+        if inspection {
+            return Response::from_json(&gate.response);
         }
         if let Some(pull) = gate.pull {
             let mut events = Vec::new();
@@ -666,11 +759,11 @@ async fn execute(
     allow_loopback: bool,
     project: &str,
     command: Command,
-) -> std::result::Result<Gate, String> {
+) -> std::result::Result<Gate, GateFailure> {
     if command.project_id.as_deref().or(command.project_id_camel.as_deref())
         .is_some_and(|identity| identity != project)
     {
-        return Err("project identity mismatch".into());
+        return Err(GateFailure::at(Stage::Request)("project identity mismatch".into()));
     }
     if command.op == "status" {
         return Ok(Gate {
@@ -682,10 +775,12 @@ async fn execute(
         });
     }
     if command.op == "sync" {
-        return sync_plan(sql, storage_key, allow_loopback, project, &command);
+        return sync_plan(sql, storage_key, allow_loopback, project, &command)
+            .map_err(GateFailure::at(Stage::OpenAccount));
     }
     if matches!(command.op.as_str(), "establish" | "migrate_prepare") {
-        return establish_plan(sql, storage_key, allow_loopback, project, &command);
+        return establish_plan(sql, storage_key, allow_loopback, project, &command)
+            .map_err(GateFailure::at(Stage::AuthorizeConversation));
     }
     if command.op == "cas_self_test" {
         if !allow_loopback {
@@ -711,14 +806,23 @@ async fn execute(
             follow_push: false,
         });
     }
-    let loaded = load(sql)?;
+    let loaded = load(sql).map_err(GateFailure::at(Stage::OpenAccount))?;
     command.conversation.validate()?;
     let fault = command.fault.clone();
     if fault.is_some() && !allow_loopback {
         return Err("fault injection is test-only".into());
     }
-    let session = open_session(sql, &loaded, storage_key, project, allow_loopback, &command)?;
-    verify_configured_identity(&session, &command)?;
+    let session = open_session(sql, &loaded, storage_key, project, allow_loopback, &command)
+        .map_err(GateFailure::at(Stage::OpenAccount))?;
+    verify_configured_identity(&session, &command)
+        .map_err(GateFailure::at(Stage::AuthorizeConversation))?;
+    if command.op == "inspect_operation" {
+        let operation = command.operation_id.as_deref().or(command.operation_id_camel.as_deref())
+            .ok_or("operationId is required")?;
+        return inspect_operation(sql, &session, project, &storage_key, operation)
+            .map(response_gate)
+            .map_err(GateFailure::at(Stage::VerifyHistory));
+    }
     if let Some(operation_id) = command
         .operation_id
         .clone()
@@ -730,11 +834,12 @@ async fn execute(
             project,
             &storage_key,
             &operation_id,
-        )?;
+        ).map_err(GateFailure::at(Stage::VerifyHistory))?;
     }
     if matches!(command.op.as_str(), "migrate_test" | "migrate_commit" | "migrate_cancel") {
         let id = migration_id(&command)?;
-        consult_operation(sql, &session, project, &storage_key, &migration_test_id(id))?;
+        consult_operation(sql, &session, project, &storage_key, &migration_test_id(id))
+            .map_err(GateFailure::at(Stage::VerifyHistory))?;
     }
     if matches!(command.op.as_str(), "key_package" | "maintain") {
         consult_operation(
@@ -743,7 +848,7 @@ async fn execute(
             project,
             &storage_key,
             "key-package",
-        )?;
+        ).map_err(GateFailure::at(Stage::VerifyHistory))?;
     }
     if matches!(command.op.as_str(), "deliver" | "send" | "reconcile" | "maintain" | "migrate_test" | "migrate_commit" | "migrate_cancel") {
         session.storage().expire_overdue_pushes(marmot_worker_runtime::clock::unix_ms(), MAX_PUSH_AGE_MS)
@@ -759,7 +864,7 @@ async fn execute(
     if fault.as_deref() == Some("before_store") {
         return Err("crash_injected:before_store".into());
     }
-    remember_consistent(&session)?;
+    remember_consistent(&session).map_err(GateFailure::at(Stage::PersistAdmission))?;
     commit_account(
         sql,
         storage_key,
@@ -767,7 +872,7 @@ async fn execute(
         &session,
         loaded.as_ref().map(|row| row.revision as u64),
         fault.as_deref(),
-    )?;
+    ).map_err(GateFailure::at(Stage::PersistAdmission))?;
     if fault.as_deref() == Some("after_store") {
         return Ok(Gate {
             response: json!({"ok": false}),
@@ -777,7 +882,8 @@ async fn execute(
             follow_push: false,
         });
     }
-    let publish = publish_job(&session, &command, &body, allow_loopback)?;
+    let publish = publish_job(&session, &command, &body, allow_loopback)
+        .map_err(GateFailure::at(Stage::PublishMessage))?;
     let follow_push = matches!(command.op.as_str(), "deliver" | "reconcile" | "migrate_test") && body["retired"] != true && body["operationId"].is_string();
     let mut body = body;
     if matches!(command.op.as_str(), "deliver" | "reconcile" | "migrate_test") {
@@ -831,7 +937,7 @@ fn verify_configured_identity(session: &Session, command: &Command) -> std::resu
         return Err("sender identity mismatch".into());
     }
     // Reconciliation can refer to an earlier conversation of the same sender.
-    if !matches!(command.op.as_str(), "onboard" | "init" | "reconcile") {
+    if !matches!(command.op.as_str(), "onboard" | "init" | "reconcile" | "inspect_operation") {
         let binding = session.binding().map_err(|error| error.to_string())?;
         if command.recipient.as_ref().is_some_and(|recipient| recipient != &binding.recipient_hex) {
             return Err("recipient identity mismatch".into());
@@ -2502,6 +2608,36 @@ fn verified_operation(
     }
 }
 
+fn inspect_operation(
+    sql: &AccountSql,
+    session: &Session,
+    project: &str,
+    storage_key: &[u8; 32],
+    operation: &str,
+) -> std::result::Result<Value, String> {
+    let manifest = session.storage().history_manifest().map_err(|error| error.to_string())?
+        .ok_or("account history integrity check failed")?;
+    let retired = verified_operation(sql, session, project, storage_key, operation, &manifest)?;
+    let active = session.storage().publication(operation).map_err(|error| error.to_string())?;
+    let group = active.as_ref().map(|row| row.group_id.clone())
+        .or_else(|| retired.as_ref().map(|row| row.group_id.clone()));
+    let mut result = if group.is_some() {
+        session.storage().consult_history(operation, retired).map_err(|error| error.to_string())?;
+        session.project_operation(operation).map_err(|error| error.to_string())?
+    } else {
+        json!({"admission": "absent"})
+    };
+    if let Some(group) = group {
+        result["admission"] = json!("admitted");
+        result["conversationId"] = json!(hex::encode(group.as_slice()));
+    }
+    result["ok"] = json!(true);
+    result["projectId"] = json!(project);
+    result["operationId"] = json!(operation);
+    result["checkedAt"] = json!(marmot_worker_runtime::clock::unix_ms());
+    Ok(result)
+}
+
 fn recovery_response(session: &Session, requested_operation: &str, group: &str, welcome_relays: &[String]) -> std::result::Result<Value, String> {
     let binding = session.binding().map_err(|error| error.to_string())?;
     let view = session.conversation_onboarding_view(group).map_err(|error| error.to_string())?;
@@ -2933,7 +3069,10 @@ fn store(
     floors: &HashMap<String, u64>,
     sealed: &[u8],
 ) -> std::result::Result<(), String> {
-    if revision == 0 || sealed.len() > MAX_SEALED_ACCOUNT_BYTES {
+    if sealed.len() > MAX_SEALED_ACCOUNT_BYTES {
+        return Err("sealed account capacity exhausted".into());
+    }
+    if revision == 0 {
         return Err("sealed account is not a valid committed revision".into());
     }
     let floors_json = serde_json::to_string(floors).map_err(|error| error.to_string())?;

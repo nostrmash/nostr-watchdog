@@ -1774,6 +1774,11 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
     let unauthorized = request_onboard("smartflowsocial", "onboard-sfs");
     assert_eq!(unauthorized["error"], "marmot_unauthorized", "{unauthorized}");
     assert_eq!(unauthorized["connected"], false, "{unauthorized}");
+    let diagnostics_url = format!("{worker_url}/v1/diagnostics/marmot?project=smartflowsocial");
+    let denied = worker_json(&diagnostics_url, None);
+    assert_eq!(denied["authority"]["failure"]["code"], "internal_authentication_rejected");
+    assert_eq!(denied["authority"]["failure"]["httpStatus"], 401);
+    assert!(!denied.to_string().contains("deliberately-different-private-fixture-token"));
     stop_child(&mut worker.0);
     assert!(port_closed(port));
     configure_authority(TOKEN);
@@ -1785,6 +1790,10 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
         port,
         &scratch.0,
     );
+    let uninitialized = worker_json(&diagnostics_url, None);
+    assert_eq!(uninitialized["authority"]["failure"]["code"], "account_uninitialized");
+    assert_eq!(uninitialized["authority"]["failure"]["stage"], "open_account");
+    assert_eq!(uninitialized["authority"]["failure"]["httpStatus"], 400);
     let onboard = |project, id| {
         let reply = request_onboard(project, id);
         assert_eq!(reply["connected"], true, "{reply}");
@@ -1978,6 +1987,16 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
     assert_eq!(row["message_attempts"], 1, "{first}");
     assert_eq!(row["transport_disposition"], "reconcile", "{first}");
     let message_id = row["message_event_id"].as_str().unwrap();
+    let inspected = worker_json(
+        &format!("{worker_url}/v1/outbox/{}/authority", row["id"].as_str().unwrap()),
+        None,
+    );
+    assert_eq!(inspected["admission"], "admitted", "{inspected}");
+    assert_eq!(inspected["messageEventId"], message_id, "{inspected}");
+    assert_eq!(inspected["messageAttempts"], 1, "{inspected}");
+    assert_eq!(inspected["conversationId"], hex::encode(group.as_slice()), "{inspected}");
+    assert!(!inspected.to_string().contains(row["payload_text"].as_str().unwrap()));
+    assert!(inspected.get("targets").is_none());
     let events = query_relay(
         &worker_dir,
         &relay.url,

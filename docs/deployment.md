@@ -87,6 +87,24 @@ pnpm deploy:production
 
 Watch `authority.storageCapacity` in the authenticated project diagnostics, including sealed state size, publication journal, retired operations, and the largest history bucket. Watch pending operation age and collect CPU, wall time, exceptions, and Durable Object storage from the production account. Preserve the same namespace and storage key throughout code rollbacks and redeployments. [Rollback procedure](migration.md#production-rollback)
 
+### Diagnose Marmot delivery
+
+Use the operator authorization helper in the conversation migration procedure.
+`GET /v1/outbox/failed` lists terminal failures, and `GET /v1/outbox/<id>`
+shows the stored application and push evidence. When present, `transportFailure`
+contains the last observed stage, code, HTTP status, retry eligibility, and
+admission evidence for that request. Match the project and operation ID to
+the `marmot_transport_failure` and `marmot_authority_failure` Workers Logs
+events. `GET /v1/diagnostics/marmot?project=<id>` reports authority readiness
+and includes a sanitized failure when the authority cannot answer.
+
+`GET /v1/outbox/<id>/authority` checks the same operation ID against the
+authenticated journal and historical index. An `absent` result is the
+authority's answer at the displayed time. An `admitted` result includes
+available event IDs, publication states, and counters. The lookup does not
+requeue the operation or publish events. Keep ambiguous historical rows
+quarantined in the failed outbox until there is authoritative evidence.
+
 ## Marmot conversation modes
 
 Configure modes on the operational Worker or in the native `[vars]` table. Precedence is project override, global mode, then `direct`. Values are `direct` and `group`. An invalid value fails validation. Group mode requires a nonempty project name no longer than 256 UTF-8 bytes after trimming. A group name has no effect in direct mode.

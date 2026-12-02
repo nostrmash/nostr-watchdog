@@ -5,6 +5,7 @@
 //! the only MLS implementation. This crate does not publish to relays.
 
 pub mod clock;
+pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
 pub mod push;
@@ -66,6 +67,12 @@ pub enum SessionError {
     RecipientAbsent,
     #[error("group contains a member outside the authorized set")]
     UnauthorizedMember,
+    #[error("group epoch is unsettled")]
+    EpochUnsettled,
+    #[error("group epoch changed before encryption")]
+    EpochChanged,
+    #[error("group epoch requires repair")]
+    EpochRepairRequired,
 }
 
 pub struct Session {
@@ -514,7 +521,21 @@ impl Session {
                 only_to_members: Some(allowed),
             })
             .await
-            .map_err(map_engine)?;
+            .map_err(|error| {
+                use cgka_traits::EngineError;
+                match error {
+                    EngineError::AppMessageEpochUnsettled { .. } => SessionError::EpochUnsettled,
+                    EngineError::AppMessageEpochMismatch { .. } => SessionError::EpochChanged,
+                    EngineError::AppMessageNewMembers => SessionError::UnauthorizedMember,
+                    EngineError::GroupUnrecoverableRepairRequired { .. } => SessionError::EpochRepairRequired,
+                    EngineError::InvalidTransition(ref transition)
+                        if transition.from == "RestoredEpoch" =>
+                    {
+                        SessionError::EpochRepairRequired
+                    }
+                    other => map_engine(other),
+                }
+            })?;
         let SendResult::ApplicationMessage { msg, .. } = result else {
             return Err(SessionError::Engine(format!(
                 "chat send returned {result:?}"
