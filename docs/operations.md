@@ -6,10 +6,13 @@
 | ----------------------------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /healthz`                            | none                         | `status`, service name, and whether the cron flag is on. No D1 read. HTTP 200 means the process answered                                                             |
 | `GET /v1/status`                          | operator or read-only bearer | Operational contract `watchdog-status-v1`. HTTP 200 only when `status` is `healthy`. Other states return 503. The body is signed when `STATUS_SIGNING_SECRET` is set |
+| `GET /v1/status/transports`               | operator bearer              | Per-project transport and storage health with evidence timestamps                                                                                                    |
+| `GET /v1/diagnostics/monitors`            | operator bearer              | Effective enable flags, latest monitor results and signed heartbeat timing                                                                                           |
 | `GET /v1/outbox/failed`                   | operator bearer              | Up to 50 dead letters with sanitized diagnostics                                                                                                                     |
+| `GET /v1/outbox/:id/authority`            | operator bearer              | Read-only authenticated Marmot admission and publication evidence                                                                                                    |
 | `POST /v1/outbox/:id/retry`               | operator bearer              | Requeues one `failed` row and keeps its signed envelope. The id matches `alt_` plus hex                                                                              |
 | `POST /v1/heartbeats/:monitorId`          | HMAC                         | `{ "status": "ok" }` or a generic error                                                                                                                              |
-| `POST /v1/diagnostics/test-alert`         | operator bearer              | Sends one NIP-17 test for a JSON body `{"projectId":"<id>"}`. Three per project per hour                                                                             |
+| `POST /v1/diagnostics/test-alert`         | operator bearer              | Queues a controlled NIP-17 or Marmot alert. Three per project per hour. Use `"dispatch":"scheduled"` to verify the minute dispatcher                                 |
 | `GET /v1/diagnostics/relays?project=<id>` | operator bearer              | Discovered inbox relay URLs and a non-secret error code                                                                                                              |
 | `POST /v1/incidents/:id/ack`              | operator bearer              | Stops reminders for that open incident                                                                                                                               |
 | `POST /v1/incidents/:id/silence`          | operator bearer              | Optional JSON `{ "minutes": 60 }`. Stops reminders until then                                                                                                        |
@@ -96,7 +99,10 @@ returns the sample and its age under the `watchdog-transport-health-v1`
 contract. The signed `GET /v1/status` continues to use `watchdog-status-v1`.
 Project Marmot diagnostics include the cached health sample alongside live
 authority readiness. `GET /v1/diagnostics/monitors` lists each monitor with its
-effective enable flag and last recorded result.
+effective enable flag and last recorded result. For signed heartbeat monitors,
+compare the most recent receipt and report times with the job-loop and progress
+times. All four timestamps are Unix milliseconds. A recent receipt can
+accompany a stale job loop when the producer can still sign and send reports.
 
 Health uses delivery receipts, pending-operation age and, for Marmot, account,
 conversation, current recipient-token and storage readiness. Confirmed Marmot
@@ -120,7 +126,8 @@ Capacity monitoring uses hard limits for sealed and plain snapshots, cryptograph
 provider entries, group records and history, and the active publication
 journal. Its defaults are 80% warning and 95% critical. Set
 `MARMOT_CAPACITY_WARNING_PERCENT` and `MARMOT_CAPACITY_CRITICAL_PERCENT` to
-change them. The diagnostic includes unsettled publication count and retains
+change them. An open warning can send one critical escalation after sustained
+critical usage. The diagnostic includes unsettled publication count and retains
 the normal journal target as context. Settled occupancy at the normal target
 does not open a capacity episode. Investigate pending publication reconciliation
 and follow the [capacity runbook](deployment.md#capacity-and-recovery) for

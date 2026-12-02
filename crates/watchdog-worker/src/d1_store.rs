@@ -143,7 +143,11 @@ impl<'a> D1Store<'a> {
 
     pub(crate) async fn monitor_observations(&self) -> Result<Vec<Value>, StoreError> {
         self.all(
-            "SELECT monitor_id, status, last_check_at, last_error_class FROM monitor_state",
+            "SELECT monitors.monitor_id, s.status, s.last_check_at, s.last_error_class,
+                    h.received_at, h.reported_at, h.loop_at, h.progress_changed_at, h.idle
+             FROM (SELECT monitor_id FROM monitor_state UNION SELECT monitor_id FROM heartbeats) AS monitors
+             LEFT JOIN monitor_state s ON s.monitor_id = monitors.monitor_id
+             LEFT JOIN heartbeats h ON h.monitor_id = monitors.monitor_id",
             &[],
         )
         .await

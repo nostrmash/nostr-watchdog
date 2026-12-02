@@ -84,6 +84,16 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
                 let observed = observations
                     .iter()
                     .find(|row| row["monitor_id"] == monitor.id);
+                let heartbeat = (monitor.kind == watchdog_core::CheckKind::SignedHeartbeat).then(|| {
+                    let value = |key| observed.and_then(|row| row[key].as_i64());
+                    serde_json::json!({
+                        "receivedAt": value("received_at"), "reportedAt": value("reported_at"),
+                        "jobLoopAt": value("loop_at"), "progressChangedAt": value("progress_changed_at"),
+                        "idle": value("idle").map(|idle| idle != 0),
+                        "staleAfterSeconds": settings.stale_seconds,
+                        "progressAfterSeconds": settings.progress_seconds,
+                    })
+                });
                 serde_json::json!({
                     "id": monitor.id, "projectId": monitor.project_id, "enabled": enabled,
                     "status": if enabled {
@@ -91,6 +101,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
                     } else { "disabled" },
                     "lastCheckedAt": observed.and_then(|row| row["last_check_at"].as_i64()),
                     "errorCode": observed.and_then(|row| row["last_error_class"].as_str()),
+                    "heartbeat": heartbeat,
                 })
             })
             .collect();
