@@ -19,6 +19,11 @@ PUBLISH_GATEWAY_HEALTH_TOKEN=
 # Optional non-secret overrides. Real service URLs stay out of git.
 # ADMIN_NPUB=npub1...
 # PROJECT_RECIPIENTS={"smartflowsocial":"npub1...","nostrmash":"npub1..."}
+# MARMOT_CONVERSATION_MODE=direct
+# MARMOT_SMARTFLOWSOCIAL_CONVERSATION_MODE=group
+# MARMOT_SMARTFLOWSOCIAL_GROUP_NAME=SmartFlowSocial Alerts
+# MARMOT_NOSTRMASH_CONVERSATION_MODE=direct
+# MARMOT_NOSTRMASH_GROUP_NAME=NostrMash Alerts
 # BOOTSTRAP_RELAYS=wss://relay.example,wss://relay-two.example
 # ENABLE_SFS_WEB=false
 # SFS_WEB_READY_URL=https://app.example/healthcheck

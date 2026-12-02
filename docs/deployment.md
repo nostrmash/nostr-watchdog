@@ -48,13 +48,13 @@ The shipped image supports Linux amd64. It runs as UID 10001 with `/data/watchdo
 
 ## Cloudflare production
 
-| Component | Production configuration |
-| --- | --- |
-| Public operational Worker | `nostr-watchdog` at `https://nostr-watchdog.birwix.workers.dev`, managed by `wrangler.production.toml` |
-| Operational storage | The existing `nostr-watchdog` D1 database through `DB` |
-| Scheduled jobs | Checks and dispatch each minute, vendor updates each hour |
-| Private cryptographic Worker | `nostr-watchdog-marmot`, managed by `wrangler.marmot-production.toml` |
-| Private cryptographic storage | The SQLite-backed `MarmotSender` Durable Object class created by migration `v1` |
+| Component                     | Production configuration                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Public operational Worker     | `nostr-watchdog` at `https://nostr-watchdog.birwix.workers.dev`, managed by `wrangler.production.toml` |
+| Operational storage           | The existing `nostr-watchdog` D1 database through `DB`                                                 |
+| Scheduled jobs                | Checks and dispatch each minute, vendor updates each hour                                              |
+| Private cryptographic Worker  | `nostr-watchdog-marmot`, managed by `wrangler.marmot-production.toml`                                  |
+| Private cryptographic storage | The SQLite-backed `MarmotSender` Durable Object class created by migration `v1`                        |
 
 The operational manifest binds `MARMOT_SENDER` to the private script by name. Leave both `workers.dev` and preview URLs disabled on the private Worker, with no route or domain. Both Workers use the Paid account CPU budget of 30 seconds. Preserve the production monitor and recipient variables already attached to the operational Worker. Set project routing flags on that Worker so they survive subsequent deployments. `MARMOT_BOOTSTRAP_RELAYS` configures initial Marmot key-package discovery without changing the existing NIP-17 `BOOTSTRAP_RELAYS`.
 
@@ -86,6 +86,85 @@ pnpm deploy:production
 ### Capacity and recovery
 
 Watch `authority.storageCapacity` in the authenticated project diagnostics, including sealed state size, publication journal, retired operations, and the largest history bucket. Watch pending operation age and collect CPU, wall time, exceptions, and Durable Object storage from the production account. Preserve the same namespace and storage key throughout code rollbacks and redeployments. [Rollback procedure](migration.md#production-rollback)
+
+## Marmot conversation modes
+
+Configure modes on the operational Worker or in the native `[vars]` table. Precedence is project override, global mode, then `direct`. Values are `direct` and `group`. An invalid value fails validation. Group mode requires a nonempty project name no longer than 256 UTF-8 bytes after trimming. A group name has no effect in direct mode.
+
+Both projects use their existing sender identity in a direct WhiteNoise chat.
+
+```dotenv
+MARMOT_CONVERSATION_MODE=direct
+```
+
+SmartFlowSocial uses a named group and NostrMash inherits direct mode.
+
+```dotenv
+MARMOT_CONVERSATION_MODE=direct
+MARMOT_SMARTFLOWSOCIAL_CONVERSATION_MODE=group
+MARMOT_SMARTFLOWSOCIAL_GROUP_NAME=SmartFlowSocial Alerts
+```
+
+For NostrMash the override keys are `MARMOT_NOSTRMASH_CONVERSATION_MODE` and `MARMOT_NOSTRMASH_GROUP_NAME`. Both modes authorize one configured recipient account per project. `PROJECT_RECIPIENTS` still maps project IDs to a single public key, and `ADMIN_NPUB` remains the fallback when the map is absent. Multiple distinct recipient accounts are unsupported. The canonical roster can contain multiple MLS devices for either authorized account. Cloudflare founder discovery can select up to five eligible public device packages for the recipient.
+
+### Migrate the existing production conversations
+
+Wait for the feature PR's six CI jobs and an isolated rehearsal before merging. Workers Builds deploys from `main`. Keep branch previews disabled and keep the existing sender keys, private Durable Object namespace, encryption key, and D1 binding during the rollout.
+
+After deployment, the authenticated `GET /v1/diagnostics/marmot?project=<id>` reports the desired and canonical active modes. For the existing `watchdog` groups, expect `configuredConversationMode: direct`, `activeConversationMode: group`, and `migrationRequired: true`. The current conversations continue to receive alerts. Keep scheduled Marmot sync enabled for both projects during the migration.
+
+Run the following definitions in an operator shell. Use a hidden prompt for the existing operational bearer token.
+
+```bash
+read -r -s watchdog_operator_token
+watchdog_url=https://nostr-watchdog.birwix.workers.dev
+watchdog_request() {
+  printf 'Authorization: Bearer %s\n' "$watchdog_operator_token" |
+    curl --fail-with-body --silent --show-error --header @- "$@"
+}
+watchdog_migrate() {
+  watchdog_request "$watchdog_url/v1/diagnostics/marmot/onboard" \
+    --json "{\"projectId\":\"$1\",\"operationId\":\"$2\",\"migration\":\"$3\"}"
+}
+```
+
+Run each stage for SmartFlowSocial first. Repeat it for NostrMash after acceptance.
+
+```bash
+watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=smartflowsocial"
+watchdog_migrate smartflowsocial production-smartflowsocial-direct-v1 prepare
+
+watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=nostrmash"
+watchdog_migrate nostrmash production-nostrmash-direct-v1 prepare
+```
+
+Keep the same operation ID when retrying after a network error or restart. Inspect diagnostics, accept the candidate in WhiteNoise, and leave the app open until `authority.pendingMigration.testReady` is true on Cloudflare. The candidate must complete synchronization after preparation and have an acknowledged Welcome, observed recipient participation, exactly the authorized member accounts, and an active recipient token. The app should show the sender's existing name and avatar. The previous conversation continues serving alerts during preparation.
+
+Lock the iPhone before the controlled test and record the displayed notification. On Cloudflare wait for the test response to show `messageState: relay_accepted` and `pushState: relay_accepted`. Retrying `test` uses the recorded alert identity.
+
+```bash
+watchdog_migrate smartflowsocial production-smartflowsocial-direct-v1 test
+watchdog_migrate nostrmash production-nostrmash-direct-v1 test
+```
+
+After observing the test in WhiteNoise and checking the recorded evidence, explicitly commit each route.
+
+```bash
+watchdog_migrate smartflowsocial production-smartflowsocial-direct-v1 commit
+watchdog_migrate nostrmash production-nostrmash-direct-v1 commit
+watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=smartflowsocial"
+watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=nostrmash"
+```
+
+A successful commit returns `migrationStatus: committed`. While it reports `source_operations_pending`, allow the old outbox to reconcile and retry the same commit. Keep historical operation identities and storage intact if an operation needs manual recovery. Confirm a fresh scheduled alert in each new conversation. The owner may archive the old chats in WhiteNoise after acceptance. [Phone acceptance](acceptance.md#cloudflare)
+
+For native use the same endpoint on the local operational service. Check the `targetReadiness` returned by `prepare` for current membership and active recipient tokens. Verify the controlled test's application-message receipt and observe the phone before committing. Native MDK cannot report per-alert push acknowledgement to Watchdog.
+
+### Rollback
+
+Before commit, use the same operation ID with `cancel` to abandon the candidate and keep the source active. Retry any unfinished test reconciliation before cancelling. After commit, set the desired mode back to the original mode. For the original Cloudflare production chats set each project's mode to `group` and its name to `watchdog`. Run `prepare`, `test`, and `commit` with a **new** operation ID. The retained matching conversation can be reused once current membership and token readiness are verified. Keep the old chat until the rollback window closes.
+
+A Worker version rollback alone leaves persistent routing and operation records at their current state. Preserve both bindings and use the explicit conversation procedure for routing rollback.
 
 ## Isolated Cloudflare staging
 

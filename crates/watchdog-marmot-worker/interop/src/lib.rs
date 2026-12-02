@@ -10,7 +10,7 @@ use cgka_engine::{Engine, EngineBuilder, FeatureRegistry};
 use cgka_traits::app_components::{NOSTR_ROUTING_COMPONENT_ID, default_group_components};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::storage::MessageStorage;
+use cgka_traits::storage::{CommittedRosterStorage, MessageStorage};
 use cgka_traits::{
     CgkaEngine, EpochId, GroupEvent, GroupId, KeyPackage, MessageId, SendIntent, SendResult,
     TransportMessage,
@@ -18,7 +18,7 @@ use cgka_traits::{
 use k256::schnorr::SigningKey;
 use k256::schnorr::signature::hazmat::PrehashSigner;
 use nostr::key::{Keys, SecretKey};
-use storage_sqlite::SqliteAccountStorage;
+use storage_sqlite::{ChatListRow, SelfMembership, SqliteAccountStorage, StoredAccountGroup, StoredAccountState};
 use transport_nostr_peeler::NostrMlsPeeler;
 
 pub struct OfficialRecipient {
@@ -50,6 +50,48 @@ impl OfficialRecipient {
             }
         }
         Err("could not derive a Nostr identity".into())
+    }
+
+    pub fn second_device(&self) -> Result<Self, String> {
+        Ok(Self {
+            storage: SqliteAccountStorage::in_memory_for_test().map_err(|error| error.to_string())?,
+            keys: self.keys.clone(),
+            proof: self.proof.clone(),
+            extra_components: self.extra_components.clone(),
+            features: FeatureRegistry::new(),
+        })
+    }
+
+    /// Build the official SQLite chat-list row from the recipient's joined
+    /// MLS state, including the number of committed accounts.
+    pub fn project_chat(&self, id: &GroupId) -> Result<ChatListRow, String> {
+        let group = self.engine()?.group_record(id).map_err(|error| error.to_string())?;
+        let roster = self.storage.committed_roster(id).map_err(|error| error.to_string())?
+            .ok_or("official recipient has no committed roster")?;
+        let id = hex::encode(id.as_slice());
+        let local = self.public_key_hex();
+        let projection = StoredAccountState {
+            label: local.clone(),
+            groups: vec![StoredAccountGroup {
+                group_id_hex: id.clone(), endpoint: String::new(),
+                profile_name: group.name, profile_description: group.description,
+                member_count: Some(roster.members.ids().len() as u64),
+                direct_member_ids_hex: None,
+                presentation_member_ids_hex: Some(roster.members.ids().iter().map(|member| hex::encode(member.as_slice())).collect()),
+                archived: false, pending_confirmation: false,
+                self_membership: SelfMembership::Member,
+                admin_keys_hex: String::new(), image_hash_hex: String::new(),
+                image_key_hex: String::new(), image_nonce_hex: String::new(), image_media_type: None,
+                welcomer_account_id_hex: None, via_welcome_message_id_hex: None,
+                nostr_routing_last_epoch: group.epoch.0, prior_nostr_routes: Vec::new(), components: Vec::new(),
+                image_upload_key_hex: String::new(),
+            }],
+            ..StoredAccountState::default()
+        };
+        let app = self.storage.app_storage();
+        app.save_account_projection_state(&projection, 256, 60).map_err(|error| error.to_string())?;
+        app.refresh_chat_list_row(&local, &id, &|_, _| false)
+            .map_err(|error| error.to_string())?.ok_or_else(|| "official projection did not produce a chat row".into())
     }
 
     pub fn with_app_capabilities(
@@ -175,6 +217,12 @@ impl OfficialRecipient {
             SendResult::ApplicationMessage { msg, .. } => Ok(msg),
             other => Err(format!("official client chat returned {other:?}")),
         }
+    }
+
+    pub fn group_route(&self, id: &GroupId) -> Result<Vec<u8>, String> {
+        let bytes = self.engine()?.app_component(id, NOSTR_ROUTING_COMPONENT_ID)
+            .map_err(|error| error.to_string())?.ok_or("missing group route")?;
+        Ok(cgka_traits::app_components::decode_nostr_routing_v1(&bytes)?.nostr_group_id.to_vec())
     }
 
     pub fn epoch(&self, group_id: &GroupId) -> Result<u64, String> {

@@ -23,11 +23,11 @@ Incident thresholds, monitor status, alert text, SSRF checks, heartbeat canonica
 
 Transports are independent. One failure does not cancel the others.
 
-| Transport | Role |
-| --- | --- |
-| Marmot | Preferred once the project conversation and recipient token are ready. The native helper calls `marmot-app` create, send, and catch-up. Membership other than the sender and configured recipient fails closed. The operational Worker calls Durable Object class `MarmotSender` through the `MARMOT_SENDER` binding on `nostr-watchdog-marmot`. |
-| NIP-17 | Default compatibility transport. The native process stores the gift wrap and retries that event. The operational Worker also persists the signed gift wrap and retries the original bytes. |
-| Telegram | Optional. `dual` sends it with the Nostr alert for critical open, remind, and close. `nostr_fallback` sends one Telegram after the first critical NIP-17 or Marmot failure. |
+| Transport | Role                                                                                                                                                                                                                                                                                                                                             |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Marmot    | Preferred once the project conversation and recipient token are ready. The native helper calls `marmot-app` create, send, and catch-up. Membership other than the sender and configured recipient fails closed. The operational Worker calls Durable Object class `MarmotSender` through the `MARMOT_SENDER` binding on `nostr-watchdog-marmot`. |
+| NIP-17    | Default compatibility transport. The native process stores the gift wrap and retries that event. The operational Worker also persists the signed gift wrap and retries the original bytes.                                                                                                                                                       |
+| Telegram  | Optional. `dual` sends it with the Nostr alert for critical open, remind, and close. `nostr_fallback` sends one Telegram after the first critical NIP-17 or Marmot failure.                                                                                                                                                                      |
 
 NIP-04 is not implemented.
 
@@ -46,5 +46,9 @@ The native process wakes about once a minute, runs due monitors with the configu
 ## Cloudflare
 
 The operational Worker separates monitoring and delivery from per-project Marmot synchronization and maintenance. The cryptographic Worker runs the official MDK engine with a synchronous storage provider and stores a sealed account per SQLite Durable Object. Each retirement commits the sealed account and authenticated history index in one SQLite transaction. Relay I/O happens after cryptographic admission. The operational Worker keeps only sanitized evidence.
+
+Both runtimes use the same conversation-mode policy. MDK projects an unnamed MLS chat with two distinct account IDs as direct. Each account can have multiple leaves. A nonempty profile name yields a group row. The roster component `0x800e` identifies the hidden account device-management group. WhiteNoise iOS reads MDK's presented chat-list projection. New direct chats use an empty profile name and description and normal Nostr routing, so WhiteNoise can render the other account's identity. [Pinned MDK projection](https://github.com/marmot-protocol/mdk/blob/ca52a04718628f08ed76b777df9c444594074182/crates/storage-sqlite/src/app/chat_list.rs) [WhiteNoise iOS projection client](https://github.com/marmot-protocol/whitenoise-ios/blob/develop/whitenoise-ios/Chats/ChatListProjectionClient.swift)
+
+A conversation migration keeps the source active while preparing a candidate under the same sender and recipient. On Cloudflare the candidate, Welcome and operation bindings live in sealed account state, with individual relay acknowledgements and group-scoped sync cursors. The native helper uses official direct discovery or named chat-list lookup and persists the candidate and cutover with its conversation journal. Cutover changes the pointer for new operations after readiness, a controlled test, and source reconciliation. Both retain historical conversation and operation records. The migration uses an existing suitable conversation or creates one with official metadata. An in-place conversion of a historical production group has not been qualified.
 
 `tests/runtime/worker-scheduled.sh` covers the operational D1 adapter in workerd. The paired workerd suite exercises the private binding from a scheduled incident to an independent MDK recipient, including trigger reconciliation and restart. The [production runbook](deployment.md#cloudflare-production) covers the deployed pair and the existing operational D1 database.

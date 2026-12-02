@@ -13,7 +13,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
-use watchdog_core::catalog::{project_by_id, project_recipient};
+use watchdog_core::catalog::project_by_id;
+use watchdog_core::marmot_conversation::{configured_recipient, ConversationConfig};
 use watchdog_core::settings::load_settings;
 use watchdog_engine::DeliveryOutcome;
 use watchdog_notify::{public_key_hex, recipient_pubkey};
@@ -45,13 +46,18 @@ pub async fn deliver(
         return failed("project_invalid");
     };
     let nsec = get(project.sender_secret);
-    let Some(recipient_raw) =
-        project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id)
-    else {
-        return failed("recipient_missing");
-    };
+    let recipient_raw =
+        match configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id) {
+            Ok(recipient) => recipient,
+            Err("recipient_unconfigured") => return failed("recipient_missing"),
+            Err(error) => return failed(error),
+        };
     let Ok(recipient) = recipient_pubkey(&recipient_raw) else {
         return failed("recipient_invalid");
+    };
+    let conversation = match conversation_config(vars, project.id) {
+        Ok(conversation) => conversation,
+        Err(error) => return failed(error),
     };
     if ensure_helper(vars, &socket).await.is_err() {
         return pending("marmot_helper_unavailable");
@@ -80,7 +86,14 @@ pub async fn deliver(
             row,
             claim,
             settings.delivery_claim_ms,
-            ensure_onboard(&socket, &nsec, &settings.bootstrap, &recipient, &setup),
+            ensure_onboard(
+                &socket,
+                &nsec,
+                &settings.bootstrap,
+                &recipient,
+                &setup,
+                &conversation,
+            ),
         )
         .await
         {
@@ -140,7 +153,7 @@ pub async fn deliver(
                     json!({
                         "op": "create_group",
                         "account": account,
-                        "name": format!("watchdog-{}", project.id),
+                        "conversation": conversation,
                         "members": [recipient]
                     }),
                     Duration::from_secs(90),
@@ -178,7 +191,7 @@ pub async fn deliver(
         call(
             &socket,
             json!({
-                "op": "send",
+                "op": "deliver",
                 "alert": row.id,
                 "project": row.project_id,
                 "account": account,
@@ -195,14 +208,7 @@ pub async fn deliver(
         Err(error) => return pending_phase(&error, "completion_unknown", "not_attempted"),
     };
     if sent.get("ok") != Some(&Value::Bool(true)) {
-        remember(
-            store,
-            row,
-            &account,
-            &recipient,
-            Some(&group),
-            error_code(&sent),
-        );
+        remember(store, row, &account, &recipient, None, error_code(&sent));
         return outcome_from_error(&sent, true);
     }
     let message_id = sent
@@ -211,7 +217,7 @@ pub async fn deliver(
         .and_then(|ids| ids.first())
         .and_then(Value::as_str)
         .map(str::to_string);
-    remember(store, row, &account, &recipient, Some(&group), None);
+    remember(store, row, &account, &recipient, None, None);
     outcome_from_send(&sent, message_id)
 }
 
@@ -515,6 +521,7 @@ async fn ensure_onboard(
     relays: &[String],
     recipient: &str,
     setup: &OnboardRequest,
+    conversation: &ConversationConfig,
 ) -> Result<(String, String), DeliveryOutcome> {
     let expected = public_key_hex(nsec).map_err(|_| failed("sender_key_invalid"))?;
     let status = call(
@@ -560,7 +567,8 @@ async fn ensure_onboard(
             "nsec": nsec,
             "relays": relays,
             "recipient": recipient,
-            "replace": setup.replace
+            "replace": setup.replace,
+            "conversation": conversation
         }),
         Duration::from_secs(90),
     )
@@ -892,29 +900,42 @@ pub async fn operator_onboard(
     if nsec.is_empty() {
         return Err("sender_key_missing".to_string());
     }
-    let Some(recipient_raw) =
-        project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id)
-    else {
-        return Err("recipient_missing".to_string());
-    };
+    let recipient_raw =
+        configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id).map_err(
+            |error| {
+                if error == "recipient_unconfigured" {
+                    "recipient_missing"
+                } else {
+                    error
+                }
+            },
+        )?;
     let recipient =
         recipient_pubkey(&recipient_raw).map_err(|_| "recipient_invalid".to_string())?;
     let Some(socket) = socket_path(vars) else {
         return Err("marmot_helper_unconfigured".to_string());
     };
     ensure_helper(vars, &socket).await?;
+    let conversation = conversation_config(vars, project.id)?;
     let settings = load_settings(&get);
     let setup = OnboardRequest {
         operation_id: operation_id.to_string(),
         replace,
     };
-    let (account, group) = ensure_onboard(&socket, &nsec, &settings.bootstrap, &recipient, &setup)
-        .await
-        .map_err(|outcome| {
-            outcome
-                .error
-                .unwrap_or_else(|| "onboard_failed".to_string())
-        })?;
+    let (account, group) = ensure_onboard(
+        &socket,
+        &nsec,
+        &settings.bootstrap,
+        &recipient,
+        &setup,
+        &conversation,
+    )
+    .await
+    .map_err(|outcome| {
+        outcome
+            .error
+            .unwrap_or_else(|| "onboard_failed".to_string())
+    })?;
     Ok(json!({
         "ok": true,
         "operationId": operation_id,
@@ -925,6 +946,90 @@ pub async fn operator_onboard(
         "group": group,
         "replace": replace
     }))
+}
+
+fn conversation_config(
+    vars: &HashMap<String, String>,
+    project: &str,
+) -> Result<ConversationConfig, &'static str> {
+    ConversationConfig::from_env(project, |key| vars.get(key).map(String::as_str))
+}
+
+pub async fn conversation_readiness(
+    store: &SqliteStore,
+    vars: &HashMap<String, String>,
+    project: &str,
+) -> Value {
+    let conversation = match conversation_config(vars, project) {
+        Ok(conversation) => conversation,
+        Err(error) => return json!({"error": error}),
+    };
+    let Some(row) = store.marmot_project(project).ok().flatten() else {
+        return json!({"configuredConversationMode": conversation.mode});
+    };
+    let Some(socket) = socket_path(vars) else {
+        return json!({"configuredConversationMode": conversation.mode, "binding": "helper_unconfigured"});
+    };
+    call(&socket, json!({
+        "op": "conversation_readiness", "account": row.pubkey, "recipient": row.peer_pubkey,
+        "group": row.group_id_hex, "conversation": conversation,
+    }), Duration::from_secs(3)).await.unwrap_or_else(|_| {
+        json!({"configuredConversationMode": conversation.mode, "binding": "helper_unavailable"})
+    })
+}
+
+pub async fn operator_migrate(
+    store: &SqliteStore,
+    vars: &HashMap<String, String>,
+    project: &str,
+    operation: &str,
+    action: &str,
+) -> Result<Value, String> {
+    let config = project_by_id(project).ok_or("project_invalid")?;
+    let get = |key: &str| vars.get(key).map(String::as_str).unwrap_or_default();
+    let account = public_key_hex(get(config.sender_secret)).map_err(|_| "sender_key_invalid")?;
+    let recipient = configured_recipient(get("PROJECT_RECIPIENTS"), get("ADMIN_NPUB"), project)?;
+    let recipient = recipient_pubkey(&recipient).map_err(|_| "recipient_invalid")?;
+    let conversation = conversation_config(vars, project)?;
+    let row = store
+        .marmot_project(project)
+        .map_err(|_| "marmot_binding_unavailable")?
+        .ok_or("marmot_binding_unavailable")?;
+    if row.pubkey.as_deref() != Some(&account) || row.peer_pubkey.as_deref() != Some(&recipient) {
+        return Err("operation_identity_mismatch".into());
+    }
+    let socket = socket_path(vars).ok_or("marmot_helper_unconfigured")?;
+    ensure_helper(vars, &socket).await?;
+    let response = call(&socket, json!({
+        "op": "migrate", "project": project, "action": action, "operation_id": operation,
+        "account": account, "recipient": recipient, "group": row.group_id_hex, "conversation": conversation,
+    }), Duration::from_secs(90)).await?;
+    if response["ok"] != true {
+        return Err(error_code(&response).unwrap_or("migration_failed").into());
+    }
+    if action == "commit"
+        && response["migrationStatus"] == "committed"
+        && response["targetConversationId"] == response["activeConversationId"]
+    {
+        if !store
+            .switch_marmot_conversation(
+                project,
+                &account,
+                &recipient,
+                response["sourceConversationId"]
+                    .as_str()
+                    .ok_or("migration_response_invalid")?,
+                response["targetConversationId"]
+                    .as_str()
+                    .ok_or("migration_response_invalid")?,
+                now_ms(),
+            )
+            .map_err(|_| "migration_projection_pending")?
+        {
+            return Err("migration_projection_pending".into());
+        }
+    }
+    Ok(response)
 }
 
 fn now_ms() -> i64 {
