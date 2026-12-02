@@ -20,6 +20,13 @@ The native helper calls `MarmotAppRuntime::submit_text` with the alert ID as the
 
 The Cloudflare Marmot Worker processes signed recipient gossip, checks the active group, leaf and full capability identity, and generates kind-446 notification rumors. It publishes each gift wrap, records the relay acknowledgement for its exact event ID, and retries unresolved targets independently. Telegram fallback uses an independent outbox row. Both operational stores keep sanitized evidence.
 
+The sender reads MDK's authenticated canonical device roster to check existing
+wake capabilities after an epoch changes. An eligible device can keep its
+capability through key updates that preserve its leaf. If MDK reports that a
+device leaf left or was replaced, the authority retires the stored capability.
+It requires a newer owner-signed announcement from the current device before
+using that slot again. Signed token revocations remain enforced independently.
+
 ## Identity
 
 Each project keeps its own sender. SmartFlowSocial uses `SFS_BOT_NSEC`. NostrMash uses `NOSTRMASH_BOT_NSEC`. The operator's personal key is not a sender. Development must use separate test keys and a test WhiteNoise account. Do not point staging at the production recipient.

@@ -500,11 +500,27 @@ impl MemoryMdkStorage {
         })
     }
 
-    pub fn retire_leaf(&self, group_id_hex: &str, leaf_index: u32) -> StorageResult<()> {
+    pub fn retire_leaf(
+        &self,
+        group_id_hex: &str,
+        member_id_hex: &str,
+        leaf_index: u32,
+    ) -> StorageResult<()> {
         self.mutate(|state| {
             for leaf in state.observed_leaves.iter_mut() {
-                if leaf.group_id_hex == group_id_hex && leaf.leaf_index == leaf_index {
+                if leaf.group_id_hex == group_id_hex
+                    && leaf.member_id_hex == member_id_hex
+                    && leaf.leaf_index == leaf_index
+                {
                     leaf.removed = true;
+                }
+            }
+            for wake in &mut state.wakes {
+                if wake.group_id_hex == group_id_hex
+                    && wake.member_id_hex == member_id_hex
+                    && wake.leaf_index == leaf_index
+                {
+                    wake.leaf_retired = true;
                 }
             }
             Ok(())

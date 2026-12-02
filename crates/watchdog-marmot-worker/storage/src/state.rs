@@ -1291,6 +1291,14 @@ pub struct StoredWake {
     pub encrypted_token: Vec<u8>,
     pub owner_sig: String,
     pub removed: bool,
+    /// Local MLS membership removed or replaced the device that owned this
+    /// version. Keep its signed record to fence replay until renewed by the owner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub leaf_retired: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Engine-reported device leaf. Positions are not inferred from member count.
