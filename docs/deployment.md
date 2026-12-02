@@ -105,6 +105,14 @@ available event IDs, publication states, and counters. The lookup does not
 requeue the operation or publish events. Keep ambiguous historical rows
 quarantined in the failed outbox until there is authoritative evidence.
 
+When MDK applies a retained MLS commit during send preparation, the branch
+pin can change before encryption. The authority rechecks membership and
+re-pins once in the same engine after MDK confirms this specific pre-encryption
+refusal. It records convergence effects and the single signed application
+event together before relay publication. An unsettled or second changed epoch
+still returns a retryable admission error. Keep the same operation ID when the
+dispatcher reconciles any uncertain reply.
+
 ## Marmot conversation modes
 
 Configure modes on the operational Worker or in the native `[vars]` table. Precedence is project override, global mode, then `direct`. Values are `direct` and `group`. An invalid value fails validation. Group mode requires a nonempty project name no longer than 256 UTF-8 bytes after trimming. A group name has no effect in direct mode.
