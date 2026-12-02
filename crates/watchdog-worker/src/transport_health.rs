@@ -354,12 +354,16 @@ pub(crate) async fn sample(
         let health: Health = serde_json::from_value(reading["health"].clone()).unwrap_or_default();
         let mut episode: Episode =
             serde_json::from_value(previous["episodes"][key].clone()).unwrap_or_default();
-        let notice = episode.observe(health, now, threshold as u32);
         let critical_capacity = reading["warnings"].as_array().is_some_and(|warnings| {
             warnings
                 .iter()
                 .any(|warning| warning["level"] == json!(CapacityLevel::Critical))
         });
+        let notice = if key == "capacity" {
+            episode.observe_capacity(health, critical_capacity, now, threshold as u32)
+        } else {
+            episode.observe(health, now, threshold as u32)
+        };
         let severity =
             if key == "capacity" && !critical_capacity && notice != Some(Notice::Recovered) {
                 Severity::Warning
@@ -372,10 +376,10 @@ pub(crate) async fn sample(
                 && settings.alerts_enabled
                 && !pending_notices.is_some_and(|ids| ids.iter().any(|id| id == &monitor))
             {
-                let phase = if notice == Notice::Degraded {
-                    "open"
-                } else {
-                    "recovery"
+                let (phase, description) = match notice {
+                    Notice::Degraded => ("open", "degraded"),
+                    Notice::Critical => ("critical", "critical"),
+                    Notice::Recovered => ("recovery", "recovered"),
                 };
                 let condition = if key == "capacity" {
                     "Marmot storage capacity"
@@ -426,7 +430,7 @@ pub(crate) async fn sample(
                     "monitorId": monitor, "projectId": project.id,
                     "dedupeKey": format!("transport-health:{}:{key}:{}:{phase}", project.id, episode.started_at.unwrap_or(now)),
                     "destination": destination.as_str(), "severity": severity.as_str(),
-                    "text": format!("Nostr Watchdog: {condition} {phase}\nProject: {}\n{reason}\nIndependent transport: {}",
+                    "text": format!("Nostr Watchdog: {condition} {description}\nProject: {}\n{reason}\nIndependent transport: {}",
                         project.display_name, display(destination)),
                 }));
                 episode.record_notice(notice);

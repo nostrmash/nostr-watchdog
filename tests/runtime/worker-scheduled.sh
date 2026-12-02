@@ -415,6 +415,18 @@ status, body = post('{"progress":"cursor-a"}', older, "nonce-runtime-0000003")
 assert status == 409 and b"stale" in body, (status, body)
 PY
 
+curl -fsS --max-time 10 -H "authorization: Bearer runtime-operator-token" \
+    "http://127.0.0.1:${worker_port}/v1/diagnostics/monitors" -o "$persist/monitors.json"
+python3 - "$persist/monitors.json" <<'PY'
+import json, sys
+monitors = json.load(open(sys.argv[1]))["monitors"]
+heartbeat = next(monitor["heartbeat"] for monitor in monitors if monitor["id"] == "sfs-worker")
+assert heartbeat["receivedAt"] >= heartbeat["reportedAt"] > 0, heartbeat
+assert heartbeat["progressChangedAt"] == heartbeat["receivedAt"], heartbeat
+assert heartbeat["staleAfterSeconds"] >= 30, heartbeat
+assert heartbeat["jobLoopAt"] is None, heartbeat
+PY
+
 echo "d1 adapter fences"
 curl -fsS --max-time 20 -H "authorization: Bearer runtime-operator-token" -H "content-type: application/json" -X POST "http://127.0.0.1:${worker_port}/v1/diagnostics/runtime-fence" -o "$persist/fence.json"
 python3 - "$persist/fence.json" <<'PY'

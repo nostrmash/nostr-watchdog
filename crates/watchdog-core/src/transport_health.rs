@@ -37,11 +37,16 @@ pub struct Episode {
     pub opened: bool,
     pub failing_samples: u32,
     pub healthy_samples: u32,
+    #[serde(default)]
+    pub critical_samples: u32,
+    #[serde(default)]
+    pub critical_notified: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Notice {
     Degraded,
+    Critical,
     Recovered,
 }
 
@@ -81,8 +86,33 @@ impl Episode {
     pub fn record_notice(&mut self, notice: Notice) {
         match notice {
             Notice::Degraded => self.opened = true,
+            Notice::Critical => {
+                self.opened = true;
+                self.critical_notified = true;
+            }
             Notice::Recovered => *self = Self::default(),
         }
+    }
+
+    pub fn observe_capacity(
+        &mut self,
+        health: Health,
+        critical: bool,
+        now: i64,
+        open_after: u32,
+    ) -> Option<Notice> {
+        let notice = self.observe(health, now, open_after);
+        if !critical {
+            self.critical_samples = 0;
+            return notice;
+        }
+        self.critical_samples = self.critical_samples.saturating_add(1);
+        if notice == Some(Notice::Degraded)
+            || (self.opened && !self.critical_notified && self.critical_samples >= open_after)
+        {
+            return Some(Notice::Critical);
+        }
+        notice
     }
 }
 
@@ -165,5 +195,29 @@ mod tests {
         assert_eq!(journal(103).level(80, 95), Some(CapacityLevel::Warning));
         assert_eq!(journal(121).level(80, 95), Some(CapacityLevel::Warning));
         assert_eq!(journal(122).level(80, 95), Some(CapacityLevel::Critical));
+    }
+
+    #[test]
+    fn a_capacity_episode_escalates_once_after_sustained_critical_pressure() {
+        let mut episode = Episode::default();
+        let mut observe = |sample, critical| {
+            let notice = episode.observe_capacity(Health::Degraded, critical, sample, 2);
+            if let Some(notice) = notice {
+                episode.record_notice(notice);
+            }
+            notice
+        };
+        assert_eq!(observe(1, false), None);
+        assert_eq!(observe(2, false), Some(Notice::Degraded));
+        assert_eq!(observe(3, true), None);
+        assert_eq!(observe(4, false), None);
+        assert_eq!(observe(5, true), None);
+        assert_eq!(observe(6, true), Some(Notice::Critical));
+        assert_eq!(observe(7, true), None);
+        assert_eq!(episode.observe_capacity(Health::Healthy, false, 8, 2), None);
+        assert_eq!(
+            episode.observe_capacity(Health::Healthy, false, 9, 2),
+            Some(Notice::Recovered)
+        );
     }
 }
