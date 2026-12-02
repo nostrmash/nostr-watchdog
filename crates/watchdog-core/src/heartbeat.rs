@@ -110,3 +110,29 @@ pub fn parse_heartbeat(value: &serde_json::Value) -> Result<HeartbeatPayload, ()
         loop_at,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_signed_traffic_cannot_hide_a_stale_claim_loop() {
+        let now = 14_000_000;
+        let mut row = HeartbeatRow {
+            received_at: now - 2_000,
+            progress_token: Some("1795985730:389477".into()),
+            progress_changed_at: now - 2_000,
+            idle: false,
+            loop_at: Some(now - 7_200_000),
+        };
+        assert_eq!(
+            evaluate_heartbeat(Some(&row), now, 180, 600).status,
+            MonitorStatus::Down
+        );
+        row.loop_at = Some(now - 1_000);
+        assert_eq!(
+            evaluate_heartbeat(Some(&row), now, 180, 600).status,
+            MonitorStatus::Healthy
+        );
+    }
+}

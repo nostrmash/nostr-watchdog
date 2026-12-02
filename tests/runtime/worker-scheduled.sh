@@ -415,6 +415,19 @@ status, body = post('{"progress":"cursor-a"}', older, "nonce-runtime-0000003")
 assert status == 409 and b"stale" in body, (status, body)
 PY
 
+monitor_auth_header=$(sed -n 's/^OPERATOR_TOKEN = "\(.*\)"$/authorization: Bearer \1/p' "$config")
+curl -fsS --max-time 10 -H "$monitor_auth_header" \
+    "http://127.0.0.1:${worker_port}/v1/diagnostics/monitors" -o "$persist/monitors.json"
+python3 - "$persist/monitors.json" <<'PY'
+import json, sys
+monitors = json.load(open(sys.argv[1]))["monitors"]
+heartbeat = next(monitor["heartbeat"] for monitor in monitors if monitor["id"] == "sfs-worker")
+assert heartbeat["receivedAt"] >= heartbeat["reportedAt"] > 0, heartbeat
+assert heartbeat["progressChangedAt"] == heartbeat["receivedAt"], heartbeat
+assert heartbeat["staleAfterSeconds"] >= 30, heartbeat
+assert heartbeat["jobLoopAt"] is None, heartbeat
+PY
+
 echo "d1 adapter fences"
 curl -fsS --max-time 20 -H "authorization: Bearer runtime-operator-token" -H "content-type: application/json" -X POST "http://127.0.0.1:${worker_port}/v1/diagnostics/runtime-fence" -o "$persist/fence.json"
 python3 - "$persist/fence.json" <<'PY'
@@ -452,5 +465,12 @@ import sys, time
 # The fixture sleeps 5s. A 2s probe budget must return well before that.
 assert time.time() - float(sys.argv[1]) < 4, "scheduled probe ignored the timeout"
 PY
+
+echo "schema readiness on a missing index"
+d1 "DROP INDEX relay_list_cache_expiry" >/dev/null
+ready=$(curl -sS -o "$persist/schema-drift.txt" -w "%{http_code}" "http://127.0.0.1:${worker_port}/readyz")
+test "$ready" = "503"
+grep -q 'schema_not_ready' "$persist/schema-drift.txt"
+d1 "CREATE INDEX relay_list_cache_expiry ON relay_list_cache (expires_at)" >/dev/null
 
 echo "workerd suite passed"

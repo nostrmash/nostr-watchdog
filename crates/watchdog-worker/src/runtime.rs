@@ -28,6 +28,7 @@ use worker::{
 };
 
 use crate::d1_store::{self, D1Store};
+use crate::transport_health;
 
 pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     let path = req.path();
@@ -68,6 +69,54 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         marmot,
     };
     let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+    if req.method() == Method::Get && path == "/v1/diagnostics/monitors" {
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        let Ok(observations) = store.monitor_observations().await else {
+            return Response::error("monitor_status_unavailable", 503);
+        };
+        let monitors: Vec<_> = watchdog_core::catalog::monitors()
+            .into_iter()
+            .map(|monitor| {
+                let enabled = get(monitor.enable_var) == "true";
+                let observed = observations
+                    .iter()
+                    .find(|row| row["monitor_id"] == monitor.id);
+                let heartbeat = (monitor.kind == watchdog_core::CheckKind::SignedHeartbeat).then(|| {
+                    let value = |key| observed.and_then(|row| row[key].as_i64());
+                    serde_json::json!({
+                        "receivedAt": value("received_at"), "reportedAt": value("reported_at"),
+                        "jobLoopAt": value("loop_at"), "progressChangedAt": value("progress_changed_at"),
+                        "idle": value("idle").map(|idle| idle != 0),
+                        "staleAfterSeconds": settings.stale_seconds,
+                        "progressAfterSeconds": settings.progress_seconds,
+                    })
+                });
+                serde_json::json!({
+                    "id": monitor.id, "projectId": monitor.project_id, "enabled": enabled,
+                    "status": if enabled {
+                        observed.and_then(|row| row["status"].as_str()).unwrap_or("unverified")
+                    } else { "disabled" },
+                    "lastCheckedAt": observed.and_then(|row| row["last_check_at"].as_i64()),
+                    "errorCode": observed.and_then(|row| row["last_error_class"].as_str()),
+                    "heartbeat": heartbeat,
+                })
+            })
+            .collect();
+        return Response::from_json(&serde_json::json!({"monitors": monitors}));
+    }
+    if req.method() == Method::Get && path == "/v1/status/transports" {
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        return match transport_health::status(&store, now_ms()).await {
+            Ok(view) => Response::from_json(&view),
+            Err(_) => Response::error("transport_status_unavailable", 503),
+        };
+    }
     if let (Method::Get, ["", "v1", "outbox", id, "authority"]) =
         (req.method(), path.split('/').collect::<Vec<_>>().as_slice())
     {
@@ -169,6 +218,9 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         }
         ApiRequest::MarmotDiagnostic { project, .. } if response.status == 200 => {
             response.body["authority"] = notifier.marmot_evidence(&project).await;
+            if let Ok(health) = transport_health::project_view(&store, &project, now_ms()).await {
+                response.body["transportHealth"] = health;
+            }
             if response.body["authority"]["binding"] == "authenticated" {
                 response
                     .body
@@ -516,8 +568,38 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     futures_util::join!(
         run_operational_cycle(&store, &notifier, &settings, &get, started),
         drive_marmot_lifecycle(&store, &notifier, &settings, &get, started),
+        observe_transport_health(&store, &notifier, &settings, &get, started),
     );
     Ok(())
+}
+
+async fn observe_transport_health(
+    store: &D1Store<'_>,
+    notifier: &WorkerNotifier,
+    settings: &Settings,
+    get: &impl Fn(&str) -> String,
+    started: i64,
+) {
+    let owner = uuid::Uuid::new_v4().to_string();
+    let locked = store
+        .acquire_lease("transport-health", &owner, started + 55_000, started)
+        .await;
+    if !matches!(locked, Ok(true)) {
+        return;
+    }
+    futures_util::future::join_all(watchdog_core::catalog::PROJECTS.iter().map(|project| async {
+        let subjects = transport_health::subjects(
+            settings, get, project.id, notifier.marmot_identity(project.id).is_ok(),
+        );
+        let authority = if marmot_enabled_for(settings, get, project.id) {
+            notifier.marmot_evidence(project.id).await
+        } else {
+            Value::Null
+        };
+        if transport_health::sample(store, settings, get, project, &subjects, &authority, started).await.is_err() {
+            console_log!("{}", serde_json::json!({"event": "transport_health_sample_failed", "projectId": project.id, "observedAt": started}));
+        }
+    })).await;
 }
 
 async fn run_operational_cycle(
