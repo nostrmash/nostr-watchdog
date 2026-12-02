@@ -353,7 +353,7 @@ async fn a_persisted_group_is_not_onboarded_until_the_welcome_is_accepted() {
         .unwrap()
         .to_owned();
     cloud
-        .note_message_outcome("onboard-1", "rejected", &event_id, "wss://relay.example", "attempt-1")
+        .note_message_outcome("onboard-1", "rejected", &event_id, "wss://relay.example", "attempt-1", "relay_rejected")
         .await
         .unwrap();
     assert_eq!(
@@ -368,6 +368,7 @@ async fn a_persisted_group_is_not_onboarded_until_the_welcome_is_accepted() {
             &event_id,
             "wss://relay.example",
             "attempt-2",
+            "",
         )
         .await
         .unwrap();

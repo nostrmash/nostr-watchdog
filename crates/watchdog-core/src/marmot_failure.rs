@@ -53,6 +53,7 @@ pub enum Code {
     EpochRepairRequired,
     RelayPublicationRejected,
     RelayPublicationTimedOut,
+    RelayPublicationUncertain,
     RecipientTokenUnavailable,
     NotificationServerDiscoveryFailed,
     NotificationTriggerPublicationFailed,

@@ -1269,10 +1269,13 @@ fn cloudflare_outcome(
             Failure::from_response(status, value, project, Some(operation_id)),
         );
     }
-    let operation = watchdog_core::delivery::operation_from_transport(
+    let mut operation = watchdog_core::delivery::operation_from_transport(
         value,
         watchdog_core::delivery::TransportOrigin::CloudflareObject,
     );
+    operation.error = operation
+        .error
+        .filter(|error| matches!(error.as_str(), "publication_timeout" | "push_unobservable"));
     if !watchdog_core::delivery::transport_identity_matches(&operation, project, operation_id)
         || (operation.message.is_none() && value["admission"] != "absent")
     {
@@ -1287,6 +1290,13 @@ fn cloudflare_outcome(
     }
     let accepted = operation.message == Some(watchdog_core::delivery::MessageState::RelayAccepted);
     let settled = operation.disposition == watchdog_core::delivery::OperationDisposition::Settled;
+    if let Ok(failure) = serde_json::from_value::<Failure>(value["failure"].clone()) {
+        if failure.admission == Admission::Admitted && failure.http_status.is_none() {
+            let failure = failure.with_status(status);
+            log_marmot_failure(project, Some(operation_id), failure);
+            operation.error = Some(failure.stored());
+        }
+    }
     DeliveryOutcome {
         accepted,
         terminal: settled && !accepted,

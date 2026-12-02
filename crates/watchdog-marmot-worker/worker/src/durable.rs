@@ -67,10 +67,16 @@ impl GateFailure {
             "storage: storage document is corrupt" | "epoch floor metadata is corrupt"
                 | "account row is malformed" | "account snapshot is missing from existing history" =>
                     (Code::SnapshotIntegrityFailed, false, Admission::Unknown),
-            "account history integrity check failed" | "legacy operation history requires recovery" =>
+            "account history integrity check failed" | "legacy operation history requires recovery"
+                | "history bucket commitment mismatch" | "malformed history bucket"
+                | "history bucket is malformed" | "history bucket missing or uncommitted"
+                | "historical operation index is incomplete or corrupt" | "corrupted historical record"
+                | "historical record is bound to another operation"
+                | "backend failure: corrupted historical record" =>
                 (Code::HistoricalIndexIntegrityFailed, false, Admission::Unknown),
             "storage: storage capacity exhausted" | "history capacity exhausted"
-                | "sealed account capacity exhausted" =>
+                | "sealed account capacity exhausted"
+                | "storage: backend failure: publication journal exceeded its bound" =>
                     (Code::StorageCapacityExhausted, false, Admission::Unknown),
             "group epoch is unsettled" => (Code::EpochUnsettled, true, Admission::NotAttempted),
             "group epoch changed before encryption" => (Code::EpochChanged, true, Admission::NotAttempted),
@@ -79,7 +85,6 @@ impl GateFailure {
             "operationId is required" | "operation id is invalid" | "alert text is too large" =>
                 (Code::InvalidRequest, false, Admission::NotAttempted),
             _ => match self.stage {
-                Stage::VerifyHistory => (Code::HistoricalIndexIntegrityFailed, false, Admission::Unknown),
                 Stage::OpenAccount => (Code::AccountUnavailable, true, Admission::Unknown),
                 Stage::Admit => (Code::AdmissionRejected, true, Admission::Unknown),
                 Stage::PublishMessage => (Code::AdmissionUncertain, true, Admission::Admitted),
@@ -725,6 +730,7 @@ fn overlay_projection(response: &mut Value, projected: Value) {
         "retryAtMs",
         "reconcileAfterMs",
         "error",
+        "failure",
         "evidence",
         "phoneDelivery",
         "pushRetryable",
@@ -1988,6 +1994,7 @@ async fn acknowledge(
                 &publication.event_id,
                 &publication.relay,
                 &publication.attempt_id,
+                &publication.reason,
             )
             .await
             .map_err(|error| error.to_string())?;
