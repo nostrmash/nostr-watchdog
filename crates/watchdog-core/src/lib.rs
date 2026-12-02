@@ -26,6 +26,7 @@ pub mod semver;
 pub mod settings;
 pub mod status;
 pub mod transition;
+pub mod transport_health;
 pub mod url_policy;
 
 pub use domain::*;

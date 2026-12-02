@@ -6,7 +6,7 @@
 | ----------------------------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /healthz`                            | none                         | `status`, service name, and whether the cron flag is on. No D1 read. HTTP 200 means the process answered                                                             |
 | `GET /v1/status`                          | operator or read-only bearer | Operational contract `watchdog-status-v1`. HTTP 200 only when `status` is `healthy`. Other states return 503. The body is signed when `STATUS_SIGNING_SECRET` is set |
-| `GET /v1/outbox/failed`                   | operator bearer              | Up to 50 dead letters. Payload text is truncated. It is the plaintext the Worker stored, not the gift wrap                                                           |
+| `GET /v1/outbox/failed`                   | operator bearer              | Up to 50 dead letters with sanitized diagnostics                                                                                                                     |
 | `POST /v1/outbox/:id/retry`               | operator bearer              | Requeues one `failed` row and keeps its signed envelope. The id matches `alt_` plus hex                                                                              |
 | `POST /v1/heartbeats/:monitorId`          | HMAC                         | `{ "status": "ok" }` or a generic error                                                                                                                              |
 | `POST /v1/diagnostics/test-alert`         | operator bearer              | Sends one NIP-17 test for a JSON body `{"projectId":"<id>"}`. Three per project per hour                                                                             |
@@ -87,3 +87,70 @@ Ack when a person has seen a critical incident and further reminders would only 
 - D1 stores alert plaintext. The relay copy is the NIP-17 gift wrap. See [security.md](security.md).
 - Staging acceptance against live relays, phones, Alby Hub, and BTCPay was not run in this repository. The commands in this file are the operator sequence. Relay `OK` is not phone delivery.
 - Exactly-once publication to independent relays is not available. The outbox makes the same event retryable and suppresses duplicate incident rows.
+
+## Notification transport health
+
+On Cloudflare, the minute scheduler samples each project's effective Marmot,
+NIP-17 and Telegram routes. The operator-only `GET /v1/status/transports`
+returns the sample and its age under the `watchdog-transport-health-v1`
+contract. The signed `GET /v1/status` continues to use `watchdog-status-v1`.
+Project Marmot diagnostics include the cached health sample alongside live
+authority readiness. `GET /v1/diagnostics/monitors` lists each monitor with its
+effective enable flag and last recorded result.
+
+Health uses delivery receipts, pending-operation age and, for Marmot, account,
+conversation, current recipient-token and storage readiness. Confirmed Marmot
+delivery requires both application and trigger relay acceptance. A project
+without any delivery evidence can stay unverified during a quiet period.
+NIP-17 relay acceptance and Telegram API acceptance describe server-side
+evidence. The phone acceptance procedure supplies physical evidence.
+
+The scheduler requires three unhealthy samples by default before opening an
+episode and two healthy samples before sending recovery. Set
+`TRANSPORT_HEALTH_FAILURE_THRESHOLD` to change the opening threshold and
+`TRANSPORT_HEALTH_PENDING_SECONDS` to change when a pending operation becomes
+a backlog signal. The defaults are 3 and 600 seconds. The scheduler uses an
+independent, configured and healthy destination allowed by project routing.
+When the status reports `noIndependentHealthyChannel`, the episode is visible
+to the operator and waits for an eligible destination. These notifications
+are excluded from transport-health evidence and ordinary Telegram fallback.
+The hourly vendor checks and routine alert routing follow the existing policy.
+
+Capacity monitoring uses hard limits for sealed and plain snapshots, cryptographic
+provider entries, group records and history, and the active publication
+journal. Its defaults are 80% warning and 95% critical. Set
+`MARMOT_CAPACITY_WARNING_PERCENT` and `MARMOT_CAPACITY_CRITICAL_PERCENT` to
+change them. The diagnostic includes unsettled publication count and retains
+the normal journal target as context. Settled occupancy at the normal target
+does not open a capacity episode. Investigate pending publication reconciliation
+and follow the [capacity runbook](deployment.md#capacity-and-recovery) for
+sustained growth.
+
+Run `scripts/watchdog-operator.sh overview` for scheduler freshness, monitor
+configuration, project identities, active conversations, pending migrations,
+capacity and failed alerts. Use `scripts/watchdog-operator.sh outbox <id>`
+for operational evidence and `scripts/watchdog-operator.sh authority <id>`
+for read-only Marmot admission inspection. The script prompts for the existing
+operator token without echoing it and supplies it to curl over standard input.
+
+## Disabled production monitors
+
+The December 2 production audit found blank endpoint settings for the
+following disabled monitors. Confirm which services are active before enabling
+their checks.
+
+| Monitor                              | Configuration needed                                                                                                                                                                                          |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Alby Hub                             | Set `ALBY_BASE_URL` to the confirmed HTTPS origin and install a valid read-only `ALBY_AUTH_TOKEN`. For Alby Cloud, also set `ALBY_ROUTING_PROFILE=alby_cloud`, `ALBY_HUB_NAME`, and the region when required. |
+| BTCPay Server                        | Set `BTCPAY_BASE_URL` to the confirmed HTTPS origin. Full coverage requires a read-only Greenfield `BTCPAY_API_KEY` for `/api/v1/server/info` in addition to public synchronization health.                   |
+| NostrMash Read Gateway               | Supply the production `NOSTRMASH_READ_GATEWAY_URL` ending in `/health`. Confirm the gateway still serves the project.                                                                                         |
+| NostrMash Read Gateway deep check    | Supply the `NOSTRMASH_READ_GATEWAY_DEEP_URL` ending in `/health/deep` and the separate `READ_GATEWAY_HEALTH_TOKEN`.                                                                                           |
+| NostrMash Publish Gateway            | Supply the production `NOSTRMASH_PUBLISH_GATEWAY_URL` ending in `/health`. Confirm the gateway still serves the project.                                                                                      |
+| NostrMash Publish Gateway deep check | Supply the `NOSTRMASH_PUBLISH_GATEWAY_DEEP_URL` ending in `/health/deep` and the separate `PUBLISH_GATEWAY_HEALTH_TOKEN`. The probe opens configured relay connections.                                       |
+
+Both billing-service credential names exist in the Worker secret bindings.
+Their validity can be checked after the intended endpoints are confirmed. The
+gateway deep-check credential bindings were absent. Install credentials
+through the secret manager without pasting them into shell history or chat.
+See the [integration contracts](integrations.md#read-and-publish-gateways)
+and [configuration reference](configuration.md#alby-hub).

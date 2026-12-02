@@ -168,6 +168,10 @@ pub const CONFIG_KEYS: &[&str] = &[
     "ALERTS_ENABLED",
     "ENABLE_MARMOT",
     "ENABLE_NIP17",
+    "TRANSPORT_HEALTH_FAILURE_THRESHOLD",
+    "TRANSPORT_HEALTH_PENDING_SECONDS",
+    "MARMOT_CAPACITY_WARNING_PERCENT",
+    "MARMOT_CAPACITY_CRITICAL_PERCENT",
     "CHECK_CONCURRENCY",
     "CHECK_TIMEOUT_MS",
     "FAILURE_THRESHOLD",
@@ -491,7 +495,7 @@ pub fn fallback_wanted(
     severity: crate::domain::Severity,
     alert_class: &str,
 ) -> bool {
-    alert_class != "test"
+    !matches!(alert_class, "test" | "transport_health")
         && matches!(destination, "nostr" | "marmot")
         && severity == crate::domain::Severity::Critical
         && settings.telegram_mode == TelegramMode::NostrFallback

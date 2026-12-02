@@ -126,6 +126,7 @@ pub enum AlertClass {
     Update,
     Security,
     Integrity,
+    TransportHealth,
     Test,
 }
 
@@ -138,6 +139,7 @@ impl AlertClass {
             Self::Update => "update",
             Self::Security => "security",
             Self::Integrity => "integrity",
+            Self::TransportHealth => "transport_health",
             Self::Test => "test",
         }
     }
@@ -150,6 +152,7 @@ impl AlertClass {
             "update" => Self::Update,
             "security" => Self::Security,
             "integrity" => Self::Integrity,
+            "transport_health" => Self::TransportHealth,
             "test" => Self::Test,
             _ => return None,
         })
