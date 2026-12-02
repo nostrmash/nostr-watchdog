@@ -2241,6 +2241,16 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(recovered[1]["destination"], "telegram", "{recovered}");
     assert_eq!(recovered[1]["state"], "relay_accepted", "{recovered}");
     assert!(recovered[1]["dedupe_key"].as_str().unwrap().ends_with(":recovery"));
+
+    // At retention time the accepted rows can expire before older dead letters.
+    // The last confirmed receipt still proves those earlier failures were cleared.
+    query("DELETE FROM alert_outbox WHERE project_id = 'smartflowsocial'
+        AND destination = 'marmot' AND state = 'relay_accepted'");
+    for _ in 0..4 { health_tick(); }
+    let quiet = health()["projects"][0]["transports"]["marmot"].clone();
+    assert_eq!(quiet["health"], "healthy", "{quiet}");
+    assert_eq!(quiet["consecutiveUnsuccessfulOperations"], 0, "{quiet}");
+    assert_eq!(health_rows().as_array().unwrap().len(), 2);
     stop_child(&mut worker.0);
 
 }

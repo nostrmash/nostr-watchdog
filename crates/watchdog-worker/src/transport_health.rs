@@ -298,10 +298,14 @@ pub(crate) async fn sample(
         let oldest_pending = observations["pending"][key]["oldest"]
             .as_i64()
             .map(|start| now.saturating_sub(start).max(0));
-        let failures = rows
-            .iter()
-            .take_while(|row| !accepted(row, subject.destination))
-            .count();
+        // Accepted outbox records expire before dead letters. Compare the
+        // surviving rows with the cached receipt, including during quiet periods.
+        let failures = rows.iter().take_while(|row| {
+            !accepted(row, subject.destination)
+                && confirmed.is_none_or(|last| {
+                    row["observedAt"].as_i64().is_some_and(|time| time > last)
+                })
+        }).count();
         let reading = classify_channel(
             subject,
             authority,
