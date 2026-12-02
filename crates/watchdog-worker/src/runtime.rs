@@ -8,6 +8,7 @@ use futures_util::{future::Either, StreamExt};
 use serde_json::Value;
 use watchdog_core::clock::SystemClock;
 use watchdog_core::marmot_conversation::{configured_recipient, ConversationConfig};
+use watchdog_core::marmot_failure::{Admission, Code, Failure, Stage};
 use watchdog_core::settings::{
     config_alias, load_settings, marmot_enabled_for, Settings, CONFIG_KEYS,
 };
@@ -67,6 +68,15 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         marmot,
     };
     let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+    if let (Method::Get, ["", "v1", "outbox", id, "authority"]) =
+        (req.method(), path.split('/').collect::<Vec<_>>().as_slice())
+    {
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        return inspect_marmot_operation(&store, &notifier, id).await;
+    }
     if req.method() == Method::Post && path == "/v1/diagnostics/runtime-fence" {
         if get("ENVIRONMENT") != "test" {
             return Response::error("not_found", 404);
@@ -173,6 +183,77 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     exact_json(response)
 }
 
+async fn inspect_marmot_operation(
+    store: &D1Store<'_>,
+    notifier: &WorkerNotifier,
+    id: &str,
+) -> Result<Response> {
+    let row = match store.read_alert(id).await {
+        Ok(Some(row)) if row.destination == "marmot" => row,
+        Ok(_) => return Response::error("not_found", 404),
+        Err(_) => return Response::error("outbox_unavailable", 503),
+    };
+    let project = row.project_id.as_str();
+    let operation = row.operation_id.as_deref().unwrap_or(&row.id);
+    let Some(url) = watchdog_core::delivery::marmot_sender_url(project) else {
+        return Response::error("invalid_project", 400);
+    };
+    let (Some(namespace), Some(token)) = (&notifier.marmot, notifier.marmot_token()) else {
+        return Response::error("marmot_engine_unavailable", 503);
+    };
+    let (_, sender, _) = match notifier.marmot_identity(project) {
+        Ok(identity) => identity,
+        Err(error) => return Response::error(error, 503),
+    };
+    let command = serde_json::json!({
+        "op": "inspect_operation", "projectId": project, "operationId": operation, "senderPubkey": sender,
+    });
+    let call = post_marmot(
+        namespace,
+        token,
+        &url,
+        command.to_string(),
+        notifier.timeout_ms,
+    )
+    .await;
+    if let MarmotCall::Response(200, value) = &call {
+        if value["ok"] == true && value["projectId"] == project && value["operationId"] == operation
+        {
+            let mut evidence = serde_json::Map::new();
+            for key in [
+                "projectId",
+                "operationId",
+                "admission",
+                "conversationId",
+                "messageEventId",
+                "pushEventId",
+                "messageState",
+                "pushState",
+                "messageAttempts",
+                "messagePublicationAttempts",
+                "pushPublicationAttempts",
+                "disposition",
+                "checkedAt",
+                "startedAtMs",
+                "updatedAtMs",
+            ] {
+                if let Some(item) = value
+                    .get(key)
+                    .filter(|item| item.is_number() || item.is_string())
+                {
+                    evidence.insert(key.to_owned(), item.clone());
+                }
+            }
+            return Response::from_json(&evidence);
+        }
+    }
+    let failure = call.failure(project, Some(operation));
+    Ok(Response::from_json(&serde_json::json!({
+        "projectId": project, "operationId": operation, "failure": failure
+    }))?
+    .with_status(503))
+}
+
 async fn cloudflare_migrate(notifier: &WorkerNotifier, request: &Value) -> Result<Response> {
     let Some(op) = request["migration"]
         .as_str()
@@ -222,12 +303,24 @@ async fn cloudflare_migrate(notifier: &WorkerNotifier, request: &Value) -> Resul
         notifier.timeout_ms,
     )
     .await;
-    match outcome {
-        MarmotCall::Response(200, value) if value["ok"] == true => Response::from_json(&value),
-        MarmotCall::Response(400, _) => Response::error("migration_request_rejected", 409),
-        MarmotCall::Timeout => Response::error("migration_completion_unknown", 504),
-        _ => Response::error("marmot_engine_unavailable", 503),
+    if let MarmotCall::Response(200, value) = &outcome {
+        if value["ok"] == true {
+            return Response::from_json(value);
+        }
     }
+    let status = match outcome {
+        MarmotCall::Response(400, _) => 409,
+        MarmotCall::Timeout => 504,
+        _ => 503,
+    };
+    let mut failure = outcome.failure(project, Some(operation));
+    if op == "migrate_test" && failure.code == Code::AuthorityHttpError {
+        failure = outcome.failure(project, Some(&format!("migration-test:{operation}")));
+    }
+    Ok(Response::from_json(&serde_json::json!({
+        "projectId": project, "operationId": operation, "failure": failure
+    }))?
+    .with_status(status))
 }
 
 async fn cloudflare_onboard(
@@ -358,8 +451,8 @@ async fn cloudflare_onboard(
         }
         MarmotCall::Response(401, _) => onboard_note(response, "marmot_unauthorized", false),
         MarmotCall::Timeout => onboard_note(response, "marmot_timeout", false),
-        MarmotCall::Malformed => onboard_note(response, "marmot_response_invalid", false),
-        MarmotCall::Transport | MarmotCall::Response(_, _) => {
+        MarmotCall::Malformed(_) => onboard_note(response, "marmot_response_invalid", false),
+        MarmotCall::Invocation | MarmotCall::Request | MarmotCall::Response(_, _) => {
             onboard_note(response, "marmot_transport_error", false)
         }
     }
@@ -660,10 +753,18 @@ impl WorkerNotifier {
         };
         let command = serde_json::json!({"op": "readiness", "projectId": project, "conversation": conversation});
         let reply = post_marmot(namespace, token, &url, command.to_string(), 2_000).await;
-        let MarmotCall::Response(200, value) = reply else {
-            return serde_json::json!({"binding": if matches!(reply, MarmotCall::Response(401, _)) {
-                "unauthorized"
-            } else { "unavailable" }});
+        let value = match &reply {
+            MarmotCall::Response(200, value) if value["ok"] == true => value,
+            _ => {
+                let failure = reply.failure(project, None);
+                log_marmot_failure(project, None, failure);
+                let binding = if failure.code == Code::InternalAuthenticationRejected {
+                    "unauthorized"
+                } else {
+                    "unavailable"
+                };
+                return serde_json::json!({"binding": binding, "failure": failure});
+            }
         };
         if value["ok"] != true
             || value["projectId"].as_str() != Some(project)
@@ -832,14 +933,26 @@ impl Notifier for WorkerNotifier {
             row.preserve_message,
         );
         let Some(namespace) = &self.marmot else {
-            return marmot_unavailable("marmot_engine_unavailable");
+            let failure = Failure::new(
+                Code::BindingUnavailable,
+                Stage::Binding,
+                true,
+                Admission::Unknown,
+            );
+            return delivery_failure(&row.project_id, &row.id, failure);
         };
         let Some(token) = self
             .vars
             .get("MARMOT_OPERATOR_TOKEN")
             .filter(|token| !token.is_empty())
         else {
-            return marmot_unavailable("marmot_unauthorized");
+            let failure = Failure::new(
+                Code::InternalAuthenticationRejected,
+                Stage::Authenticate,
+                false,
+                Admission::Unknown,
+            );
+            return delivery_failure(&row.project_id, &row.id, failure);
         };
         let Some(url) = watchdog_core::delivery::marmot_sender_url(&row.project_id) else {
             return marmot_unavailable("invalid_project");
@@ -879,9 +992,11 @@ impl Notifier for WorkerNotifier {
             MarmotCall::Response(status, value) => {
                 cloudflare_outcome(status, &value, &row.project_id, &row.id)
             }
-            MarmotCall::Timeout => marmot_hold("marmot_timeout"),
-            MarmotCall::Transport => marmot_hold("marmot_transport_error"),
-            MarmotCall::Malformed => marmot_hold("marmot_response_invalid"),
+            other => delivery_failure(
+                &row.project_id,
+                &row.id,
+                other.failure(&row.project_id, Some(&row.id)),
+            ),
         }
     }
 }
@@ -904,8 +1019,33 @@ fn marmot_delivery_body(row: &OutboxRow, admitted: bool, sender: &str, recipient
 enum MarmotCall {
     Response(u16, Value),
     Timeout,
-    Transport,
-    Malformed,
+    Invocation,
+    Request,
+    Malformed(Option<u16>),
+}
+
+impl MarmotCall {
+    fn failure(&self, project: &str, operation: Option<&str>) -> Failure {
+        let (code, stage, status) = match self {
+            Self::Response(status, value) => {
+                return Failure::from_response(*status, value, project, operation)
+            }
+            Self::Timeout => (Code::RuntimeDeadlineExceeded, Stage::Invoke, None),
+            Self::Invocation => (Code::InvocationFailed, Stage::Invoke, None),
+            Self::Request => (Code::InvalidRequest, Stage::Request, None),
+            Self::Malformed(status) => {
+                (Code::InvalidResponseContract, Stage::ReadResponse, *status)
+            }
+        };
+        let mut failure = Failure::new(
+            code,
+            stage,
+            code != Code::InvalidRequest,
+            Admission::Unknown,
+        );
+        failure.http_status = status;
+        failure
+    }
 }
 
 async fn post_marmot(
@@ -923,10 +1063,10 @@ async fn post_marmot(
         .next()
         .unwrap_or_default();
     let Ok(id) = namespace.id_from_name(project) else {
-        return MarmotCall::Transport;
+        return MarmotCall::Invocation;
     };
     let Ok(stub) = id.get_stub() else {
-        return MarmotCall::Transport;
+        return MarmotCall::Invocation;
     };
     let headers = Headers::new();
     if headers
@@ -934,14 +1074,14 @@ async fn post_marmot(
         .is_err()
         || headers.set("content-type", "application/json").is_err()
     {
-        return MarmotCall::Transport;
+        return MarmotCall::Request;
     }
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
         .with_body(Some(wasm_bindgen::JsValue::from_str(&body)));
     let Ok(request) = Request::new_with_init(url, &init) else {
-        return MarmotCall::Transport;
+        return MarmotCall::Request;
     };
     if timeout_ms == 0 {
         return MarmotCall::Timeout;
@@ -949,29 +1089,33 @@ async fn post_marmot(
     let call = async {
         let mut response = match stub.fetch_with_request(request).await {
             Ok(response) => response,
-            Err(_) => return MarmotCall::Transport,
+            Err(_) => return MarmotCall::Invocation,
         };
         let status = response.status_code();
-        // Error bodies may contain private diagnostic details. Only keep status.
-        if !(200..300).contains(&status) {
-            return MarmotCall::Response(status, Value::Null);
-        }
+        // The only retained non-success details are allowlisted contract fields.
+        // Keep the body bounded even when an older authority sends plain text.
+        let limit = if (200..300).contains(&status) {
+            65_536
+        } else {
+            2_048
+        };
         let Ok(mut stream) = response.stream() else {
-            return MarmotCall::Malformed;
+            return MarmotCall::Response(status, Value::Null);
         };
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
             let Ok(chunk) = chunk else {
-                return MarmotCall::Malformed;
+                return MarmotCall::Malformed(Some(status));
             };
-            if bytes.len().saturating_add(chunk.len()) > 65_536 {
-                return MarmotCall::Malformed;
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                return MarmotCall::Malformed(Some(status));
             }
             bytes.extend_from_slice(&chunk);
         }
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(value) => MarmotCall::Response(status, value),
-            Err(_) => MarmotCall::Malformed,
+            Err(_) if !(200..300).contains(&status) => MarmotCall::Response(status, Value::Null),
+            Err(_) => MarmotCall::Malformed(Some(status)),
         }
     };
     futures_util::pin_mut!(call);
@@ -1013,27 +1157,51 @@ fn marmot_hold(error: &str) -> DeliveryOutcome {
     }
 }
 
+fn log_marmot_failure(project: &str, operation: Option<&str>, failure: Failure) {
+    console_log!(
+        "{}",
+        serde_json::json!({
+            "event": "marmot_transport_failure", "projectId": project, "operationId": operation,
+            "failure": failure, "observedAt": now_ms()
+        })
+    );
+}
+
+fn delivery_failure(project: &str, operation: &str, failure: Failure) -> DeliveryOutcome {
+    log_marmot_failure(project, Some(operation), failure);
+    // A refusal only describes this request. Earlier attempts may have been
+    // admitted. Let the existing reconciliation window settle the operation.
+    marmot_hold(&failure.stored())
+}
+
 fn cloudflare_outcome(
     status: u16,
     value: &Value,
     project: &str,
     operation_id: &str,
 ) -> DeliveryOutcome {
-    if status == 401 || value.get("error").and_then(Value::as_str) == Some("unauthorized") {
-        return marmot_unavailable("marmot_unauthorized");
-    }
-    if !(200..300).contains(&status) {
-        return marmot_hold("marmot_transport_error");
-    }
-    if value["ok"] != true {
-        return marmot_hold("marmot_response_invalid");
+    if !(200..300).contains(&status) || value["ok"] != true {
+        return delivery_failure(
+            project,
+            operation_id,
+            Failure::from_response(status, value, project, Some(operation_id)),
+        );
     }
     let operation = watchdog_core::delivery::operation_from_transport(
         value,
         watchdog_core::delivery::TransportOrigin::CloudflareObject,
     );
-    if !watchdog_core::delivery::transport_identity_matches(&operation, project, operation_id) {
-        return marmot_hold("operation_identity_mismatch");
+    if !watchdog_core::delivery::transport_identity_matches(&operation, project, operation_id)
+        || (operation.message.is_none() && value["admission"] != "absent")
+    {
+        let failure = Failure::new(
+            Code::InvalidResponseContract,
+            Stage::ReadResponse,
+            true,
+            Admission::Unknown,
+        )
+        .with_status(status);
+        return delivery_failure(project, operation_id, failure);
     }
     let accepted = operation.message == Some(watchdog_core::delivery::MessageState::RelayAccepted);
     let settled = operation.disposition == watchdog_core::delivery::OperationDisposition::Settled;
