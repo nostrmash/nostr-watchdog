@@ -814,6 +814,7 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     let total: u128 = latencies_ms.iter().sum();
     eprintln!("capacity sample: 62 settled sends took {total} ms, median {median} ms, p95 {p95} ms");
     let full_journal = capacity_sample(sender, "at-journal-target");
+    assert_eq!(full_journal["unresolvedJournal"]["used"], 0);
     assert_eq!(full_journal["targetJournal"]["used"], 64);
     assert!(full_journal["warnings"].as_array().unwrap().iter().any(|item| item == "targetJournal"));
 

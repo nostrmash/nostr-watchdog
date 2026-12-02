@@ -453,4 +453,11 @@ import sys, time
 assert time.time() - float(sys.argv[1]) < 4, "scheduled probe ignored the timeout"
 PY
 
+echo "schema readiness on a missing index"
+d1 "DROP INDEX relay_list_cache_expiry" >/dev/null
+ready=$(curl -sS -o "$persist/schema-drift.txt" -w "%{http_code}" "http://127.0.0.1:${worker_port}/readyz")
+test "$ready" = "503"
+grep -q 'schema_not_ready' "$persist/schema-drift.txt"
+d1 "CREATE INDEX relay_list_cache_expiry ON relay_list_cache (expires_at)" >/dev/null
+
 echo "workerd suite passed"

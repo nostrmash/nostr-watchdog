@@ -922,7 +922,7 @@ fn storage_capacity(sql: &AccountSql, session: &Session, row: Option<&Row>) -> s
     let mut output = serde_json::Map::new();
     let mut warnings = Vec::new();
     for (name, reading) in readings {
-        if name != "targetJournal" && reading.approaching_limit() {
+        if reading.approaching_limit() {
             warnings.push(name);
         }
         output.insert(name.into(), json!(reading));

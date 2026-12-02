@@ -2107,35 +2107,35 @@ pub async fn schema_ready(db: &D1Database) -> Result<(), StoreError> {
                 .collect::<Vec<_>>()
         }
     };
-    let commit_token_column = store
-        .first("SELECT commit_token FROM monitor_state LIMIT 1", &[])
-        .await
-        .is_ok();
-    let mut missing = Vec::new();
-    for (table, column) in watchdog_store::REQUIRED_COLUMNS {
-        if store
-            .first(&format!("SELECT {column} AS c FROM {table} LIMIT 1"), &[])
-            .await
-            .is_err()
-        {
-            missing.push(format!("{table}.{column}"));
-        }
+    // SQLite resolves every referenced column when preparing the statement.
+    // Batch the zero-row reads within one D1 request to keep the schema
+    // checks out of the signed heartbeat client's deadline.
+    let mut by_table = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for &(table, column) in watchdog_store::REQUIRED_COLUMNS {
+        by_table.entry(table).or_default().push(column);
     }
-    for index in watchdog_store::REQUIRED_INDEXES {
-        let present = store
-            .first(
-                "SELECT 1 AS n FROM sqlite_master WHERE type = 'index' AND name = ?1",
-                &[text(index)],
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-        if !present {
-            missing.push(format!("index:{index}"));
-        }
-    }
-    let _ = commit_token_column;
+    let mut probes: Vec<_> = by_table
+        .into_iter()
+        .map(|(table, columns)| {
+            db.prepare(format!(
+                "SELECT {} FROM {table} LIMIT 0",
+                columns.join(", ")
+            ))
+        })
+        .collect();
+    probes.push(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'"));
+    let schema_error = |_| StoreError::Database("schema_not_ready".to_owned());
+    let replies = db.batch(probes).await.map_err(schema_error)?;
+    let indexes = replies
+        .last()
+        .ok_or(StoreError::Invalid)?
+        .results::<Value>()
+        .map_err(schema_error)?;
+    let missing: Vec<_> = watchdog_store::REQUIRED_INDEXES
+        .iter()
+        .filter(|&&index| !indexes.iter().any(|row| row["name"] == index))
+        .map(|index| format!("index:{index}"))
+        .collect();
     match watchdog_store::schema_status(&applied, &missing) {
         Ok(()) => Ok(()),
         Err(error) => Err(StoreError::Database(error.to_string())),
