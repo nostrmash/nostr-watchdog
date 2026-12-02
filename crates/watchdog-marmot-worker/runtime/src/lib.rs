@@ -393,16 +393,18 @@ impl Session {
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
         let mut engine = self.engine()?;
         let prior = engine.drain_events();
-        self.storage
-            .delete_pending_application_events(&application_event_ids(&prior))
-            .map_err(map_storage)?;
         engine.ingest(message).await.map_err(map_engine)?;
         let events = engine.drain_events();
-        let ids = application_event_ids(&events);
         drop(engine);
-        self.storage
-            .delete_pending_application_events(&ids)
-            .map_err(map_storage)?;
+        self.record_group_events(prior)?;
+        let chats = self.record_group_events(events)?;
+        self.note_epochs()?;
+        let _ = self.storage.bump_revision().map_err(map_storage)?;
+        Ok(chats)
+    }
+
+    fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<Vec<String>, SessionError> {
+        let ids = application_event_ids(&events);
         let mut chats = Vec::new();
         for event in events {
             match event {
@@ -453,8 +455,9 @@ impl Session {
                 _ => {}
             }
         }
-        self.note_epochs()?;
-        let _ = self.storage.bump_revision().map_err(map_storage)?;
+        self.storage
+            .delete_pending_application_events(&ids)
+            .map_err(map_storage)?;
         Ok(chats)
     }
 
@@ -496,15 +499,7 @@ impl Session {
             return Err(SessionError::RecipientAbsent);
         }
         let mut engine = self.engine()?;
-        let members = engine.members(group_id).map_err(map_engine)?;
         let allowed = authorized_members(&self.public_key_hex(), &binding);
-        if !members.iter().any(|member| member_hex(member) == binding.recipient_hex) {
-            return Err(SessionError::RecipientAbsent);
-        }
-        if members.iter().any(|member| !allowed.iter().any(|id| id == &member.id)) {
-            return Err(SessionError::UnauthorizedMember);
-        }
-        let pin = engine.epoch_pin(group_id).map_err(map_engine)?;
         let app = MarmotAppEvent::new(
             self.public_key_hex(),
             unix_now(),
@@ -513,35 +508,55 @@ impl Session {
             text,
         );
         let payload = app.encode().map_err(|error| SessionError::Engine(error.to_string()))?;
-        let result = engine
-            .send(SendIntent::AppMessage {
+        let intent = |engine: &Engine<MemoryMdkStorage>| {
+            let members = engine.members(group_id).map_err(map_engine)?;
+            if !members.iter().any(|member| member_hex(member) == binding.recipient_hex) {
+                return Err(SessionError::RecipientAbsent);
+            }
+            if members.iter().any(|member| !allowed.iter().any(|id| id == &member.id)) {
+                return Err(SessionError::UnauthorizedMember);
+            }
+            let pin = engine.epoch_pin(group_id).map_err(map_engine)?;
+            Ok(SendIntent::AppMessage {
                 group_id: group_id.clone(),
-                payload,
+                payload: payload.clone(),
                 expected_epoch: Some(pin),
-                only_to_members: Some(allowed),
+                only_to_members: Some(allowed.clone()),
             })
-            .await
-            .map_err(|error| {
-                use cgka_traits::EngineError;
-                match error {
-                    EngineError::AppMessageEpochUnsettled { .. } => SessionError::EpochUnsettled,
-                    EngineError::AppMessageEpochMismatch { .. } => SessionError::EpochChanged,
-                    EngineError::AppMessageNewMembers => SessionError::UnauthorizedMember,
-                    EngineError::GroupUnrecoverableRepairRequired { .. } => SessionError::EpochRepairRequired,
-                    EngineError::InvalidTransition(ref transition)
-                        if transition.from == "RestoredEpoch" =>
-                    {
-                        SessionError::EpochRepairRequired
-                    }
-                    other => map_engine(other),
+        };
+        let result = engine.send(intent(&engine)?).await;
+        // MDK may fold a retained commit or select a different branch in send's
+        // preflight. This specific refusal guarantees that encryption never
+        // started. Reauthorize and pin the new branch in the same engine once,
+        // while it still holds the convergence progress.
+        let result = match result {
+            Err(cgka_traits::EngineError::AppMessageEpochMismatch { .. }) => {
+                engine.send(intent(&engine)?).await
+            }
+            result => result,
+        }.map_err(|error| {
+            use cgka_traits::EngineError;
+            match error {
+                EngineError::AppMessageEpochUnsettled { .. } => SessionError::EpochUnsettled,
+                EngineError::AppMessageEpochMismatch { .. } => SessionError::EpochChanged,
+                EngineError::AppMessageNewMembers => SessionError::UnauthorizedMember,
+                EngineError::GroupUnrecoverableRepairRequired { .. } => SessionError::EpochRepairRequired,
+                EngineError::InvalidTransition(ref transition) if transition.from == "RestoredEpoch" => {
+                    SessionError::EpochRepairRequired
                 }
-            })?;
+                other => map_engine(other),
+            }
+        })?;
         let SendResult::ApplicationMessage { msg, .. } = result else {
             return Err(SessionError::Engine(format!(
                 "chat send returned {result:?}"
             )));
         };
+        let events = engine.drain_events();
         drop(engine);
+        // A send's convergence pass can deliver previously retained token
+        // updates and member removals. Apply them before preparing a trigger.
+        self.record_group_events(events)?;
         self.storage
             .put_publication(blank_publication(
                 alert_id,
@@ -2010,6 +2025,54 @@ mod tests {
         assert_eq!(restored.public_key_hex(), session.public_key_hex());
         let again = restored.fresh_key_package().await.unwrap();
         assert!(!again.bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn alert_admission_repins_after_folding_a_retained_peer_commit() {
+        let sender = Session::generate().unwrap();
+        let recipient = Session::generate().unwrap();
+        let relay = "wss://relay.example".to_owned();
+        sender.configure("watchdog", &recipient.public_key_hex(), std::slice::from_ref(&relay), false).unwrap();
+        let mut package = recipient.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![0x70; 32]),
+        });
+        let (group, mut welcomes) = sender.create_group("create-1", "watchdog", vec![package], vec![relay]).await.unwrap();
+        recipient.join_welcome(welcomes.pop().unwrap()).await.unwrap();
+        let before = sender.epoch(&group).unwrap();
+        let (commit, _) = recipient.self_update("recipient-update", &group).await.unwrap();
+        recipient.confirm("recipient-update").await.unwrap();
+        sender.ingest(commit).await.unwrap();
+        assert_eq!(sender.epoch(&group).unwrap(), before);
+
+        let key = [5u8; 32];
+        let identity = sender.public_key_hex();
+        let sealed = sender.seal(&key, "watchdog").unwrap();
+        let stale_copy = Session::open(&key, "watchdog", &identity, &sealed).unwrap();
+        let sender = Session::open(&key, "watchdog", &identity, &sealed).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+        // Reproduce the old single admission attempt against the same snapshot.
+        let mut engine = stale_copy.engine().unwrap();
+        let old_pin = engine.epoch_pin(&group).unwrap();
+        let allowed = authorized_members(&identity, &stale_copy.binding().unwrap());
+        let payload = MarmotAppEvent::new(
+            identity, unix_now(), MARMOT_APP_EVENT_KIND_CHAT, Vec::new(), "watchdog alert",
+        ).encode().unwrap();
+        assert!(matches!(
+            engine.send(SendIntent::AppMessage {
+                group_id: group.clone(), payload, expected_epoch: Some(old_pin),
+                only_to_members: Some(allowed),
+            }).await,
+            Err(cgka_traits::EngineError::AppMessageEpochMismatch { .. })
+        ));
+
+        let first = sender.send_chat("alert-1", &group, "watchdog alert").await.unwrap();
+        assert_eq!(sender.epoch(&group).unwrap(), before + 1);
+        assert_eq!(recipient.ingest(first.clone()).await.unwrap(), vec!["watchdog alert"]);
+        let sealed = sender.seal(&key, "watchdog").unwrap();
+        let reopened = Session::open(&key, "watchdog", &sender.public_key_hex(), &sealed).unwrap();
+        assert_eq!(reopened.send_chat("alert-1", &group, "watchdog alert").await.unwrap(), first);
     }
 
     fn stored_chat(id: &str, event_id: &str) -> mdk_do_storage::PreparedPublication {
