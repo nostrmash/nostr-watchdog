@@ -34,4 +34,4 @@ js-sys = "0.3"
 openmls = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
