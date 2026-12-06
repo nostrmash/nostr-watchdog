@@ -5,6 +5,7 @@
 //! separate database.
 
 mod contract;
+pub mod incident_sql;
 mod model;
 mod schema;
 #[cfg(feature = "sqlite")]

@@ -283,8 +283,11 @@ async function relayDiagnostic(
 async function failedOutbox(request: Request, env: Env): Promise<Response> {
   const auth = await authorize(request, env);
   if (auth !== "ok") return authResponse(auth);
-  const alerts = await listFailedAlerts(env.DB);
-  return json({ alerts });
+  try {
+    return json({ alerts: await listFailedAlerts(env.DB) });
+  } catch {
+    return json({ error: "outbox_unavailable" }, 503);
+  }
 }
 
 async function retryOutbox(

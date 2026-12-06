@@ -19,7 +19,7 @@ use crate::model::{
     ClaimOwnership, CommitOutcome, FailedAlert, HeartbeatStored, HeartbeatWrite, LoadedMemory,
     MarmotProjectRow, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
 };
-use crate::OperationalStore;
+use crate::{incident_sql, OperationalStore};
 
 impl From<rusqlite::Error> for StoreError {
     fn from(value: rusqlite::Error) -> Self {
@@ -266,15 +266,7 @@ impl SqliteStore {
             match item.event {
                 NoticeEvent::Open => {
                     tx.execute(
-                        "INSERT INTO incidents (
-                            id, monitor_id, project_id, status, kind, severity, opened_at, open_reason, reminder_count, updated_at
-                        )
-                        SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, 0, ?8
-                        FROM monitor_state
-                        WHERE monitor_id = ?2 AND generation = ?9 AND commit_token = ?10
-                          AND NOT EXISTS (
-                            SELECT 1 FROM incidents WHERE monitor_id = ?2 AND status = 'open' AND kind = ?4
-                          )",
+                        incident_sql::OPEN,
                         params![
                             item.incident_id,
                             monitor_id,
@@ -289,28 +281,39 @@ impl SqliteStore {
                         ],
                     )?;
                 }
+                NoticeEvent::Escalate => {
+                    tx.execute(
+                        incident_sql::ESCALATE,
+                        params![
+                            now,
+                            item.incident_id,
+                            monitor_id,
+                            next_generation,
+                            commit_token
+                        ],
+                    )?;
+                }
                 NoticeEvent::Close => {
                     tx.execute(
-                        "UPDATE incidents SET status = 'closed', closed_at = ?1, close_reason = ?2, updated_at = ?1
-                         WHERE id = ?3 AND status = 'open'
-                           AND EXISTS (SELECT 1 FROM monitor_state WHERE monitor_id = ?4 AND generation = ?5 AND commit_token = ?6)",
-                        params![now, item.reason, item.incident_id, monitor_id, next_generation, commit_token],
+                        incident_sql::CLOSE,
+                        params![
+                            now,
+                            item.reason,
+                            item.incident_id,
+                            monitor_id,
+                            next_generation,
+                            commit_token
+                        ],
                     )?;
                 }
                 NoticeEvent::Remind => {
                     tx.execute(
-                        "UPDATE incidents SET reminder_count = reminder_count + 1, last_reminder_at = ?1, updated_at = ?1
-                         WHERE id = ?2 AND status = 'open'
-                           AND decision_generation = ?3 AND reminder_count = ?4
-                           AND acked_at IS NULL
-                           AND (silenced_until IS NULL OR silenced_until <= ?5)
-                           AND EXISTS (SELECT 1 FROM monitor_state WHERE monitor_id = ?6 AND generation = ?7 AND commit_token = ?8)",
+                        incident_sql::REMIND,
                         params![
                             now,
                             item.incident_id,
                             item.decision_generation,
                             item.reminder_count,
-                            now,
                             monitor_id,
                             next_generation,
                             commit_token,
@@ -335,19 +338,7 @@ impl SqliteStore {
                 None => (0, 0, 0, ""),
             };
             tx.execute(
-                "INSERT OR IGNORE INTO alert_outbox (
-                    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-                    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
-                )
-                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11
-                FROM monitor_state WHERE monitor_id = ?4 AND generation = ?12 AND commit_token = ?13
-                  AND (
-                    ?14 = 0 OR EXISTS (
-                      SELECT 1 FROM incidents WHERE id = ?15 AND status = 'open'
-                        AND decision_generation = ?16 AND reminder_count = ?17
-                        AND last_reminder_at = ?10 AND acked_at IS NULL
-                    )
-                  )",
+                incident_sql::ENQUEUE,
                 params![
                     alert.id,
                     alert.alert_class.as_str(),

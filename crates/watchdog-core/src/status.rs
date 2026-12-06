@@ -97,10 +97,13 @@ pub struct ErrorCount {
     pub count: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DestinationFlags {
+    pub nip17_required: bool,
     pub nostr_ready: bool,
     pub telegram_configured: bool,
+    pub marmot_configured: bool,
+    pub missing_critical_routes: Vec<&'static str>,
 }
 
 pub struct DerivedStatus {
@@ -229,7 +232,9 @@ pub fn derive_operational_status(
         "disabled"
     } else if enabled.is_empty() {
         "not_configured"
-    } else if (settings.nip17_enabled && settings.alerts_enabled && !destinations.nostr_ready)
+    } else if (settings.alerts_enabled
+        && ((destinations.nip17_required && !destinations.nostr_ready)
+            || !destinations.missing_critical_routes.is_empty()))
         || counts["misconfigured"] > 0
     {
         "misconfigured"
@@ -295,8 +300,9 @@ pub fn derive_operational_status(
             "destinationsConfigured": {
                 "nostr": destinations.nostr_ready,
                 "telegram": destinations.telegram_configured,
-                "marmot": settings.marmot_enabled,
+                "marmot": destinations.marmot_configured,
             },
+            "projectsWithoutCriticalRoute": destinations.missing_critical_routes,
             "recentErrors": errors,
         },
         "projects": PROJECTS.iter().map(|project| project.id).collect::<Vec<_>>(),

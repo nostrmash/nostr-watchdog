@@ -61,8 +61,8 @@ import json, sys, time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 slow = sys.argv[1]
-port_path = sys.argv[2]
-race = Path(port_path).with_name("reminder-race")
+port_path = Path(sys.argv[2])
+race = port_path.with_name("reminder-race")
 hits = {"n": 0}
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -84,6 +84,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             body = b'{"status":"ok"}'
             status = 200
+        override = port_path.with_name("probe-status")
+        if override.exists():
+            status = int(override.read_text())
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
@@ -330,18 +333,18 @@ assert open_rows == [], open_rows
 PY
 
 ready=$(curl -sS -o "$persist/ready-after.json" -w "%{http_code}" "http://127.0.0.1:${worker_port}/readyz")
-test "$ready" = "200"
+test "$ready" = "503"
 python3 - "$persist/ready-after.json" <<'PY'
 import json, sys
 body = json.load(open(sys.argv[1]))
-assert body["ready"] is True, body
+assert body["ready"] is False, body
+assert body["projects"] == "incomplete", body
 assert body["scheduler"] == "fresh"
 PY
 
 echo "status signature"
 status_code=$(curl -sS -D "$persist/status.headers" -o "$persist/status.json" -w "%{http_code}" -H "authorization: Bearer runtime-status-token" "http://127.0.0.1:${worker_port}/v1/status")
-# The fixture's failed Marmot rows are retained dead letters, so the public
-# status is degraded and the signature still covers those exact bytes.
+# Both primary routes are off. Fallback-only Telegram has no new incident to deliver.
 test "$status_code" = "503"
 python3 - "$persist/status.json" "$persist/status.headers" <<'PY'
 import hashlib, hmac, json, sys
@@ -355,7 +358,9 @@ expected = hmac.new(b"runtime-signing-secret-32chars-min", body, hashlib.sha256)
 assert signature == expected, (signature, expected)
 parsed = json.loads(body)
 assert parsed["contract"] == "watchdog-status-v1"
-assert parsed["status"] == "degraded", parsed["status"]
+assert parsed["status"] == "misconfigured", parsed["status"]
+assert parsed["delivery"]["projectsWithoutCriticalRoute"] == ["smartflowsocial"]
+assert parsed["deadLetters"] > 0, parsed
 assert b"nsec" not in body
 PY
 
@@ -426,6 +431,26 @@ assert heartbeat["receivedAt"] >= heartbeat["reportedAt"] > 0, heartbeat
 assert heartbeat["progressChangedAt"] == heartbeat["receivedAt"], heartbeat
 assert heartbeat["staleAfterSeconds"] >= 30, heartbeat
 assert heartbeat["jobLoopAt"] is None, heartbeat
+PY
+
+echo "escalating a warning in D1"
+for status in 401 503 503; do
+  echo "$status" >"$persist/probe-status"
+  d1 "UPDATE monitor_state SET last_check_at = 0 WHERE monitor_id = 'sfs-web'" >/dev/null
+  curl -fsS --max-time 25 "http://127.0.0.1:${worker_port}/__scheduled?cron=*+*+*+*+*" >/dev/null
+  if [ "$status" = "401" ]; then
+    d1 "SELECT id, severity FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'" >"$persist/warning.json"
+  fi
+done
+rm "$persist/probe-status"
+d1 "SELECT id, kind, severity FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'" >"$persist/escalation.json"
+python3 - "$persist/warning.json" "$persist/escalation.json" <<'PY'
+import json, sys
+warning, = json.load(open(sys.argv[1]))[0]["results"]
+assert warning["severity"] == "warning", warning
+assert json.load(open(sys.argv[2]))[0]["results"] == [
+    {"id": warning["id"], "severity": "critical", "kind": "outage"}
+]
 PY
 
 echo "d1 adapter fences"

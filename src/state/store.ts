@@ -172,6 +172,17 @@ export async function commitCheck(
           ),
       );
     }
+    if (item.event === "escalate") {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE incidents SET kind = 'outage', severity = 'critical', last_reminder_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'open' AND severity != 'critical'
+             AND EXISTS (SELECT 1 FROM monitor_state WHERE monitor_id = ? AND generation = ? AND status = 'down')`,
+          )
+          .bind(input.now, input.now, item.incidentId, input.monitorId, nextGeneration),
+      );
+    }
     if (item.event === "close") {
       statements.push(
         db
@@ -211,7 +222,11 @@ export async function commitCheck(
           state, payload_text, attempt_count, next_attempt_at, created_at, updated_at
         )
         SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?
-        FROM monitor_state WHERE monitor_id = ? AND generation = ?`,
+        FROM monitor_state WHERE monitor_id = ? AND generation = ?
+          AND (? != 'escalation' OR EXISTS (
+            SELECT 1 FROM incidents WHERE id = ? AND status = 'open' AND kind = 'outage'
+              AND severity = 'critical' AND last_reminder_at = ?
+          ))`,
         )
         .bind(
           alert.id,
@@ -228,6 +243,9 @@ export async function commitCheck(
           input.now,
           input.monitorId,
           nextGeneration,
+          alert.alertClass,
+          alert.incidentId,
+          input.now,
         ),
     );
   }

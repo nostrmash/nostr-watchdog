@@ -99,6 +99,14 @@ async function probe(
   monitor: MonitorDefinition,
   deps: Dependencies,
 ): Promise<CheckResult> {
+  if (monitor.kind === "signed_heartbeat") {
+    return evaluateHeartbeat({
+      row: await readHeartbeat(env.DB, monitor.id),
+      now: deps.now(),
+      staleSeconds: settings.staleSeconds,
+      progressSeconds: settings.progressSeconds,
+    });
+  }
   try {
     if (monitor.kind === "http_json" && monitor.http) {
       const secretName = monitor.http.bearerSecret;
@@ -113,14 +121,6 @@ async function probe(
         timeoutMs: settings.timeoutMs,
         fetch: deps.fetch,
         bearerToken,
-      });
-    }
-    if (monitor.kind === "signed_heartbeat") {
-      return evaluateHeartbeat({
-        row: await readHeartbeat(env.DB, monitor.id),
-        now: deps.now(),
-        staleSeconds: settings.staleSeconds,
-        progressSeconds: settings.progressSeconds,
       });
     }
     if (monitor.kind === "alby_hub") {
@@ -221,11 +221,8 @@ function incidentAlerts(
     settings.reminderSeconds > 0 ? Math.floor(now / (settings.reminderSeconds * 1000)) : now;
   const suffix = notice.event === "remind" ? `remind:${bucket}` : notice.event;
   const drafts: AlertDraft[] = [draft(monitor, notice, "nostr", `${suffix}:nostr`, text)];
-  const criticalEvent =
-    notice.severity === "critical" &&
-    (notice.event === "open" || notice.event === "remind" || notice.event === "close");
   if (
-    criticalEvent &&
+    notice.severity === "critical" &&
     settings.telegramMode === "dual" &&
     telegramChat(readString(env, "TELEGRAM_CHAT_IDS"), monitor.projectId)
   ) {
@@ -243,8 +240,9 @@ function draft(
 ): AlertDraft {
   return {
     id: `alt_${crypto.randomUUID()}`,
-    alertClass:
-      notice.event === "close" ? "recovery" : notice.event === "remind" ? "reminder" : "outage",
+    alertClass: (
+      { open: "outage", escalate: "escalation", close: "recovery", remind: "reminder" } as const
+    )[notice.event],
     incidentId: notice.incidentId,
     monitorId: monitor.id,
     projectId: monitor.projectId,

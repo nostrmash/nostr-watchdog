@@ -51,7 +51,13 @@ curl -sS -X POST https://watchdog.example/v1/diagnostics/test-alert \
 
 `delivery: "relay_accepted"` means at least one inbox relay returned `OK`. Repeat for each project. The sends use different keys and should appear as different chats. Then lock the phone and see whether that client actually pushes. Relay acceptance is not that test.
 
+The Rust status response lists enabled projects with critical monitors and no configured critical route in `delivery.projectsWithoutCriticalRoute`. With alerts enabled, a nonempty list makes status `misconfigured` and readiness returns 503. Telegram in fallback mode needs a selected primary route to create the incident notification that can trigger fallback.
+
 ## Reading an alert
+
+When an open warning on a critical monitor reaches the down threshold, the watchdog sends one critical escalation with the existing incident ID. The reminder interval starts again at escalation. Acknowledgement and silence still govern subsequent reminders.
+
+A failed heartbeat storage read marks the check cycle as failed and preserves that monitor’s last observation. A successful read with no heartbeat counts toward the down threshold. The failed-outbox endpoint returns HTTP 503 when its storage query fails.
 
 Incident messages include the project, severity, service, state, incident id, UTC time, a short reason, and a runbook link when `RUNBOOK_BASE_URL` is set. Version notices include the installed version, the latest stable tag, and an official GitHub release URL. They do not install anything. Security messages say whether the installed version is inside a published affected range, or whether a human should review because the range could not be applied. They do not say the software is secure.
 

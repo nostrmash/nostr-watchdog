@@ -1,12 +1,12 @@
 import { sanitizeText, safeVersion } from "../security/redact";
-import type { IncidentKind, Severity } from "../types";
+import type { IncidentKind, Notice, Severity } from "../types";
 
 export function formatIncidentMessage(input: {
   projectName: string;
   displayName: string;
   severity: Severity;
   kind: IncidentKind;
-  event: "open" | "close" | "remind";
+  event: Notice["event"];
   state: string;
   incidentId: string;
   occurredAt: number;
@@ -14,8 +14,12 @@ export function formatIncidentMessage(input: {
   observedVersion: string | null;
   runbookUrl: string | null;
 }): string {
-  const label =
-    input.event === "close" ? "recovery" : input.event === "remind" ? "reminder" : input.kind;
+  const label = {
+    open: input.kind,
+    escalate: "outage escalation",
+    close: "recovery",
+    remind: "reminder",
+  }[input.event];
   const lines = [
     `[${input.projectName}] ${input.severity.toUpperCase()} ${label}`,
     `Service: ${input.displayName}`,

@@ -10,6 +10,8 @@ const ready = "https://app.example/healthcheck";
 afterEach(() => {
   bind({
     ENABLE_SFS_WEB: "false",
+    ENABLE_NOSTRMASH_API: "false",
+    NOSTRMASH_API_READY_URL: "",
     SFS_WEB_READY_URL: "",
     ALERTS_ENABLED: "true",
     BOOTSTRAP_RELAYS: "",
@@ -68,6 +70,33 @@ describe("check cycle", () => {
       .bind("sfs-web")
       .all<{ alert_class: string }>();
     expect(recovery.results.map((row) => row.alert_class)).toEqual(["outage", "recovery"]);
+  });
+
+  it("persists one critical escalation on an existing warning", async () => {
+    bind({
+      ENABLE_NOSTRMASH_API: "true",
+      NOSTRMASH_API_READY_URL: "https://api.example/ready",
+      ALERTS_ENABLED: "false",
+    });
+    const now = { value: 1_750_000_000_000 };
+    const failing = deps(503, { status: "down" }, now);
+    await runCheckCycle(env, deps(401, {}, now).deps);
+    const warning = await env.DB.prepare(
+      "SELECT id, severity FROM incidents WHERE monitor_id = 'nostrmash-api' AND status = 'open'",
+    ).first();
+    expect(warning?.severity).toBe("warning");
+    for (let sample = 0; sample < 3; sample++) {
+      now.value += 60_000;
+      await runCheckCycle(env, failing.deps);
+    }
+    const outage = await env.DB.prepare(
+      "SELECT id, kind, severity FROM incidents WHERE monitor_id = 'nostrmash-api' AND status = 'open'",
+    ).all();
+    expect(outage.results).toEqual([{ id: warning?.id, kind: "outage", severity: "critical" }]);
+    const pages = await env.DB.prepare(
+      "SELECT incident_id, severity FROM alert_outbox WHERE alert_class = 'escalation'",
+    ).all();
+    expect(pages.results).toEqual([{ incident_id: warning?.id, severity: "critical" }]);
   });
 
   it("does not probe while another run holds the lease and does not mark a skipped check healthy", async () => {

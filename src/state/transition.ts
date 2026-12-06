@@ -122,6 +122,29 @@ export function transition(input: {
   const open = memory.openIncident;
   if (
     open &&
+    open.severity !== "critical" &&
+    kind === "outage" &&
+    input.monitor.severity === "critical" &&
+    memory.consecutiveFailures >= threshold
+  ) {
+    open.kind = kind;
+    open.severity = "critical";
+    open.lastReminderAt = input.now;
+    notices.push(
+      notice(
+        "escalate",
+        open.id,
+        kind,
+        open.severity,
+        input.result.summary,
+        input.now,
+        input.result.status,
+      ),
+    );
+    return done(memory, notices);
+  }
+  if (
+    open &&
     open.kind === "outage" &&
     open.severity === "critical" &&
     input.reminderSeconds > 0 &&

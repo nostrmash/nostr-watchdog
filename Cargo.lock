@@ -2290,6 +2290,7 @@ dependencies = [
  "futures-util",
  "nostr",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

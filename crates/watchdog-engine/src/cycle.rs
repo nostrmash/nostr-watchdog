@@ -114,9 +114,15 @@ pub async fn run_check_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C:
                 break;
             }
             let probed = join_all(chunk.iter().map(|monitor| async move {
-                let before = store.load_memory(monitor.id).await.ok();
+                let before = store
+                    .load_memory(monitor.id)
+                    .await
+                    .map_err(|_| "monitor_load_failed")?;
                 let heartbeat = if monitor.kind == watchdog_core::CheckKind::SignedHeartbeat {
-                    store.read_heartbeat(monitor.id).await.ok().flatten()
+                    store
+                        .read_heartbeat(monitor.id)
+                        .await
+                        .map_err(|_| "heartbeat_read_failed")?
                 } else {
                     None
                 };
@@ -135,13 +141,16 @@ pub async fn run_check_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C:
                     http,
                 )
                 .await;
-                (monitor, before, result)
+                Ok::<_, &'static str>((monitor, before, result))
             }))
             .await;
-            for (monitor, before, result) in probed {
-                let Some(before) = before else {
-                    cycle_error = Some("monitor_load_failed".to_string());
-                    continue;
+            for observation in probed {
+                let (monitor, before, result) = match observation {
+                    Ok(sample) => sample,
+                    Err(code) => {
+                        cycle_error = Some(String::from(code));
+                        continue;
+                    }
                 };
                 match apply_probe(store, settings, get, monitor, &before, &result, started).await {
                     Ok(outcome) => {
@@ -838,8 +847,7 @@ fn incident_alerts(
     };
     let suffix = match notice.event {
         NoticeEvent::Remind => format!("remind:{bucket}"),
-        NoticeEvent::Open => "open".to_string(),
-        NoticeEvent::Close => "close".to_string(),
+        event => event.as_str().to_string(),
     };
     let route = route_for(settings, get, monitor.project_id, notice.severity);
     let mut drafts = Vec::new();
@@ -896,6 +904,7 @@ fn draft(
         NoticeEvent::Close => AlertClass::Recovery,
         NoticeEvent::Remind => AlertClass::Reminder,
         NoticeEvent::Open => AlertClass::Outage,
+        NoticeEvent::Escalate => AlertClass::Escalation,
     };
     AlertDraft {
         id: format!("alt_{}", Uuid::new_v4()),
@@ -931,6 +940,7 @@ fn fallback_draft(
     let event = match row.alert_class.as_str() {
         "recovery" => watchdog_core::domain::NoticeEvent::Close,
         "reminder" => watchdog_core::domain::NoticeEvent::Remind,
+        "escalation" => NoticeEvent::Escalate,
         _ => watchdog_core::domain::NoticeEvent::Open,
     };
     Some(AlertDraft {

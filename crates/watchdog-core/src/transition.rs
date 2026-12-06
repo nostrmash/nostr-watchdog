@@ -96,6 +96,25 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
         return done(memory, notices);
     }
     if let Some(open) = memory.open_incident.as_mut() {
+        if kind == IncidentKind::Outage
+            && input.severity == Severity::Critical
+            && open.severity != Severity::Critical
+            && memory.consecutive_failures >= threshold
+        {
+            open.kind = kind;
+            open.severity = Severity::Critical;
+            open.last_reminder_at = Some(input.now);
+            notices.push(notice(
+                NoticeEvent::Escalate,
+                open.id.clone(),
+                kind,
+                open.severity,
+                input.result.summary.clone(),
+                input.now,
+                input.result.status,
+            ));
+            return done(memory, notices);
+        }
         if open.kind == IncidentKind::Outage
             && open.severity == Severity::Critical
             && input.reminder_seconds > 0
@@ -308,6 +327,33 @@ mod tests {
             Some(NoticeEvent::Close)
         );
         assert!(closed.memory.open_incident.is_none());
+    }
+
+    #[test]
+    fn critical_outage_escalates_an_open_warning_once_on_the_same_incident() {
+        let first = step(&MonitorMemory::empty(), MonitorStatus::Degraded, 1, 5);
+        let warning = step(&first.memory, MonitorStatus::Degraded, 2, 5);
+        let first_down = step(&warning.memory, MonitorStatus::Down, 6_000, 5);
+        assert!(first_down.notices.is_empty());
+        let down = step(&first_down.memory, MonitorStatus::Down, 7_000, 5);
+        let escalation = down.notice.as_ref().unwrap();
+        assert_eq!(escalation.event, NoticeEvent::Escalate);
+        assert_eq!(escalation.severity, Severity::Critical);
+        assert_eq!(
+            escalation.incident_id,
+            warning.notice.as_ref().unwrap().incident_id
+        );
+        assert!(step(&down.memory, MonitorStatus::Down, 8_000, 5)
+            .notices
+            .is_empty());
+        let remind = step(&down.memory, MonitorStatus::Down, 12_000, 5);
+        assert_eq!(remind.notice.unwrap().event, NoticeEvent::Remind);
+        let first_up = step(&remind.memory, MonitorStatus::Healthy, 13_000, 5);
+        let up = step(&first_up.memory, MonitorStatus::Healthy, 14_000, 5);
+        let recovery = up.notice.unwrap();
+        assert_eq!(recovery.event, NoticeEvent::Close);
+        assert_eq!(recovery.kind, IncidentKind::Outage);
+        assert_eq!(recovery.incident_id, escalation.incident_id);
     }
 
     #[test]

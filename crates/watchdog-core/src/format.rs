@@ -35,6 +35,7 @@ pub fn format_telegram_notice(
         NoticeEvent::Close => "recovery",
         NoticeEvent::Remind => "reminder",
         NoticeEvent::Open => "alert",
+        NoticeEvent::Escalate => "escalation",
     };
     format!(
         "[{project_name}] {} {label}\n{display_name}\nIncident: {incident_id}",
@@ -47,6 +48,7 @@ pub fn format_incident_message(input: IncidentMessage<'_>) -> String {
         NoticeEvent::Close => "recovery",
         NoticeEvent::Remind => "reminder",
         NoticeEvent::Open => input.kind.as_str(),
+        NoticeEvent::Escalate => "outage escalation",
     };
     let mut lines = vec![
         format!(
