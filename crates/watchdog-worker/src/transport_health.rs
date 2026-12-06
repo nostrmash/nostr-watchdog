@@ -262,7 +262,7 @@ pub(crate) async fn sample(
     now: i64,
 ) -> Result<(), StoreError> {
     let threshold = setting(get, "TRANSPORT_HEALTH_FAILURE_THRESHOLD", 3, 1, 10);
-    let pending_after = setting(get, "TRANSPORT_HEALTH_PENDING_SECONDS", 600, 60, 3_600) * 1_000;
+    let pending_after = settings.transport_health_pending_seconds * 1_000;
     let warning = setting(get, "MARMOT_CAPACITY_WARNING_PERCENT", 80, 50, 95) as u64;
     let critical = setting(
         get,

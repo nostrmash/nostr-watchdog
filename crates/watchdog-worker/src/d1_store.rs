@@ -120,7 +120,7 @@ impl<'a> D1Store<'a> {
                    AND alert_class != 'transport_health'
                    AND COALESCE(last_error, '') NOT IN ('transport_disabled', 'transport_unavailable')
              ), pending AS (
-                SELECT destination, MIN(COALESCE(operation_started_at, created_at)) AS oldest, COUNT(*) AS count
+                SELECT destination, MIN(MIN(created_at, COALESCE(operation_started_at, created_at))) AS oldest, COUNT(*) AS count
                 FROM alert_outbox WHERE state IN ('queued', 'retrying') AND project_id = ?1
                   AND alert_class != 'transport_health' GROUP BY destination
              )
@@ -1153,16 +1153,15 @@ impl OperationalStore for D1Store<'_> {
             })
             .collect();
         let outbox_by_monitor = self
-            .all(
-                "SELECT monitor_id, state, COUNT(*) AS n FROM alert_outbox GROUP BY monitor_id, state",
-                &[],
-            )
+            .all(watchdog_store::OUTBOX_STATUS_SQL, &[])
             .await?
             .into_iter()
             .map(|row| OutboxCount {
                 monitor_id: as_text(&row["monitor_id"]),
                 state: as_text(&row["state"]),
-                count: as_i64(&row["n"]),
+                count: as_i64(&row["count"]),
+                transport_project: row["transport_project"].as_str().map(str::to_string),
+                oldest_critical_pending_at: as_opt_i64(&row["oldest_critical_pending_at"]),
             })
             .collect();
         let open_incident_monitor_ids = self

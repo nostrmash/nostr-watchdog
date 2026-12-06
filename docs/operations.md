@@ -21,6 +21,8 @@ Query strings are rejected except on the relay diagnostic. There is no browser U
 
 `/v1/status` is the endpoint a second monitor, running outside Cloudflare, should call. Verify `X-Watchdog-Signature` against the raw body with `STATUS_SIGNING_SECRET`. Treat any HTTP status other than 200 as not healthy. `/healthz` only proves the Worker process answered. Neither endpoint proves a phone displayed an alert.
 
+The signed `delivery` object reports `oldestCriticalPendingAgeMs` (null when the queue has no eligible page), `criticalPendingThresholdMs` and `criticalPendingOverdue`. With alerts enabled, a critical page still queued or retrying at the threshold makes an otherwise healthy watchdog return `degraded` and HTTP 503. The default is 600 seconds. Set `TRANSPORT_HEALTH_PENDING_SECONDS` to a value from 60 through 3600 to tune it. Age includes time before the first attempt and across retries. The check covers enabled monitors and transport-health pages for their projects. Test sends, settled pages and disabled monitors do not contribute to this age.
+
 `status` in the body is one of:
 
 | Value             | Meaning                                                                                                                                             |

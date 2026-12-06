@@ -4,6 +4,14 @@
 //! the files under `migrations/` with the Wrangler D1 migrator, or the native
 //! process applies them inside a transaction when it opens a database.
 
+pub const OUTBOX_STATUS_SQL: &str = "SELECT monitor_id, state, COUNT(*) AS count,
+       CASE WHEN alert_class = 'transport_health' THEN project_id END AS transport_project,
+       MIN(CASE WHEN state IN ('queued', 'retrying') AND severity = 'critical'
+                     AND alert_class <> 'test'
+                THEN MIN(created_at, COALESCE(operation_started_at, created_at)) END) AS oldest_critical_pending_at
+FROM alert_outbox
+GROUP BY monitor_id, state, transport_project";
+
 pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0001_init",

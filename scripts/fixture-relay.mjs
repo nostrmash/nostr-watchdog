@@ -160,7 +160,9 @@ class Client {
 
   push(chunk) {
     this.buffer = Buffer.concat([this.buffer, chunk]);
-    while (this.consume()) {}
+    while (this.consume()) {
+      // Drain complete frames already in the buffer before waiting for more bytes.
+    }
   }
 
   consume() {

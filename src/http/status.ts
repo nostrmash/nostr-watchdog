@@ -75,7 +75,13 @@ export function deriveOperationalStatus(input: {
     checks: runOf(input.snapshot, "checks"),
     updates: runOf(input.snapshot, "updates"),
   };
-  const delivery = deliveryCounts(input.snapshot, enabledIds);
+  const enabledProjects = new Set(enabled.map((monitor) => monitor.projectId));
+  const delivery = deliveryCounts(input.snapshot, enabledIds, enabledProjects);
+  const oldestCriticalPendingAgeMs =
+    delivery.oldestPendingAt === null ? null : Math.max(0, input.now - delivery.oldestPendingAt);
+  const criticalPendingThresholdMs = input.settings.transportHealthPendingSeconds * 1000;
+  const criticalPendingOverdue =
+    oldestCriticalPendingAgeMs !== null && oldestCriticalPendingAgeMs >= criticalPendingThresholdMs;
   const pending = delivery.counts.queued ?? 0;
   const retrying = delivery.counts.retrying ?? 0;
   const deadLetters = delivery.counts.failed ?? 0;
@@ -122,6 +128,7 @@ export function deriveOperationalStatus(input: {
     (schedulerStale && !checkUnhealthy) ||
     schedulerFailed ||
     repeatedDeliveryFailures ||
+    (input.settings.alertsEnabled && criticalPendingOverdue) ||
     staleMonitorResults > 0 ||
     (updateOverdue && !updateUnhealthy) ||
     updateFailed ||
@@ -196,6 +203,9 @@ export function deriveOperationalStatus(input: {
     inactiveDeadLetters: delivery.inactiveDeadLetters,
     heartbeats: { stale: staleHeartbeats, missing: missingHeartbeats },
     delivery: {
+      oldestCriticalPendingAgeMs,
+      criticalPendingThresholdMs,
+      criticalPendingOverdue,
       destinationsConfigured: destinations.configured,
       recentErrors: errors,
     },
@@ -222,23 +232,39 @@ function feedOverdue(
   return now - checkedAt > UPDATE_OVERDUE_MS;
 }
 
-function deliveryCounts(snapshot: OperationalSnapshot, enabledIds: Set<string>) {
+function deliveryCounts(
+  snapshot: OperationalSnapshot,
+  enabledIds: Set<string>,
+  enabledProjects: Set<string>,
+) {
   if (!snapshot.outboxByMonitor) {
     return {
       counts: Object.fromEntries(snapshot.outbox.map((row) => [row.state, row.count])),
       inactiveDeadLetters: 0,
+      oldestPendingAt: null,
     };
   }
   const counts: Record<string, number> = {};
   let inactiveDeadLetters = 0;
+  let oldestPendingAt: number | null = null;
   for (const row of snapshot.outboxByMonitor) {
-    if (!enabledIds.has(row.monitorId)) {
+    const active =
+      row.transportProject === null
+        ? enabledIds.has(row.monitorId)
+        : enabledProjects.has(row.transportProject);
+    if (!active) {
       if (row.state === "failed") inactiveDeadLetters += row.count;
       continue;
     }
     counts[row.state] = (counts[row.state] ?? 0) + row.count;
+    if (row.oldestCriticalPendingAt !== null) {
+      oldestPendingAt = Math.min(
+        oldestPendingAt ?? row.oldestCriticalPendingAt,
+        row.oldestCriticalPendingAt,
+      );
+    }
   }
-  return { counts, inactiveDeadLetters };
+  return { counts, inactiveDeadLetters, oldestPendingAt };
 }
 
 function incidentCounts(snapshot: OperationalSnapshot, enabledIds: Set<string>) {

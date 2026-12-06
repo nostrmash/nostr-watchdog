@@ -1022,14 +1022,14 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut outbox_by_monitor = Vec::new();
-        let mut stmt = conn.prepare(
-            "SELECT monitor_id, state, COUNT(*) FROM alert_outbox GROUP BY monitor_id, state",
-        )?;
+        let mut stmt = conn.prepare(crate::OUTBOX_STATUS_SQL)?;
         for row in stmt.query_map([], |row| {
             Ok(OutboxCount {
                 monitor_id: row.get(0)?,
                 state: row.get(1)?,
                 count: row.get(2)?,
+                transport_project: row.get(3)?,
+                oldest_critical_pending_at: row.get(4)?,
             })
         })? {
             outbox_by_monitor.push(row?);
