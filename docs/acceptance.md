@@ -28,20 +28,20 @@ If `conversation` reports an unavailable conversation index, leave the helper ru
 
 ## Cloudflare
 
-Use the [production Worker pair](deployment.md#cloudflare-production). For existing named production groups, use the [explicit migration procedure](deployment.md#migrate-the-existing-production-conversations). For a new binding, onboard once per project with a stable operation ID. On the phone, open the SmartFlowSocial and NostrMash invitations in Chats and tap Accept. Check Settings → Notifications → WhiteNoise on the iPhone and enable Allow Notifications and Lock Screen. In WhiteNoise → Settings → Notifications, enable Local Notifications and Native Push. Keep WhiteNoise open until the authenticated project diagnostics show recipient participation, canonical convergence, and `authority.recipientTokenReady: true`. In default mode confirm that Chats presents SmartFlowSocial and NostrMash as direct conversations using their profile names and avatars. For an explicit group, confirm the configured group title. Record `authority.activeConversationMode` and `authority.conversationId` for each project.
+Use the [single-Worker Cloudflare installation](deployment.md#cloudflare-install). Onboard once per project with a stable operation ID. On the phone, open the invitation for each project in Chats and tap Accept. Check Settings → Notifications → WhiteNoise on the iPhone and enable Allow Notifications and Lock Screen. In WhiteNoise → Settings → Notifications, enable Local Notifications and Native Push. Keep WhiteNoise open until the authenticated project diagnostics show recipient participation, canonical convergence, and `authority.recipientTokenReady: true`. In default mode, confirm that Chats presents the sender as a direct conversation using its profile name and avatar. For an explicit group, confirm the configured group title. Record `authority.activeConversationMode` and `authority.conversationId` for each project.
 
-Send one test alert from the operational API for each state. Observe WhiteNoise in the foreground, then with another app in the foreground, then with the phone locked. Record the alert ID and observation before moving to the next state. For recovery, redeploy the private Worker with the same namespace, storage key, sender, and operational D1 binding. Verify the original group and operation evidence, then repeat a locked-screen alert after the rolling-hour limit allows a fourth send.
+Once the recipient is ready, set `ALERTS_ENABLED = "true"` in the Worker config and redeploy. Send one test alert from the API for each state. Observe WhiteNoise in the foreground, then with another app in the foreground, then with the phone locked. Record the alert ID and observation before moving to the next state. For recovery, redeploy the same Worker with the same namespace, storage key, sender, and D1 binding. Verify the original group and operation evidence, then repeat a locked-screen alert after the rolling-hour limit allows a fourth send.
 
 ```bash
 # Enter the operator token at the hidden prompt.
 read -r -s watchdog_acceptance_token
-watchdog_url="https://nostr-watchdog.birwix.workers.dev"
+watchdog_url="https://<worker-name>.<your-subdomain>.workers.dev"
 watchdog_request() {
   printf 'Authorization: Bearer %s\n' "$watchdog_acceptance_token" |
     curl --fail-with-body -sS --header @- "$@"
 }
 watchdog_request "$watchdog_url/v1/diagnostics/marmot/onboard" \
-  --json '{"projectId":"smartflowsocial","operationId":"production-smartflowsocial-v1"}'
+  --json '{"projectId":"smartflowsocial","operationId":"onboard-smartflowsocial-v1"}'
 watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=smartflowsocial"
 
 # Run one send after setting the phone state.
