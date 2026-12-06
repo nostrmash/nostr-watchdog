@@ -1658,16 +1658,13 @@ fn nostr_event(message: &Value) -> Value {
 }
 #[tokio::test]
 #[ignore = "requires both worker bundles and the local Wrangler dependencies"]
-async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
+async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let worker_dir = root.join("crates/watchdog-marmot-worker/worker");
     let wrangler = worker_dir.join("node_modules/.bin/wrangler");
     let scratch = TestDirectory::new();
     let persist = scratch.0.join("state");
     let operational = scratch.0.join("operational.toml");
-    let cryptographic_dir = scratch.0.join("marmot");
-    fs::create_dir(&cryptographic_dir).unwrap();
-    let cryptographic = cryptographic_dir.join("wrangler.toml");
     let recipient = OfficialRecipient::generate().unwrap();
     let second_device = recipient.second_device().unwrap();
     let other_recipient = OfficialRecipient::generate().unwrap();
@@ -1681,11 +1678,13 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
     let original = fs::read_to_string(root.join("wrangler.rust-local.toml")).unwrap();
     let config = original
         .replace("ENVIRONMENT = \"development\"", "ENVIRONMENT = \"test\"")
-        .replace("crates/watchdog-worker/build/worker/shim.mjs", root.join("crates/watchdog-worker/build/worker/shim.mjs").to_str().unwrap())
+        .replace("crates/watchdog-worker/build/worker/shim.mjs", root.join("crates/watchdog-worker/production.mjs").to_str().unwrap())
+        .replace("compatibility_date = \"2026-11-22\"", "compatibility_date = \"2026-11-22\"\ncompatibility_flags = [\"nodejs_compat\", \"disallow_importable_env\"]")
+        .replace("script_name = \"nostr-watchdog-marmot-local\"", "\n[[migrations]]\ntag = \"test-v1\"\nnew_sqlite_classes = [\"MarmotSender\"]")
         .replace("migrations_dir = \"migrations\"", &format!("migrations_dir = \"{}\"", root.join("migrations").display()))
         .replace("ALERTS_ENABLED = \"false\"", "ALERTS_ENABLED = \"true\"")
         .replace("ENABLE_MARMOT = \"false\"", &format!(
-            "ENABLE_MARMOT = \"true\"\nENABLE_SFS_WEB = \"true\"\nPRIVATE_NETWORK_PROFILE = \"true\"\nSFS_WEB_READY_URL = \"{}/healthcheck\"\nCHECK_TIMEOUT_MS = \"5000\"\nMARMOT_BOOTSTRAP_RELAYS = \"{}\"",
+            "ENABLE_MARMOT = \"true\"\nENABLE_SFS_WEB = \"true\"\nPRIVATE_NETWORK_PROFILE = \"true\"\nSFS_WEB_READY_URL = \"{}/healthcheck\"\nCHECK_TIMEOUT_MS = \"5000\"\nMARMOT_ALLOW_LOOPBACK = \"1\"\nMARMOT_BOOTSTRAP_RELAYS = \"{}\"",
             relay.http, relay.url,
         ));
     fs::write(operational.as_path(), config).unwrap();
@@ -1693,33 +1692,14 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
         "smartflowsocial": recipient.keys().public_key().to_bech32().unwrap(),
         "nostrmash": other_recipient.public_key_hex(),
     });
+    let storage_key = Keys::generate().secret_key().to_secret_hex();
     fs::write(scratch.0.join(".dev.vars"), format!(
-        "OPERATOR_TOKEN={TOKEN}\nMARMOT_OPERATOR_TOKEN={TOKEN}\nSFS_BOT_NSEC={}\nNOSTRMASH_BOT_NSEC={}\nPROJECT_RECIPIENTS='{}'\nTELEGRAM_CRITICAL_MODE=nostr_fallback\nTELEGRAM_BOT_TOKEN=local-fixture\nTELEGRAM_CHAT_IDS='{{\"smartflowsocial\":\"1\"}}'\nWATCHDOG_TEST_TELEGRAM_ENDPOINT={}/telegram\n",
+        "OPERATOR_TOKEN={TOKEN}\nMARMOT_OPERATOR_TOKEN={TOKEN}\nMARMOT_STORAGE_KEY={storage_key}\nSFS_BOT_NSEC={}\nNOSTRMASH_BOT_NSEC={}\nPROJECT_RECIPIENTS='{}'\nTELEGRAM_CRITICAL_MODE=nostr_fallback\nTELEGRAM_BOT_TOKEN=local-fixture\nTELEGRAM_CHAT_IDS='{{\"smartflowsocial\":\"1\"}}'\nWATCHDOG_TEST_TELEGRAM_ENDPOINT={}/telegram\n",
         sender.secret_key().to_bech32().unwrap(), other_sender.secret_key().to_secret_hex(), recipients, relay.http,
     )).unwrap();
-    let config = fs::read_to_string(root.join("wrangler.marmot-local.toml")).unwrap();
-    fs::write(
-        &cryptographic,
-        config.replace(
-            "crates/watchdog-marmot-worker/worker/build/worker/shim.mjs",
-            worker_dir.join("build/worker/shim.mjs").to_str().unwrap(),
-        ),
-    )
-    .unwrap();
-    let secret_path = cryptographic_dir.join(".dev.vars");
-    let storage_key = Keys::generate().secret_key().to_secret_hex();
-    let configure_authority = |token: &str| {
-        fs::write(
-            &secret_path,
-            format!("MARMOT_OPERATOR_TOKEN={token}\nMARMOT_STORAGE_KEY={storage_key}\n"),
-        )
-        .unwrap();
-    };
-    configure_authority("deliberately-different-private-fixture-token");
 
     let state = persist.to_str().unwrap();
     let operational = operational.to_str().unwrap();
-    let cryptographic = cryptographic.to_str().unwrap();
     let database = "nostr-watchdog-rust-local";
     assert!(
         Command::new(&wrangler)
@@ -1746,14 +1726,7 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
         .unwrap()
         .port();
     let worker_url = format!("http://127.0.0.1:{port}");
-    let mut worker = start_paired_workerd(
-        &wrangler,
-        operational,
-        cryptographic,
-        state,
-        port,
-        &scratch.0,
-    );
+    let mut worker = start_watchdog_workerd(&wrangler, operational, state, port, &scratch.0);
 
     let request_onboard = |project, id| {
         worker_json(
@@ -1772,25 +1745,16 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
         serde_json::from_slice::<Value>(&invalid.stdout).unwrap()["error"],
         "bad_request"
     );
-    let unauthorized = request_onboard("smartflowsocial", "onboard-sfs");
-    assert_eq!(unauthorized["error"], "marmot_unauthorized", "{unauthorized}");
-    assert_eq!(unauthorized["connected"], false, "{unauthorized}");
-    let diagnostics_url = format!("{worker_url}/v1/diagnostics/marmot?project=smartflowsocial");
-    let denied = worker_json(&diagnostics_url, None);
-    assert_eq!(denied["authority"]["failure"]["code"], "internal_authentication_rejected");
-    assert_eq!(denied["authority"]["failure"]["httpStatus"], 401);
-    assert!(!denied.to_string().contains("deliberately-different-private-fixture-token"));
-    stop_child(&mut worker.0);
-    assert!(port_closed(port));
-    configure_authority(TOKEN);
-    worker = start_paired_workerd(
-        &wrangler,
-        operational,
-        cryptographic,
-        state,
-        port,
-        &scratch.0,
+    let direct = worker_request(
+        &format!("{worker_url}/marmot?sender=smartflowsocial"),
+        Some(&json!({"action": "diagnostics"})),
     );
+    assert!(!direct.status.success());
+    assert_eq!(
+        direct.stdout, b"not_found",
+        "direct Marmot requests stay private"
+    );
+    let diagnostics_url = format!("{worker_url}/v1/diagnostics/marmot?project=smartflowsocial");
     let uninitialized = worker_json(&diagnostics_url, None);
     assert_eq!(uninitialized["authority"]["failure"]["code"], "account_uninitialized");
     assert_eq!(uninitialized["authority"]["failure"]["stage"], "open_account");
@@ -2039,14 +2003,7 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
     stop_child(&mut worker.0);
     assert!(port_closed(port));
     worker_json(&control, Some(&json!({"interruptedRecipient": ""})));
-    worker = start_paired_workerd(
-        &wrangler,
-        operational,
-        cryptographic,
-        state,
-        port,
-        &scratch.0,
-    );
+    worker = start_watchdog_workerd(&wrangler, operational, state, port, &scratch.0);
     query("UPDATE alert_outbox SET next_attempt_at = 0 WHERE destination = 'marmot'");
     for _ in 0..2 {
         query("UPDATE monitor_state SET last_check_at = 0");
@@ -2103,10 +2060,10 @@ async fn scheduled_incident_reaches_official_recipient_via_both_workers() {
     assert_eq!(test_delivery[0]["auth_message_submissions"], 1);
     let direct = hex::encode(other_group.as_slice());
     let original_config = fs::read_to_string(operational).unwrap();
-    let restart = |worker: &mut PairedWorkerd| {
+    let restart = |worker: &mut WatchdogWorkerd| {
         stop_child(&mut worker.0);
         assert!(port_closed(port));
-        *worker = start_paired_workerd(&wrangler, operational, cryptographic, state, port, &scratch.0);
+        *worker = start_watchdog_workerd(&wrangler, operational, state, port, &scratch.0);
     };
     fs::write(operational, original_config.replace(
         "MARMOT_BOOTSTRAP_RELAYS =",
@@ -2284,9 +2241,9 @@ impl Drop for TestDirectory {
     }
 }
 
-struct PairedWorkerd(Child);
+struct WatchdogWorkerd(Child);
 
-impl Drop for PairedWorkerd {
+impl Drop for WatchdogWorkerd {
     fn drop(&mut self) {
         if self.0.try_wait().ok().flatten().is_none() {
             stop_child(&mut self.0);
@@ -2294,25 +2251,22 @@ impl Drop for PairedWorkerd {
     }
 }
 
-fn start_paired_workerd(
+fn start_watchdog_workerd(
     wrangler: &Path,
     operational: &str,
-    cryptographic: &str,
     state: &str,
     port: u16,
     scratch: &Path,
-) -> PairedWorkerd {
-    let log_path = scratch.join("paired-wrangler.log");
+) -> WatchdogWorkerd {
+    let log_path = scratch.join("watchdog-wrangler.log");
     let log = File::create(&log_path).unwrap();
-    let mut process = PairedWorkerd(
+    let mut process = WatchdogWorkerd(
         Command::new(wrangler)
             .args([
                 "dev",
                 "--test-scheduled",
                 "--config",
                 operational,
-                "--config",
-                cryptographic,
                 "--port",
                 &port.to_string(),
                 "--ip",

@@ -258,11 +258,10 @@ jobs:
           cargo test --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml \
             -p marmot-worker-interop --test workerd_conversation -- --ignored --test-threads=1 --skip public --show-output
 
-      - name: Package the production Worker pair
+      - name: Package the production Worker
         run: |
           wrangler=crates/watchdog-marmot-worker/worker/node_modules/.bin/wrangler
-          "$wrangler" deploy --config wrangler.marmot-production.toml --dry-run --outdir "$RUNNER_TEMP/watchdog-marmot"
-          "$wrangler" deploy --config wrangler.production.toml --dry-run --outdir "$RUNNER_TEMP/watchdog-operational"
+          "$wrangler" deploy --config wrangler.production.toml --dry-run --outdir "$RUNNER_TEMP/watchdog"
 
   # SQLCipher WASM is a separate expected-failure research probe.
   # The public-network tests remain opt-in.
