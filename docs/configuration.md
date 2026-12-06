@@ -38,7 +38,7 @@ The sample projects bind `SFS_BOT_NSEC` and `NOSTRMASH_BOT_NSEC`. Those names ar
 
 A monitor has an id, a project, a kind, a display name, an enable flag, an interval, failure and recovery thresholds, a severity, and either an HTTP contract, a heartbeat id, or a vendor adapter. Add it in `src/config/monitors.ts` and add its enable flag and URL vars to every Wrangler environment.
 
-HTTP checks require an expected path, expected statuses, and JSON predicates. HTTP 200 by itself is not success. Heartbeat ids must match a key in `HEARTBEAT_KEYS`.
+HTTP checks require an expected path, expected statuses, and JSON predicates. HTTP 200 by itself is not success. Blossom uses a 10-second readiness deadline and, after a failed readiness check, allows up to one second for a same-origin `/health` check. Both are bounded by the time remaining in the health cycle. Heartbeat ids must match a key in `HEARTBEAT_KEYS`.
 
 The tree ships sample monitors with every enable flag set to `false`. Their URLs are empty. An empty URL is `misconfigured`, not healthy. Replace the samples before you enable anything.
 

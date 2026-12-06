@@ -1095,6 +1095,26 @@ pub struct AccountBinding {
     pub nostr_group_hex: Option<String>,
     #[serde(default)]
     pub group_id_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub migrations: BTreeMap<String, ConversationMigration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMigration {
+    pub source_group: String,
+    pub target_group: String,
+    pub target_route: String,
+    pub welcome_relays: Vec<String>,
+    pub prepared_at_ms: u64,
+    pub committed: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+impl ConversationMigration {
+    pub fn pending(&self) -> bool {
+        !self.committed && !self.cancelled
+    }
 }
 
 /// Index bucket commitments authenticated by the sealed account document.
@@ -1271,6 +1291,14 @@ pub struct StoredWake {
     pub encrypted_token: Vec<u8>,
     pub owner_sig: String,
     pub removed: bool,
+    /// Local MLS membership removed or replaced the device that owned this
+    /// version. Keep its signed record to fence replay until renewed by the owner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub leaf_retired: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Engine-reported device leaf. Positions are not inferred from member count.

@@ -16,6 +16,8 @@ pub mod group_auth;
 pub mod heartbeat;
 pub mod http_judge;
 pub mod json_pointer;
+pub mod marmot_conversation;
+pub mod marmot_failure;
 pub mod marmot_recovery;
 pub mod readiness;
 pub mod redact;
@@ -24,6 +26,7 @@ pub mod semver;
 pub mod settings;
 pub mod status;
 pub mod transition;
+pub mod transport_health;
 pub mod url_policy;
 
 pub use domain::*;

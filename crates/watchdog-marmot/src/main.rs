@@ -184,6 +184,13 @@ async fn handle(session: &Session, mut stream: UnixStream) -> Result<(), String>
 
 async fn dispatch(session: &Session, request: Value) -> Value {
     let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+    let conversation = match request.get("conversation").cloned().map(serde_json::from_value).transpose() {
+        Ok(config) => config.unwrap_or_else(watchdog_core::marmot_conversation::ConversationConfig::default),
+        Err(_) => return json!({"ok": false, "error": "invalid_marmot_conversation_mode"}),
+    };
+    if let Err(error) = conversation.validate() {
+        return json!({"ok": false, "error": error});
+    }
     let result = match op {
         "ping" => Ok(json!({"pong": true})),
         "import" => {
@@ -204,10 +211,9 @@ async fn dispatch(session: &Session, request: Value) -> Value {
         }
         "create_group" => {
             let account = text(&request, "account");
-            let name = text(&request, "name");
             let members = strings(request.get("members"));
             session
-                .create_group(&account, &name, &members)
+                .create_conversation(&account, &members, &conversation)
                 .await
                 .map(|group| json!({"group": group}))
         }
@@ -227,22 +233,18 @@ async fn dispatch(session: &Session, request: Value) -> Value {
                 .await
                 .map(|members| json!({"members": members}))
         }
-        "send" => {
+        "send" | "deliver" => {
             let alert = text(&request, "alert");
             let account = text(&request, "account");
             let group = text(&request, "group");
             let body = text(&request, "text");
             let allow = strings(request.get("allow"));
-            session
-                .send_in_project(
-                    &alert,
-                    &text(&request, "project"),
-                    &account,
-                    &group,
-                    &body,
-                    &allow,
-                )
-                .await
+            let project = text(&request, "project");
+            if op == "deliver" {
+                session.deliver(&alert, &project, &account, &group, &body, &allow).await
+            } else {
+                session.send_in_project(&alert, &project, &account, &group, &body, &allow).await
+            }
         }
         "onboard" => {
             let operation_id = text(&request, "operation_id");
@@ -257,7 +259,7 @@ async fn dispatch(session: &Session, request: Value) -> Value {
                 Err("sender_missing".to_string())
             } else {
                 session
-                    .onboard(&operation_id, nsec, &relays, &recipient, replace)
+                    .onboard_conversation(&operation_id, nsec, &relays, &recipient, replace, &conversation)
                     .await
             }
         }
@@ -277,6 +279,13 @@ async fn dispatch(session: &Session, request: Value) -> Value {
             let group = text(&request, "group");
             session.readiness(&account, &recipient, &group).await
         }
+        "conversation_readiness" => session.conversation_readiness(
+            &text(&request, "account"), &text(&request, "recipient"), &text(&request, "group"), &conversation,
+        ).await,
+        "migrate" => session.migrate(
+            &text(&request, "action"), &text(&request, "project"), &text(&request, "operation_id"),
+            &text(&request, "account"), &text(&request, "recipient"), &text(&request, "group"), &conversation,
+        ).await,
         "sync" => session.sync().await.map(|_| json!({"synced": true})),
         _ => Err("op_invalid".to_string()),
     };

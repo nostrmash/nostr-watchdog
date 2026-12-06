@@ -8,6 +8,8 @@
 mod d1_store;
 #[cfg(target_arch = "wasm32")]
 mod runtime;
+#[cfg(target_arch = "wasm32")]
+mod transport_health;
 
 #[cfg(target_arch = "wasm32")]
 use worker::*;

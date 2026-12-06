@@ -78,6 +78,15 @@ impl Journal {
             .map(str::to_string)
     }
 
+    pub fn group_has_pending_sends(&self, group: &str) -> bool {
+        self.poisoned || self.records.values().any(|record| {
+            record["group"] == group && !matches!(
+                record["disposition"].as_str(),
+                Some("published" | "rejected" | "released")
+            )
+        })
+    }
+
     pub fn record(&mut self, id: &str, value: &Value) -> Result<(), String> {
         self.commit(id, value)
     }

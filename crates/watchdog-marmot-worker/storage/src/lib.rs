@@ -54,7 +54,7 @@ use state::{
 
 pub use state::{
     HistoryManifest,
-    AccountBinding, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord,
+    AccountBinding, ConversationMigration, ObservedLeaf, OperationTombstone, PreparedPublication, PublicationRecord,
     ServerRelays, StoredWake, SyncCursor,
 };
 
@@ -144,7 +144,7 @@ impl MemoryMdkStorage {
         })
     }
 
-    pub fn capacity_usage(&self) -> StorageResult<[(&'static str, CapacityReading); 7]> {
+    pub fn capacity_usage(&self) -> StorageResult<[(&'static str, CapacityReading); 8]> {
         let bag = self.lock()?;
         let state = &bag.state;
         let mls = self.shared.mls.values.read()
@@ -166,6 +166,10 @@ impl MemoryMdkStorage {
                 state::MAX_SNAPSHOTS_PER_GROUP,
             )),
             ("activeJournal", reading(state.journal.len(), state::MAX_ACTIVE_JOURNAL)),
+            ("unresolvedJournal", reading(
+                state.journal.iter().filter(|row| !row.settled()).count(),
+                state::MAX_ACTIVE_JOURNAL,
+            )),
             ("targetJournal", reading(state.journal.len(), state::MAX_JOURNAL)),
         ])
     }
@@ -295,13 +299,27 @@ impl MemoryMdkStorage {
     }
 
     pub fn welcome_publication(&self) -> StorageResult<Option<PreparedPublication>> {
+        let binding = self.binding()?;
+        match binding.group_id_hex {
+            Some(group) => self.welcome_publication_for_group(&group),
+            None => Ok(None),
+        }
+    }
+
+    pub fn welcome_publication_for_group(&self, group: &str) -> StorageResult<Option<PreparedPublication>> {
         Ok(self
             .lock()?
             .state
             .journal
             .iter()
-            .find(|row| row.operation_kind == "welcome")
+            .find(|row| row.operation_kind == "welcome" && hex::encode(row.group_id.as_slice()) == group)
             .cloned())
+    }
+
+    pub fn group_has_unsettled_publications(&self, group: &str) -> StorageResult<bool> {
+        Ok(self.lock()?.state.journal.iter().any(|row| {
+            hex::encode(row.group_id.as_slice()) == group && !row.settled()
+        }))
     }
 
     pub fn export_tombstones(&self) -> StorageResult<Vec<OperationTombstone>> {
@@ -486,11 +504,27 @@ impl MemoryMdkStorage {
         })
     }
 
-    pub fn retire_leaf(&self, group_id_hex: &str, leaf_index: u32) -> StorageResult<()> {
+    pub fn retire_leaf(
+        &self,
+        group_id_hex: &str,
+        member_id_hex: &str,
+        leaf_index: u32,
+    ) -> StorageResult<()> {
         self.mutate(|state| {
             for leaf in state.observed_leaves.iter_mut() {
-                if leaf.group_id_hex == group_id_hex && leaf.leaf_index == leaf_index {
+                if leaf.group_id_hex == group_id_hex
+                    && leaf.member_id_hex == member_id_hex
+                    && leaf.leaf_index == leaf_index
+                {
                     leaf.removed = true;
+                }
+            }
+            for wake in &mut state.wakes {
+                if wake.group_id_hex == group_id_hex
+                    && wake.member_id_hex == member_id_hex
+                    && wake.leaf_index == leaf_index
+                {
+                    wake.leaf_retired = true;
                 }
             }
             Ok(())
@@ -509,7 +543,7 @@ impl MemoryMdkStorage {
                 .find(|item| item.stream == cursor.stream)
             {
                 *existing = cursor;
-            } else if state.sync_cursors.len() >= 32 {
+            } else if state.sync_cursors.len() >= 2 * state::MAX_GROUPS + 3 {
                 return Err(StorageError::Backend("sync cursor table is full".into()));
             } else {
                 state.sync_cursors.push(cursor);

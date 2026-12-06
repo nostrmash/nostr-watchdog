@@ -578,15 +578,21 @@ async fn marmot(
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<ProjectQuery>,
 ) -> (StatusCode, Json<Value>) {
-    let response = dispatch(
+    let project = query.project.unwrap_or_default();
+    let mut response = dispatch(
         &state,
         ApiRequest::MarmotDiagnostic {
             authorization: header(&headers, "authorization"),
-            project: query.project.unwrap_or_default(),
+            project: project.clone(),
         },
         None,
     )
     .await;
+    if response.status == 200 {
+        response.body["authority"] =
+            marmot::conversation_readiness(&state.store, &state.vars, &project).await;
+    }
+
     (
         StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         Json(response.body),
@@ -638,6 +644,47 @@ async fn onboard(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
+    if let Ok(request) = serde_json::from_slice::<Value>(&body) {
+        if let Some(action) = request.get("migration") {
+            let authorization = header(&headers, "authorization").unwrap_or_default();
+            let token = authorization
+                .strip_prefix("Bearer ")
+                .or_else(|| authorization.strip_prefix("bearer "))
+                .unwrap_or_default()
+                .trim();
+            let operator = state
+                .vars
+                .get("OPERATOR_TOKEN")
+                .map(String::as_str)
+                .unwrap_or_default();
+            if operator.is_empty() || !watchdog_core::crypto::secrets_equal(operator, token) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "unauthorized"})),
+                );
+            }
+            let Some(action @ ("prepare" | "test" | "commit" | "cancel")) = action.as_str() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid_migration_action"})),
+                );
+            };
+            let project = request["projectId"].as_str().unwrap_or_default();
+            let operation = request["operationId"].as_str().unwrap_or_default();
+            return match marmot::operator_migrate(
+                &state.store,
+                &state.vars,
+                project,
+                operation,
+                action,
+            )
+            .await
+            {
+                Ok(value) => (StatusCode::OK, Json(value)),
+                Err(error) => (StatusCode::CONFLICT, Json(json!({"error": error}))),
+            };
+        }
+    }
     let response = dispatch(
         &state,
         ApiRequest::Onboard {

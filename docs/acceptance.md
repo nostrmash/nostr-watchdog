@@ -28,7 +28,7 @@ If `conversation` reports an unavailable conversation index, leave the helper ru
 
 ## Cloudflare
 
-Use the [production Worker pair](deployment.md#cloudflare-production). Onboard once per project with a stable operation ID. On the phone, open the SmartFlowSocial and NostrMash invitations in Chats and tap Accept. Check Settings → Notifications → WhiteNoise on the iPhone and enable Allow Notifications and Lock Screen. In WhiteNoise → Settings → Notifications, enable Local Notifications and Native Push. Keep WhiteNoise open until the authenticated project diagnostics show recipient participation, canonical convergence, and `authority.recipientTokenReady: true`.
+Use the [production Worker pair](deployment.md#cloudflare-production). For existing named production groups, use the [explicit migration procedure](deployment.md#migrate-the-existing-production-conversations). For a new binding, onboard once per project with a stable operation ID. On the phone, open the SmartFlowSocial and NostrMash invitations in Chats and tap Accept. Check Settings → Notifications → WhiteNoise on the iPhone and enable Allow Notifications and Lock Screen. In WhiteNoise → Settings → Notifications, enable Local Notifications and Native Push. Keep WhiteNoise open until the authenticated project diagnostics show recipient participation, canonical convergence, and `authority.recipientTokenReady: true`. In default mode confirm that Chats presents SmartFlowSocial and NostrMash as direct conversations using their profile names and avatars. For an explicit group, confirm the configured group title. Record `authority.activeConversationMode` and `authority.conversationId` for each project.
 
 Send one test alert from the operational API for each state. Observe WhiteNoise in the foreground, then with another app in the foreground, then with the phone locked. Record the alert ID and observation before moving to the next state. For recovery, redeploy the private Worker with the same namespace, storage key, sender, and operational D1 binding. Verify the original group and operation evidence, then repeat a locked-screen alert after the rolling-hour limit allows a fourth send.
 
@@ -55,7 +55,7 @@ watchdog_request "$watchdog_url/v1/outbox/<alert-id>"
 | Observation                           | Evidence                                                                                      |
 | ------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Group message relay acceptance        | The authority or outbox recorded acceptance of the exact signed event ID.                     |
-| Independent message decryption        | The recipient opened the alert in the named conversation.                                     |
+| Independent message decryption        | The recipient opened the alert in the expected direct or named conversation.                  |
 | Notification trigger relay acceptance | Cloudflare recorded acceptance of the exact kind-1059 trigger. Native reports `unobservable`. |
 | Server processed the trigger          | The notification server recorded processing for the test alert.                               |
 | Physical notification                 | The owner saw the notification on the test iPhone and recorded the time and phone state.      |
