@@ -1,6 +1,6 @@
 # Deployment
 
-The Rust watchdog runs as a native executable or as an operational Cloudflare Worker. Both can send through Marmot, NIP-17, or Telegram according to the project's routing policy. The native process uses a separate MDK helper. Cloudflare uses the private `MARMOT_SENDER` Durable Object namespace on the dedicated Marmot Worker.
+The Rust watchdog runs as a native executable or as one Cloudflare Worker. Both can send through Marmot, NIP-17, or Telegram according to the project's routing policy. The native process uses a separate MDK helper. The Cloudflare Worker binds its internal Marmot Durable Object as `MARMOT_SENDER`.
 
 ## Native process
 
@@ -46,7 +46,115 @@ docker run --rm -p 127.0.0.1:8787:8787 -v watchdog-data:/data \
 
 The shipped image supports Linux amd64. It runs as UID 10001 with `/data/watchdog.sqlite`, `/data/marmot`, and the helper at `/usr/local/bin/watchdog-marmot`. Keep the same volume when replacing a container. Keep these paths together for backup and recovery. Odin and the Rust toolchain stay in build stages. The optional `image-test-driver` stage builds the independent MDK qualification driver used in CI.
 
+## Cloudflare install
+
+A fresh installation deploys one Worker. It uses D1 for monitors, incidents, and the outbox, and a SQLite-backed Durable Object in the same Worker for Marmot state. Use the Workers Paid plan for the 30-second CPU budget in this example. [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
+
+### Build the Worker
+
+From the repository root, use the Rust toolchain pinned in `rust-toolchain.toml`, Node.js 26.13.1 or later, and the pnpm version pinned in `package.json`.
+
+```bash
+rustup target add wasm32-unknown-unknown
+rustup component add llvm-tools
+cargo install worker-build --version 0.9.0 --locked
+pnpm install --frozen-lockfile
+pnpm build:production
+pnpm exec wrangler login
+```
+
+### Create the configuration and database
+
+Save this example as `wrangler.install.toml` in the repository root. Set `name` to the Worker name you want in your account. If Wrangler has access to multiple accounts, add the intended `account_id` at the top level. The `marmot-v1` migration creates a namespace for this install.
+
+```toml
+name = "nostr-watchdog"
+main = "crates/watchdog-worker/production.mjs"
+compatibility_date = "2026-11-22"
+compatibility_flags = ["nodejs_compat", "disallow_importable_env"]
+workers_dev = true
+preview_urls = false
+
+[limits]
+cpu_ms = 30000
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["* * * * *", "0 * * * *"]
+
+[vars]
+ENVIRONMENT = "production"
+WATCHDOG_ENABLED = "true"
+ALERTS_ENABLED = "false"
+ENABLE_NIP17 = "false"
+ENABLE_MARMOT = "false"
+MARMOT_ALLOW_LOOPBACK = "0"
+MARMOT_BOOTSTRAP_RELAYS = "wss://nos.lol,wss://relay.primal.net"
+
+[secrets]
+required = ["OPERATOR_TOKEN", "MARMOT_OPERATOR_TOKEN", "MARMOT_STORAGE_KEY"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nostr-watchdog"
+database_id = "replace-with-your-d1-database-id"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "MARMOT_SENDER"
+class_name = "MarmotSender"
+
+[[migrations]]
+tag = "marmot-v1"
+new_sqlite_classes = ["MarmotSender"]
+```
+
+Create the D1 database, then paste its returned ID into `database_id`.
+
+```bash
+pnpm exec wrangler d1 create nostr-watchdog --config wrangler.install.toml --update-config=false
+pnpm exec wrangler d1 migrations apply DB --remote --config wrangler.install.toml
+```
+
+### Create the secrets and deploy
+
+Generate the three credentials once into the git-ignored `.setup-secrets.json` file. The command creates a new file exclusively. Keep the existing file or its secure backup for later deploys, since `MARMOT_STORAGE_KEY` opens this installation's stored conversation state.
+
+```bash
+node --input-type=module <<'JS'
+import { randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
+
+const randomKey = () => randomBytes(32).toString("hex");
+const secrets = {
+  OPERATOR_TOKEN: randomKey(),
+  MARMOT_OPERATOR_TOKEN: randomKey(),
+  MARMOT_STORAGE_KEY: randomKey(),
+};
+writeFileSync(".setup-secrets.json", JSON.stringify(secrets), { mode: 0o600, flag: "wx" });
+JS
+
+pnpm exec wrangler deploy --config wrangler.install.toml --secrets-file .setup-secrets.json
+```
+
+Open `/healthz` at the Worker URL printed by Wrangler. Check `/readyz` after the first scheduled run. Configure monitor URLs and credentials before setting their `ENABLE_*` flags. Apply config changes with `pnpm exec wrangler deploy --config wrangler.install.toml`. [Projects and monitor configuration](configuration.md)
+
+### Enable WhiteNoise alerts
+
+Configure a dedicated sender for each project you want to alert from. The built-in `smartflowsocial` project uses `SFS_BOT_NSEC`. The `nostrmash` project uses `NOSTRMASH_BOT_NSEC`. Add the selected sender key with `pnpm exec wrangler secret put SFS_BOT_NSEC --config wrangler.install.toml` or the corresponding `NOSTRMASH_BOT_NSEC` command. Under `[vars]`, set the recipient public key in `PROJECT_RECIPIENTS` and enable the project's `NOTIFY_<PROJECT>_MARMOT` flag. For example, replace `npub1...` with your recipient's public key in this SmartFlowSocial configuration. [Sender and recipient configuration](configuration.md#projects)
+
+```toml
+PROJECT_RECIPIENTS = '{"smartflowsocial":"npub1..."}'
+NOTIFY_SMARTFLOWSOCIAL_MARMOT = "true"
+```
+
+Redeploy the Worker and follow the WhiteNoise acceptance procedure with your Worker URL, project ID, and `OPERATOR_TOKEN`. Onboard the direct conversation, accept it on the phone, and check push readiness. Then set `ALERTS_ENABLED = "true"`, redeploy, and send a scheduled test alert. [WhiteNoise acceptance](acceptance.md#cloudflare)
+
 ## Cloudflare production
+
+This section covers the repository's existing production deployment. Fresh installations use the [Cloudflare install guide](#cloudflare-install).
 
 | Component             | Production configuration                                                                               |
 | --------------------- | ------------------------------------------------------------------------------------------------------ |
@@ -193,36 +301,24 @@ A Worker version rollback alone leaves persistent routing and operation records 
 
 ## Isolated Cloudflare staging
 
-These isolated manifests were used for release qualification and can be used for a separate rehearsal. Use dedicated project identities, a dedicated recipient, and staging-only operator and internal credentials.
+Follow the [Cloudflare install guide](#cloudflare-install) with a separate Worker name, D1 database, Marmot namespace, storage key, and operator credentials. Use dedicated sender and recipient identities. Keep incident alerts disabled until the staging conversation and its push token are ready.
 
 ### Build and dry-run
 
 ```bash
-rustup target add wasm32-unknown-unknown
-cargo install worker-build --version 0.9.0 --locked
-npm ci --prefix crates/watchdog-marmot-worker/worker
-worker-build --release crates/watchdog-worker -- --locked
-sh crates/watchdog-marmot-worker/worker/build-release.sh
-wrangler="$PWD/crates/watchdog-marmot-worker/worker/node_modules/.bin/wrangler"
-"$wrangler" deploy --config wrangler.marmot-staging.toml --dry-run --outdir /tmp/watchdog-marmot-staging
-"$wrangler" deploy --config wrangler.staging.toml --dry-run --outdir /tmp/watchdog-operational-staging
+pnpm build:production
+pnpm exec wrangler deploy --config wrangler.install.toml --dry-run --outdir /tmp/watchdog-staging
 ```
 
-The operational bundle lives under `crates/watchdog-worker/build/worker`. The Marmot bundle lives under `crates/watchdog-marmot-worker/worker/build/worker`. Both staging manifests point at those entry points.
+Wrangler packages both compiled modules into the single staging Worker.
 
-### Provision and deploy after authorization
+### Qualify the staging deployment
 
-Before deployment, verify the staging account and the two staging Worker names. Use the Workers Paid plan for the configured 30-second cron CPU budget. Use a new D1 database, the staging-only `MarmotSender` SQLite namespace, a generated sender for each enabled project, a dedicated WhiteNoise recipient and separate operational credentials. Keep distinct operational and internal bearer tokens. Share `MARMOT_OPERATOR_TOKEN` across the two Workers and put `MARMOT_STORAGE_KEY` on the private Marmot Worker only. Keep monitoring, alerts, NIP-17 and other destinations disabled until the scoped rehearsal. [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
+1. Apply the D1 migrations to the staging database and deploy the single Worker with its own secrets. Check `/healthz` and `/readyz`.
+2. Enable Marmot for the selected project, onboard it with a stable operation ID, and verify conversation and push readiness. Follow the [WhiteNoise acceptance procedure](acceptance.md#cloudflare) to enable delivery and verify a scheduled test alert.
+3. Configure and enable one staging monitor. Verify scheduler freshness, the D1 outbox, Worker metrics, and Durable Object recovery before expanding the rehearsal.
 
-1. Create a dedicated D1 database with `"$wrangler" d1 create nostr-watchdog-rust-staging`. Add its returned ID to a staging-only copy of `wrangler.staging.toml` as a `[[d1_databases]]` binding named `DB`. Set `database_name = "nostr-watchdog-rust-staging"` and `migrations_dir = "migrations"`. Keep the copy beside the repository manifests.
-2. Apply the D1 migrations with `"$wrangler" d1 migrations apply nostr-watchdog-rust-staging --remote --config <staging-copy>`. Confirm all 12 ordered migrations are applied, from `0001_init.sql` through `0012_transport_evidence.sql`.
-3. Deploy the private worker with `"$wrangler" deploy --config wrangler.marmot-staging.toml`. Its `v1` migration creates the SQLite-backed `MarmotSender` class. Leave `workers_dev = false` and assign no public route.
-4. Install the internal `MARMOT_OPERATOR_TOKEN` on the Marmot Worker with `wrangler secret put`. The Marmot Worker also needs a distinct, randomly generated 32-byte `MARMOT_STORAGE_KEY` encoded as hex. Store it on that Worker only. Use the Wrangler prompt so the value stays out of command history.
-5. Deploy the operational Worker from the staging copy with `WATCHDOG_ENABLED`, `ALERTS_ENABLED`, and `ENABLE_MARMOT` false. Its `MARMOT_SENDER` binding must name `nostr-watchdog-marmot-staging`. Install the same internal `MARMOT_OPERATOR_TOKEN`, the operational `OPERATOR_TOKEN`, `SFS_BOT_NSEC` for SmartFlowSocial or `NOSTRMASH_BOT_NSEC` for NostrMash, and the selected project's authorized `PROJECT_RECIPIENTS` entry. Set `BOOTSTRAP_RELAYS` for the staging experiment. Use explicit project overrides to leave unused projects disabled.
-6. Call the authenticated `POST /v1/diagnostics/marmot/onboard` with the selected `projectId` and a durable `operationId`. Activate the scoped Marmot route with alerts kept off. For a SmartFlowSocial-only rehearsal, set `NOTIFY_SMARTFLOWSOCIAL_MARMOT=true` and leave the global Marmot default and the NostrMash route disabled. Check `GET /v1/diagnostics/marmot?project=<id>` for authenticated binding, Welcome acceptance, recipient participation and token readiness.
-7. Enable alerts for the controlled test, send one authenticated `POST /v1/diagnostics/test-alert` for the project with `transport=marmot`, and check the returned outbox ID. After the controlled test, enable one monitor and scheduled operation. Verify scheduler freshness and inspect the actual staging D1 row, Worker metrics, and Durable Object recovery before expanding the rehearsal.
-
-Use the same staging D1 database and Durable Object namespace when exercising Worker version rollback. First disable monitoring and new alerts with `WATCHDOG_ENABLED=false` and `ALERTS_ENABLED=false`. Set `EMERGENCY_DISABLE_MARMOT=true` when delivery must stop immediately. Check the disposition of any in-flight operations before changing versions. Roll back the operational Worker to its previous reviewed version with `wrangler rollback <version-id> --config <staging-copy>`. Roll back the cryptographic Worker only to a version that understands the persisted snapshot and history format. Preserve the Durable Object namespace and avoid restoring older snapshots or destructive D1 schema changes during a code rollback. Keep delivery disabled if the previous version cannot open the current cryptographic state.
+Use the same staging D1 database, Durable Object namespace, and storage key when exercising code rollback. Pause monitoring and alerts with `WATCHDOG_ENABLED=false` and `ALERTS_ENABLED=false`, and reconcile any in-flight operations. Set `EMERGENCY_DISABLE_MARMOT=true` when delivery must stop immediately. Roll back to a version compatible with the current D1 schema and Marmot state with `pnpm exec wrangler rollback <version-id> --config wrangler.install.toml`.
 
 ### Capacity and staging measurements
 
@@ -232,10 +328,11 @@ Investigate any rising warning before enabling more traffic. A journal target wa
 
 ### Local reproduction
 
-Start both actual Workers in one Wrangler invocation to resolve the cross-script namespace. The first configuration is the operational front door. The controlled integration test creates its own config copies, generates identities, applies the migrations, opens an incident, and verifies relay events from an independent recipient. [Cloudflare multi-Worker development](https://developers.cloudflare.com/workers/local-development/multi-workers/)
+Apply the migrations to local D1 and use a local `.dev.vars` file with test-only credentials. The controlled integration test creates its own configuration and identities, opens an incident, and verifies relay events from an independent recipient.
 
 ```bash
-"$wrangler" dev -c wrangler.rust-local.toml -c wrangler.marmot-local.toml
+pnpm exec wrangler d1 migrations apply DB --local --config wrangler.install.toml
+pnpm exec wrangler dev --config wrangler.install.toml --test-scheduled
 ```
 
-The recorded uncompressed bundles are below the documented 64 MiB Worker size limit. Confirm the staging account supports the configured cron CPU budget. Measure startup time, isolate memory, CPU, remote D1 convergence, and recovery in the staging account. Local workerd evidence is recorded with the qualification results. [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/) · [Integration evidence](integration.md)
+Confirm the staging account supports the configured cron CPU budget. Measure startup time, isolate memory, CPU, remote D1 convergence, and recovery in the staging account. Local workerd evidence is recorded with the qualification results. [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/) · [Integration evidence](integration.md)

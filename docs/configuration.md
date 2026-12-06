@@ -1,10 +1,8 @@
 # Configuration
 
-Production runtime settings live on the `nostr-watchdog` Worker. `wrangler.production.toml` preserves existing dashboard variables with `keep_vars = true`. Use Worker secret bindings for credentials and `.dev.vars` for local fixtures. `wrangler.jsonc` contains the legacy TypeScript configuration and remains a rollback reference.
+Configure a fresh Cloudflare installation in `wrangler.install.toml` and keep credentials in Worker secrets. Use `.dev.vars` for local fixtures. The existing production deployment uses `wrangler.production.toml` and preserves dashboard variables with `keep_vars = true`. [Cloudflare install guide](deployment.md#cloudflare-install)
 
-Placeholder D1 ids in `wrangler.jsonc` must be replaced with the ids from `wrangler d1 create` before any remote command. See [deployment.md](deployment.md).
-
-After changing `wrangler.jsonc`, regenerate types:
+The legacy TypeScript configuration lives in `wrangler.jsonc`. For changes to that configuration, regenerate types with this command.
 
 ```sh
 pnpm cf-typegen
@@ -12,7 +10,7 @@ pnpm cf-typegen
 
 ## Projects
 
-A project is an id, a display name, a contact name, and the name of the secret that holds its sender `nsec`. Define it in `src/config/projects.ts`. Alerts from different projects use different keys, so a messenger shows them as different chats.
+A project is an id, a display name, a contact name, and the name of the secret that holds its sender `nsec`. Define it in the [Rust catalog](../crates/watchdog-core/src/catalog.rs). Alerts from different projects use different keys, so a messenger shows them as different chats.
 
 The recipient is `ADMIN_NPUB`, unless `PROJECT_RECIPIENTS` contains a value for that project id. Values are `npub` or 64-character hex. Invalid JSON in `PROJECT_RECIPIENTS` disables delivery for every project, even when `ADMIN_NPUB` is set.
 
@@ -36,7 +34,7 @@ The sample projects bind `SFS_BOT_NSEC` and `NOSTRMASH_BOT_NSEC`. Those names ar
 
 ## Monitors
 
-A monitor has an id, a project, a kind, a display name, an enable flag, an interval, failure and recovery thresholds, a severity, and either an HTTP contract, a heartbeat id, or a vendor adapter. Add it in `src/config/monitors.ts` and add its enable flag and URL vars to every Wrangler environment.
+A monitor has an id, a project, a kind, a display name, an enable flag, an interval, failure and recovery thresholds, a severity, and either an HTTP contract, a heartbeat id, or a vendor adapter. Define it in the [Rust catalog](../crates/watchdog-core/src/catalog.rs). Set its enable flag and URL or credential bindings in your Worker configuration.
 
 HTTP checks require an expected path, expected statuses, and JSON predicates. HTTP 200 by itself is not success. Blossom uses a 10-second readiness deadline and, after a failed readiness check, allows up to one second for a same-origin `/health` check. Both are bounded by the time remaining in the health cycle. Heartbeat ids must match a key in `HEARTBEAT_KEYS`.
 
@@ -47,6 +45,8 @@ The tree ships sample monitors with every enable flag set to `false`. Their URLs
 | Name                           | When you need it               | Purpose                                                                                  |
 | ------------------------------ | ------------------------------ | ---------------------------------------------------------------------------------------- |
 | `OPERATOR_TOKEN`               | operator routes                | Bearer token for diagnostics, status, silence, and ack                                   |
+| `MARMOT_OPERATOR_TOKEN`        | Cloudflare Marmot              | Separate bearer token for the internal Marmot Durable Object binding                     |
+| `MARMOT_STORAGE_KEY`           | Cloudflare Marmot              | 32-byte key encoded as 64 hex characters. Keep it with the original Marmot namespace     |
 | `STATUS_READ_TOKEN`            | `GET /v1/status` only          | Optional bearer for an external uptime check. It cannot ack, retry, or send a test alert |
 | `READ_GATEWAY_HEALTH_TOKEN`    | deep read-gateway probe        | Sent only to that monitor's URL. Leave empty while the deep monitor is disabled          |
 | `PUBLISH_GATEWAY_HEALTH_TOKEN` | deep publish-gateway probe     | Separate from the read token and from the gateway's publish API token                    |

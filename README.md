@@ -2,7 +2,7 @@
 
 Nostr Watchdog is an open-source infrastructure monitoring service with private, encrypted Nostr notifications. Deploy on Cloudflare or run it on your own infrastructure.
 
-Cloudflare production uses the Rust `nostr-watchdog` Worker and the private `nostr-watchdog-marmot` Worker. See the [deployment runbook](docs/deployment.md#cloudflare-production) and [WhiteNoise acceptance procedure](docs/acceptance.md#cloudflare).
+The default Cloudflare setup uses one Rust Worker for monitoring, alert delivery, and the internal Marmot Durable Object. New installations create their own D1 database and Durable Object namespace. [Cloudflare quick start](docs/deployment.md#cloudflare-install)
 
 The project is licensed under the [Unlicense](LICENSE). Third-party crates keep their own licenses. See [deny.toml](deny.toml).
 
@@ -20,7 +20,7 @@ The native binary (`nostr-watchdog`) runs the shared monitoring core:
 
 Marmot delivery on the native process goes through `watchdog-marmot`, a separate executable that links official `marmot-app` at MDK `ca52a04`. It is a separate process because that crate's SQLCipher build and the operational SQLite database both export `links = "sqlite3"`, and Cargo can link only one of them. The helper reports application-message relay acceptance and native push uncertainty separately. Physical WhiteNoise acceptance remains pending.
 
-On Cloudflare, the operational Worker runs the shared engine and D1 outbox. It contacts the private Marmot Durable Object through `MARMOT_SENDER`. Local workerd tests exercised a scheduled incident, independent MDK decryption, trigger recovery, and restart. See [integration evidence](docs/integration.md) and [deployment](docs/deployment.md).
+On Cloudflare, the Worker runs the shared engine and D1 outbox and calls its internal Marmot Durable Object through `MARMOT_SENDER`. Local workerd tests exercised a scheduled incident, independent MDK decryption, trigger recovery, and restart. [Integration evidence](docs/integration.md)
 
 New Marmot conversations are direct by default. WhiteNoise displays the project's existing Nostr identity as the chat peer. Set a project mode to `group` and supply a group name to create a named chat. Existing conversations keep receiving alerts until the operator explicitly switches the route. [Configuration and migration](docs/deployment.md#marmot-conversation-modes)
 
