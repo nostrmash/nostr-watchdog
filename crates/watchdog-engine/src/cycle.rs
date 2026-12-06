@@ -18,7 +18,7 @@ use watchdog_notify::marmot_blocker;
 use watchdog_store::LoadedMemory;
 use watchdog_store::{OperationalStore, OutboxRow};
 
-use crate::probes::{probe_monitor, HttpClient};
+use crate::probes::{probe_monitor, HttpClient, ProbeBudget};
 
 #[derive(Clone, Debug)]
 pub struct DeliveryOutcome {
@@ -124,7 +124,10 @@ pub async fn run_check_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C:
                     monitor,
                     get,
                     settings.private_network,
-                    remaining,
+                    ProbeBudget {
+                        default_timeout_ms: remaining,
+                        cycle_remaining_ms: deadline_ms.saturating_sub(clock.unix_ms()),
+                    },
                     started,
                     settings.stale_seconds,
                     settings.progress_seconds,

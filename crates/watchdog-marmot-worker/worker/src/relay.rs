@@ -146,6 +146,7 @@ pub async fn fetch_events(
 ) -> Result<Vec<Value>, String> {
     validate_relays(relays, allow_loopback)?;
     let mut events = Vec::new();
+    let mut answered = false;
     for relay in relays {
         if events.len() >= 32 {
             break;
@@ -153,9 +154,10 @@ pub async fn fetch_events(
         let Ok(found) = query_socket(relay, &filter).await else {
             continue;
         };
+        answered = true;
         events.extend(found);
     }
-    Ok(events)
+    if answered { Ok(events) } else { Err("no relay completed the query".into()) }
 }
 
 async fn publish_socket(
@@ -253,11 +255,11 @@ async fn read_query(ws: &WebSocket, filter: &Value, deadline: f64) -> Result<Vec
         let mut wait = pin!(Delay::from(Duration::from_millis(remaining)));
         match select(next.as_mut(), wait.as_mut()).await {
             Either::Right(_) => return Err("relay timed out".into()),
-            Either::Left((None, _)) => return Ok(events),
+            Either::Left((None, _)) => return Err("relay closed before EOSE".into()),
             Either::Left((Some(item), _)) => {
                 let message = item.map_err(|error| error.to_string())?;
                 match message {
-                    WebsocketEvent::Close(_) => return Ok(events),
+                    WebsocketEvent::Close(_) => return Err("relay closed before EOSE".into()),
                     WebsocketEvent::Message(message) => {
                         let Some(text) = message.text() else {
                             continue;

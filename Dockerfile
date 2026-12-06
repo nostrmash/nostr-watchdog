@@ -1,7 +1,7 @@
 # linux/amd64 only. The pinned Odin compiler is the official linux amd64 tarball.
 # A build for another architecture stops here instead of linking a binary that
 # cannot run.
-FROM --platform=linux/amd64 rust:1.100-bookworm AS build
+FROM --platform=linux/amd64 rust:1.100.0-bookworm AS build
 ARG TARGETARCH=amd64
 RUN test "$TARGETARCH" = "amd64" || (echo "unsupported architecture: $TARGETARCH (linux/amd64 only)" && exit 1)
 WORKDIR /src
@@ -17,10 +17,10 @@ RUN apt-get update \
     && /opt/odin/odin version | tee /tmp/odin-version.txt \
     && grep -E "dev-2026-10|84bc3fc" /tmp/odin-version.txt
 ENV PATH="/opt/odin:${PATH}"
-# marmot-markdown's build script links the Odin backend with the toolchain's
-# opt, rust-lld, and llvm-ar. Those ship in the llvm-tools component.
+COPY rust-toolchain.toml ./
+# Install the LLVM tools for the project toolchain that builds the Marmot helper.
 RUN rustup component add llvm-tools
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
 RUN cargo build --release --locked -p watchdog-native \

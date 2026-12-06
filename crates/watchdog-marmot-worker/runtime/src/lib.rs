@@ -5,14 +5,16 @@
 //! the only MLS implementation. This crate does not publish to relays.
 
 pub mod clock;
+pub use watchdog_core::marmot_failure;
 pub mod inbox;
 pub mod publication;
 pub mod push;
 
 pub use mdk_do_storage::{
     CapacityReading, HistoryManifest, MAX_DOCUMENT_BYTES,
-    verify_tombstone, stamp_tombstone, OperationTombstone, ServerRelays, StoredWake,
+    verify_tombstone, stamp_tombstone, ConversationMigration, OperationTombstone, ServerRelays, StoredWake,
 };
+pub use watchdog_core::marmot_conversation::{ConversationConfig, MarmotConversationMode};
 
 use std::sync::Arc;
 
@@ -22,12 +24,12 @@ use cgka_engine::account_identity_proof::{
 use cgka_engine::{Engine, EngineBuilder, FeatureRegistry};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::app_components::{
-    AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
-    encode_nostr_routing_v1,
+    AppComponentData, DEVICE_ROSTER_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
+    decode_nostr_routing_v1, default_group_components, encode_nostr_routing_v1,
 };
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::maintenance::PeriodicMaintenancePolicy;
-use cgka_traits::storage::{GroupStorage, MaintenanceStorage, MessageStorage};
+use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MaintenanceStorage, MessageStorage};
 use cgka_traits::{
     CgkaEngine, CreateGroupRequest, EpochId, GroupEvent, GroupId, KeyPackage, MemberId,
     PendingStateRef, SendIntent, SendResult, TransportMessage,
@@ -65,6 +67,12 @@ pub enum SessionError {
     RecipientAbsent,
     #[error("group contains a member outside the authorized set")]
     UnauthorizedMember,
+    #[error("group epoch is unsettled")]
+    EpochUnsettled,
+    #[error("group epoch changed before encryption")]
+    EpochChanged,
+    #[error("group epoch requires repair")]
+    EpochRepairRequired,
 }
 
 pub struct Session {
@@ -183,6 +191,7 @@ impl Session {
                     welcome_relays: existing.welcome_relays,
                     nostr_group_hex: existing.nostr_group_hex,
                     group_id_hex: existing.group_id_hex,
+                    migrations: existing.migrations,
                 },
                 replace,
             )
@@ -204,6 +213,17 @@ impl Session {
         members: Vec<KeyPackage>,
         relays: Vec<String>,
     ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
+        self.create_conversation(operation_id, name, members, relays, None).await
+    }
+
+    pub async fn create_conversation(
+        &self,
+        operation_id: &str,
+        name: &str,
+        members: Vec<KeyPackage>,
+        relays: Vec<String>,
+        migration: Option<(&str, &str)>,
+    ) -> Result<(GroupId, Vec<TransportMessage>), SessionError> {
         if let Some(existing) = self.storage.publication(operation_id).map_err(map_storage)? {
             if existing.operation_kind != "welcome" {
                 return Err(SessionError::OperationConflict {
@@ -217,12 +237,8 @@ impl Session {
             };
             return Ok((existing.group_id, welcomes));
         }
-        if self
-            .binding()?
-            .group_id_hex
-            .as_deref()
-            .is_some_and(|value| !value.is_empty())
-        {
+        let mut binding = self.binding()?;
+        if binding.group_id_hex.is_some() && migration.is_none() {
             return Err(SessionError::Engine(
                 "conversation already exists".into(),
             ));
@@ -237,7 +253,7 @@ impl Session {
         let (group_id, result) = engine
             .create_group(CreateGroupRequest {
                 name: name.to_owned(),
-                description: "watchdog marmot sender".into(),
+                description: String::new(),
                 members,
                 required_features: Vec::new(),
                 app_components: vec![AppComponentData {
@@ -264,17 +280,18 @@ impl Session {
             .first()
             .cloned()
             .ok_or_else(|| SessionError::Engine("group creation produced no welcome".into()))?;
-        self.storage
-            .note_group_route(
-                &hex::encode(group_id.as_slice()),
-                &hex::encode(nostr_group_id),
-                &relays,
-            )
-            .map_err(map_storage)?;
-        let mut binding = self.binding()?;
-        binding.group_id_hex = Some(hex::encode(group_id.as_slice()));
-        binding.nostr_group_hex = Some(hex::encode(nostr_group_id));
-        binding.welcome_relays = relays;
+        let group_hex = hex::encode(group_id.as_slice());
+        let route = hex::encode(nostr_group_id);
+        if let Some((migration_id, source)) = migration {
+            binding.migrations.insert(migration_id.to_owned(), ConversationMigration {
+                source_group: source.to_owned(), target_group: group_hex, target_route: route,
+                welcome_relays: relays, prepared_at_ms: clock::unix_ms(), committed: false, cancelled: false,
+            });
+        } else {
+            binding.group_id_hex = Some(group_hex);
+            binding.nostr_group_hex = Some(route);
+            binding.welcome_relays = relays;
+        }
         self.storage.set_binding(binding, false).map_err(map_storage)?;
         self.storage
             .put_publication(blank_publication(
@@ -292,6 +309,68 @@ impl Session {
         self.note_epochs()?;
         let _ = self.storage.bump_revision().map_err(map_storage)?;
         Ok((group_id, welcomes))
+    }
+
+    pub fn conversation_profile(&self, group_id: &GroupId) -> Result<Option<ConversationConfig>, SessionError> {
+        let group = self.storage.get_group(group_id).map_err(map_storage)?;
+        if group.removed || group.disbanded.is_some() {
+            return Ok(None);
+        }
+        if group.required_capabilities.app_components.contains(DEVICE_ROSTER_COMPONENT_ID) {
+            return Ok(None);
+        }
+        // Hydration gates access to committed state after a partial restore.
+        self.engine()?.epoch(group_id).map_err(map_engine)?;
+        let name = group.name.trim().to_owned();
+        let roster = self.storage.committed_roster(group_id).map_err(map_storage)?
+            .ok_or_else(|| SessionError::Engine("committed conversation roster is unavailable".into()))?;
+        let mode = if name.is_empty() && roster.members.ids().len() == 2 {
+            MarmotConversationMode::Direct
+        } else {
+            MarmotConversationMode::Group
+        };
+        Ok(Some(ConversationConfig { mode, name }))
+    }
+
+    pub fn conversation_membership(&self, group_id: &GroupId) -> Result<Option<usize>, SessionError> {
+        let binding = self.binding()?;
+        let members = self.member_ids(group_id)?;
+        let roster = self.storage.committed_roster(group_id).map_err(map_storage)?
+            .ok_or_else(|| SessionError::Engine("committed conversation roster is unavailable".into()))?;
+        let accounts = roster.members.ids().iter().map(|member| hex::encode(member.as_slice())).collect::<Vec<_>>();
+        let sender = self.public_key_hex();
+        if watchdog_core::group_auth::authorize_group_members(&accounts, &sender, &binding.recipient_hex).is_err()
+            || watchdog_core::group_auth::authorize_group_members(&members, &sender, &binding.recipient_hex).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(members.iter().filter(|member| *member == &binding.recipient_hex).count()))
+    }
+
+    pub fn reusable_conversation(&self, config: &ConversationConfig, excluding: Option<&str>) -> Result<Option<GroupId>, SessionError> {
+        let mut candidates = Vec::new();
+        for id in self.storage.list_groups().map_err(map_storage)? {
+            let group = hex::encode(id.as_slice());
+            if excluding == Some(group.as_str()) || self.conversation_profile(&id)?.as_ref() != Some(config) || self.conversation_membership(&id)?.is_none() {
+                continue;
+            }
+            // A locally created conversation must retain its exact Welcome. A
+            // separately joined group needs independent admission evidence.
+            let Some(welcome) = self.storage.welcome_publication_for_group(&group).map_err(map_storage)? else {
+                return Err(SessionError::Engine("existing conversation admission is unknown".into()));
+            };
+            candidates.push((welcome.started_at_ms, group, id));
+        }
+        // Prefer the most recently created matching local conversation.
+        candidates.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Ok(candidates.pop().map(|(_, _, id)| id))
+    }
+
+    pub fn conversation_route(&self, id: &GroupId) -> Result<(String, Vec<String>), SessionError> {
+        let engine = self.engine()?;
+        let bytes = engine.app_component(id, NOSTR_ROUTING_COMPONENT_ID).map_err(map_engine)?
+            .ok_or_else(|| SessionError::Engine("conversation routing is unavailable".into()))?;
+        let routing = decode_nostr_routing_v1(&bytes).map_err(SessionError::Engine)?;
+        Ok((hex::encode(routing.nostr_group_id), routing.relays))
     }
 
     pub async fn join_welcome(&self, welcome: TransportMessage) -> Result<(), SessionError> {
@@ -314,16 +393,18 @@ impl Session {
     pub async fn ingest(&self, message: TransportMessage) -> Result<Vec<String>, SessionError> {
         let mut engine = self.engine()?;
         let prior = engine.drain_events();
-        self.storage
-            .delete_pending_application_events(&application_event_ids(&prior))
-            .map_err(map_storage)?;
         engine.ingest(message).await.map_err(map_engine)?;
         let events = engine.drain_events();
-        let ids = application_event_ids(&events);
         drop(engine);
-        self.storage
-            .delete_pending_application_events(&ids)
-            .map_err(map_storage)?;
+        self.record_group_events(prior)?;
+        let chats = self.record_group_events(events)?;
+        self.note_epochs()?;
+        let _ = self.storage.bump_revision().map_err(map_storage)?;
+        Ok(chats)
+    }
+
+    fn record_group_events(&self, events: Vec<GroupEvent>) -> Result<Vec<String>, SessionError> {
+        let ids = application_event_ids(&events);
         let mut chats = Vec::new();
         for event in events {
             match event {
@@ -333,7 +414,11 @@ impl Session {
                     let group_hex = hex::encode(group_id.as_slice());
                     for leaf in leaves {
                         self.storage
-                            .retire_leaf(&group_hex, leaf.leaf_index)
+                            .retire_leaf(
+                                &group_hex,
+                                &hex::encode(leaf.member.as_slice()),
+                                leaf.leaf_index,
+                            )
                             .map_err(map_storage)?;
                     }
                 }
@@ -367,6 +452,7 @@ impl Session {
                                 &app.content,
                                 sender_leaf_index,
                                 &sender_hex,
+                                epoch,
                             )?;
                         }
                     }
@@ -374,8 +460,9 @@ impl Session {
                 _ => {}
             }
         }
-        self.note_epochs()?;
-        let _ = self.storage.bump_revision().map_err(map_storage)?;
+        self.storage
+            .delete_pending_application_events(&ids)
+            .map_err(map_storage)?;
         Ok(chats)
     }
 
@@ -417,15 +504,7 @@ impl Session {
             return Err(SessionError::RecipientAbsent);
         }
         let mut engine = self.engine()?;
-        let members = engine.members(group_id).map_err(map_engine)?;
         let allowed = authorized_members(&self.public_key_hex(), &binding);
-        if !members.iter().any(|member| member_hex(member) == binding.recipient_hex) {
-            return Err(SessionError::RecipientAbsent);
-        }
-        if members.iter().any(|member| !allowed.iter().any(|id| id == &member.id)) {
-            return Err(SessionError::UnauthorizedMember);
-        }
-        let pin = engine.epoch_pin(group_id).map_err(map_engine)?;
         let app = MarmotAppEvent::new(
             self.public_key_hex(),
             unix_now(),
@@ -434,21 +513,55 @@ impl Session {
             text,
         );
         let payload = app.encode().map_err(|error| SessionError::Engine(error.to_string()))?;
-        let result = engine
-            .send(SendIntent::AppMessage {
+        let intent = |engine: &Engine<MemoryMdkStorage>| {
+            let members = engine.members(group_id).map_err(map_engine)?;
+            if !members.iter().any(|member| member_hex(member) == binding.recipient_hex) {
+                return Err(SessionError::RecipientAbsent);
+            }
+            if members.iter().any(|member| !allowed.iter().any(|id| id == &member.id)) {
+                return Err(SessionError::UnauthorizedMember);
+            }
+            let pin = engine.epoch_pin(group_id).map_err(map_engine)?;
+            Ok(SendIntent::AppMessage {
                 group_id: group_id.clone(),
-                payload,
+                payload: payload.clone(),
                 expected_epoch: Some(pin),
-                only_to_members: Some(allowed),
+                only_to_members: Some(allowed.clone()),
             })
-            .await
-            .map_err(map_engine)?;
+        };
+        let result = engine.send(intent(&engine)?).await;
+        // MDK may fold a retained commit or select a different branch in send's
+        // preflight. This specific refusal guarantees that encryption never
+        // started. Reauthorize and pin the new branch in the same engine once,
+        // while it still holds the convergence progress.
+        let result = match result {
+            Err(cgka_traits::EngineError::AppMessageEpochMismatch { .. }) => {
+                engine.send(intent(&engine)?).await
+            }
+            result => result,
+        }.map_err(|error| {
+            use cgka_traits::EngineError;
+            match error {
+                EngineError::AppMessageEpochUnsettled { .. } => SessionError::EpochUnsettled,
+                EngineError::AppMessageEpochMismatch { .. } => SessionError::EpochChanged,
+                EngineError::AppMessageNewMembers => SessionError::UnauthorizedMember,
+                EngineError::GroupUnrecoverableRepairRequired { .. } => SessionError::EpochRepairRequired,
+                EngineError::InvalidTransition(ref transition) if transition.from == "RestoredEpoch" => {
+                    SessionError::EpochRepairRequired
+                }
+                other => map_engine(other),
+            }
+        })?;
         let SendResult::ApplicationMessage { msg, .. } = result else {
             return Err(SessionError::Engine(format!(
                 "chat send returned {result:?}"
             )));
         };
+        let events = engine.drain_events();
         drop(engine);
+        // A send's convergence pass can deliver previously retained token
+        // updates and member removals. Apply them before preparing a trigger.
+        self.record_group_events(events)?;
         self.storage
             .put_publication(blank_publication(
                 alert_id,
@@ -622,6 +735,62 @@ impl Session {
             event_id: cgka_traits::MessageId::new(event.id.to_bytes().to_vec()),
         });
         Ok(package)
+    }
+
+    /// Select current device slots belonging to a single authorized account.
+    /// The relay envelope and the embedded MDK credential must agree.
+    pub fn recipient_key_packages(events: &[serde_json::Value], recipient: &str) -> Vec<KeyPackage> {
+        use cgka_engine::key_package::key_package_metadata;
+        use std::collections::BTreeSet;
+
+        let mut events = events.iter().filter_map(|value| {
+            let event: nostr::event::Event = serde_json::from_value(value.clone()).ok()?;
+            (event.pubkey.to_hex() == recipient && event.verify().is_ok()).then_some((event, value))
+        }).collect::<Vec<_>>();
+        let now = unix_now();
+        events.retain(|(event, _)| event.created_at.as_secs() <= now.saturating_add(60));
+        events.sort_by(|(a, _), (b, _)| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+
+        let mut slots = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for (event, value) in &events {
+            if event.kind != nostr::event::Kind::Custom(30443) {
+                continue;
+            }
+            let slot = value["tags"].as_array().and_then(|tags| tags.iter()
+                .find(|tag| tag[0] == "d")).and_then(|tag| tag[1].as_str()).unwrap_or_default();
+            if !slots.insert(slot) {
+                continue;
+            }
+            let address = format!("30443:{recipient}:{slot}");
+            let id = event.id.to_hex();
+            let deleted = events.iter().any(|(deletion, value)| {
+                deletion.kind == nostr::event::Kind::EventDeletion
+                    && deletion.created_at >= event.created_at
+                    && value["tags"].as_array().is_some_and(|tags| tags.iter()
+                        .any(|tag| (tag[0] == "a" && tag[1] == address) || (tag[0] == "e" && tag[1] == id)))
+            });
+            if deleted {
+                continue;
+            }
+            let Ok(package) = Self::key_package_from_relay_event(value, recipient) else { continue; };
+            let Ok(metadata) = key_package_metadata(&package) else { continue; };
+            if metadata.credential_identity_hex != recipient || metadata.not_before > now || now >= metadata.not_after {
+                continue;
+            }
+            candidates.push((package, metadata, event.created_at.as_secs()));
+        }
+        candidates.sort_by(|(_, a, a_time), (_, b, b_time)| a.last_resort.cmp(&b.last_resort)
+            .then_with(|| b_time.cmp(a_time)).then_with(|| a.key_package_ref_hex.cmp(&b.key_package_ref_hex)));
+        const FRESHNESS_SECONDS: u64 = 30 * 24 * 60 * 60;
+        let fresh = |stamp: u64| stamp.saturating_add(FRESHNESS_SECONDS) >= now;
+        let has_fresh = candidates.iter().any(|(_, _, stamp)| fresh(*stamp));
+        let mut signature_keys = BTreeSet::new();
+        candidates.into_iter()
+            .filter(|(_, meta, stamp)| (!has_fresh || fresh(*stamp)) && signature_keys.insert(meta.leaf_signature_key.clone()))
+            .take(if has_fresh { 5 } else { 1 })
+            .map(|(package, _, _)| package)
+            .collect()
     }
 
     pub fn transport_json(message: &TransportMessage) -> Result<serde_json::Value, SessionError> {
@@ -799,6 +968,7 @@ impl Session {
         event_id: &str,
         destination: &str,
         attempt_id: &str,
+        reason: &str,
     ) -> Result<(), SessionError> {
         let Some(mut existing) = self.storage.publication(operation_id).map_err(map_storage)? else {
             return Err(SessionError::MissingPublication(operation_id.to_owned()));
@@ -816,6 +986,12 @@ impl Session {
             return Ok(());
         }
         let now = clock::unix_ms();
+        let reason = match reason {
+            "publication_timeout" => "publication_timeout",
+            "relay_disconnected" => "relay_disconnected",
+            "relay_rejected" => "relay_rejected",
+            _ => "",
+        };
         if let Some(record) = existing
             .publications
             .iter_mut()
@@ -826,6 +1002,7 @@ impl Session {
             }
             record.phase = outcome.to_owned();
             record.destination = destination.to_owned();
+            record.reason = reason.to_owned();
             record.finished_at_ms = now;
         } else {
             existing.publications.push(PublicationRecord {
@@ -835,7 +1012,7 @@ impl Session {
                 destination: destination.to_owned(),
                 phase: outcome.to_owned(),
                 server: String::new(),
-                reason: String::new(),
+                reason: reason.to_owned(),
                 started_at_ms: now,
                 finished_at_ms: now,
             });
@@ -1061,22 +1238,33 @@ impl Session {
         let binding = self.binding()?;
         let leaves = self.active_leaves(group_id)?;
         let sender = self.public_key_hex();
-        let allowed = std::iter::once(binding.recipient_hex.clone())
-            .chain(binding.extra_recipients.into_iter())
-            .collect::<Vec<_>>();
+
         let group_hex = hex::encode(group_id.as_slice());
+        let observed = self.storage.observed_leaves().map_err(map_storage)?;
         let mut selected = Vec::new();
         for wake in self.storage.wakes().map_err(map_storage)? {
-            if wake.removed || wake.group_id_hex != group_hex || wake.member_id_hex == sender {
+            if wake.removed
+                || wake.leaf_retired
+                || wake.group_id_hex != group_hex
+                || wake.member_id_hex == sender
+            {
                 continue;
             }
-            if !allowed.iter().any(|member| member == &wake.member_id_hex) {
+            if binding.recipient_hex != wake.member_id_hex {
                 continue;
             }
             if !leaves
                 .iter()
                 .any(|(member, leaf)| member == &wake.member_id_hex && *leaf == wake.leaf_index)
             {
+                continue;
+            }
+            if observed.iter().any(|leaf| {
+                leaf.removed
+                    && leaf.group_id_hex == group_hex
+                    && leaf.member_id_hex == wake.member_id_hex
+                    && leaf.leaf_index == wake.leaf_index
+            }) {
                 continue;
             }
             selected.push(wake);
@@ -1111,57 +1299,61 @@ impl Session {
         content: &str,
         sender_leaf: Option<u32>,
         sender_hex: &str,
+        epoch: EpochId,
     ) -> Result<(), SessionError> {
         let group_hex = hex::encode(group_id.as_slice());
         let records = push::records_from_gossip(kind, &group_hex, content)
             .map_err(|error| SessionError::Engine(error))?;
-        let mut leaves = self.active_leaves(group_id)?;
-        if let Some(leaf) = sender_leaf {
-            leaves.push((sender_hex.to_owned(), leaf));
-        }
-        let mut directory = directory_from_wakes(&self.storage.wakes().map_err(map_storage)?);
+        let leaves = self.active_leaves(group_id)?;
+        let newest_epoch = self.storage.get_group(group_id).map_err(map_storage)?.epoch;
+        let previous = self.storage.wakes().map_err(map_storage)?;
+        let mut directory = directory_from_wakes(&previous);
         for record in records {
             if record.member_id_hex == self.public_key_hex() {
                 continue;
             }
+            let retired_version = previous
+                .iter()
+                .find(|wake| wake.leaf_retired && same_wake_slot(wake, &record));
+            if let Some(retired) = retired_version {
+                // Only a newer proof announced directly by the owner from this
+                // canonical leaf can authorize a replacement after retirement.
+                if !record.removed
+                    && (record.owner_ts <= retired.owner_ts
+                        || epoch != newest_epoch
+                        || record.member_id_hex != sender_hex
+                        || Some(record.leaf_index) != sender_leaf)
+                {
+                    continue;
+                }
+            }
             let _ = directory.admit(record, &leaves);
         }
         self.storage
-            .put_wakes(wakes_from_directory(&directory))
+            .put_wakes(wakes_from_directory(&directory, &previous))
             .map_err(map_storage)?;
         Ok(())
     }
 
     fn active_leaves(&self, group_id: &GroupId) -> Result<Vec<(String, u32)>, SessionError> {
         let engine = self.engine()?;
-        let own = engine.own_leaf_index(group_id).map_err(map_engine)?;
-        let members = engine.members(group_id).map_err(map_engine)?;
-        let member_ids = members.iter().map(member_hex).collect::<Vec<_>>();
-        drop(engine);
-        let current_epoch = self.storage.get_group(group_id).map_err(map_storage)?.epoch.0;
-        let group_hex = hex::encode(group_id.as_slice());
-        let mut leaves = vec![(self.public_key_hex(), own)];
-        for observed in self.storage.observed_leaves().map_err(map_storage)? {
-            if observed.removed || observed.group_id_hex != group_hex || observed.epoch < current_epoch {
-                continue;
-            }
-            if !member_ids.iter().any(|member| member == &observed.member_id_hex) {
-                continue;
-            }
-            if leaves.iter().any(|(member, leaf)| {
-                member == &observed.member_id_hex && *leaf == observed.leaf_index
-            }) {
-                continue;
-            }
-            leaves.push((observed.member_id_hex, observed.leaf_index));
+        let membership = engine.canonical_group_membership(group_id).map_err(map_engine)?;
+        if !membership.local_leaf_active {
+            return Ok(Vec::new());
         }
-        Ok(leaves)
+        Ok(membership.member_leaves.into_iter()
+            .map(|leaf| (hex::encode(leaf.member.as_slice()), leaf.leaf_index))
+            .collect())
     }
 
     pub fn onboarding_view(&self) -> Result<serde_json::Value, SessionError> {
         let binding = self.binding()?;
-        let welcome = self.storage.welcome_publication().map_err(map_storage)?;
-        let group_hex = binding.group_id_hex.clone().unwrap_or_default();
+        self.conversation_onboarding_view(binding.group_id_hex.as_deref().unwrap_or_default())
+    }
+
+    pub fn conversation_onboarding_view(&self, group_hex: &str) -> Result<serde_json::Value, SessionError> {
+        let binding = self.binding()?;
+        let welcome = self.storage.welcome_publication_for_group(group_hex).map_err(map_storage)?;
         let recipient_seen = self
             .storage
             .observed_leaves()
@@ -1262,6 +1454,9 @@ impl Session {
         };
         map.insert("evidence".into(), serde_json::json!(evidence));
         map.insert("error".into(), serde_json::json!(error));
+        if let Some(failure) = publication_failure(&row) {
+            map.insert("failure".into(), serde_json::json!(failure));
+        }
         map.insert("settled".into(), serde_json::json!(settled));
         map.insert(
             "disposition".into(),
@@ -1353,7 +1548,7 @@ impl Session {
             until = None;
             boundary.clear();
             caught_up = true;
-        } else if until.is_some() {
+        } else {
             until = None;
             boundary.clear();
             caught_up = true;
@@ -1575,7 +1770,15 @@ fn directory_from_wakes(wakes: &[StoredWake]) -> push::PushDirectory {
     directory
 }
 
-fn wakes_from_directory(directory: &push::PushDirectory) -> Vec<StoredWake> {
+fn same_wake_slot(wake: &StoredWake, record: &push::TokenRecord) -> bool {
+    wake.group_id_hex == record.group_id_hex
+        && wake.member_id_hex == record.member_id_hex
+        && wake.leaf_index == record.leaf_index
+        && wake.platform == record.platform.name()
+        && wake.server_pubkey_hex == record.server_pubkey_hex
+}
+
+fn wakes_from_directory(directory: &push::PushDirectory, previous: &[StoredWake]) -> Vec<StoredWake> {
     directory
         .records()
         .iter()
@@ -1591,6 +1794,9 @@ fn wakes_from_directory(directory: &push::PushDirectory) -> Vec<StoredWake> {
             encrypted_token: record.encrypted_token.clone(),
             owner_sig: record.owner_sig.clone(),
             removed: record.removed,
+            leaf_retired: previous.iter().any(|wake| {
+                wake.leaf_retired && wake.owner_ts >= record.owner_ts && same_wake_slot(wake, record)
+            }),
         })
         .collect()
 }
@@ -1715,6 +1921,30 @@ fn push_error(row: &PreparedPublication) -> Option<String> {
     }
 }
 
+fn publication_failure(row: &PreparedPublication) -> Option<marmot_failure::Failure> {
+    use marmot_failure::{Admission, Code, Failure, Stage};
+    let (code, stage) = match row.message_phase.as_str() {
+        "rejected" => (Code::RelayPublicationRejected, Stage::PublishMessage),
+        "completion_unknown" if row.publications.iter().rev()
+            .find(|record| record.role == row.operation_kind && record.phase == "completion_unknown")
+            .is_some_and(|record| record.reason == "publication_timeout") =>
+            (Code::RelayPublicationTimedOut, Stage::PublishMessage),
+        "completion_unknown" => (Code::RelayPublicationUncertain, Stage::PublishMessage),
+        "relay_accepted" => match row.push_phase.as_str() {
+            "token_unavailable" => (Code::RecipientTokenUnavailable, Stage::PreparePush),
+            "unobservable" if row.publications.iter().any(|record| {
+                record.role == "push" && record.event_id.starts_with("gap:")
+                    && record.phase == "unobservable" && record.reason == "push_unobservable"
+            }) => (Code::NotificationServerDiscoveryFailed, Stage::DiscoverNotificationServer),
+            "rejected" | "unobservable" | "terminal_failure" =>
+                (Code::NotificationTriggerPublicationFailed, Stage::PublishPush),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Failure::new(code, stage, !row.settled(), Admission::Admitted))
+}
+
 pub fn publication_counters(row: &PreparedPublication) -> serde_json::Value {
     serde_json::json!({
         "messageAttempts": row.message_attempts,
@@ -1739,7 +1969,6 @@ fn authorized_members(sender_hex: &str, binding: &AccountBinding) -> Vec<MemberI
     let mut ids = Vec::new();
     for hex_id in std::iter::once(sender_hex.to_owned())
         .chain(std::iter::once(binding.recipient_hex.clone()))
-        .chain(binding.extra_recipients.iter().cloned())
     {
         if let Ok(bytes) = hex::decode(hex_id) {
             if bytes.len() == 32 {
@@ -1827,6 +2056,54 @@ mod tests {
         assert!(!again.bytes.is_empty());
     }
 
+    #[tokio::test]
+    async fn alert_admission_repins_after_folding_a_retained_peer_commit() {
+        let sender = Session::generate().unwrap();
+        let recipient = Session::generate().unwrap();
+        let relay = "wss://relay.example".to_owned();
+        sender.configure("watchdog", &recipient.public_key_hex(), std::slice::from_ref(&relay), false).unwrap();
+        let mut package = recipient.fresh_key_package().await.unwrap();
+        package.source = Some(cgka_traits::KeyPackageSource {
+            event_id: cgka_traits::MessageId::new(vec![0x70; 32]),
+        });
+        let (group, mut welcomes) = sender.create_group("create-1", "watchdog", vec![package], vec![relay]).await.unwrap();
+        recipient.join_welcome(welcomes.pop().unwrap()).await.unwrap();
+        let before = sender.epoch(&group).unwrap();
+        let (commit, _) = recipient.self_update("recipient-update", &group).await.unwrap();
+        recipient.confirm("recipient-update").await.unwrap();
+        sender.ingest(commit).await.unwrap();
+        assert_eq!(sender.epoch(&group).unwrap(), before);
+
+        let key = [5u8; 32];
+        let identity = sender.public_key_hex();
+        let sealed = sender.seal(&key, "watchdog").unwrap();
+        let stale_copy = Session::open(&key, "watchdog", &identity, &sealed).unwrap();
+        let sender = Session::open(&key, "watchdog", &identity, &sealed).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+        // Reproduce the old single admission attempt against the same snapshot.
+        let mut engine = stale_copy.engine().unwrap();
+        let old_pin = engine.epoch_pin(&group).unwrap();
+        let allowed = authorized_members(&identity, &stale_copy.binding().unwrap());
+        let payload = MarmotAppEvent::new(
+            identity, unix_now(), MARMOT_APP_EVENT_KIND_CHAT, Vec::new(), "watchdog alert",
+        ).encode().unwrap();
+        assert!(matches!(
+            engine.send(SendIntent::AppMessage {
+                group_id: group.clone(), payload, expected_epoch: Some(old_pin),
+                only_to_members: Some(allowed),
+            }).await,
+            Err(cgka_traits::EngineError::AppMessageEpochMismatch { .. })
+        ));
+
+        let first = sender.send_chat("alert-1", &group, "watchdog alert").await.unwrap();
+        assert_eq!(sender.epoch(&group).unwrap(), before + 1);
+        assert_eq!(recipient.ingest(first.clone()).await.unwrap(), vec!["watchdog alert"]);
+        let sealed = sender.seal(&key, "watchdog").unwrap();
+        let reopened = Session::open(&key, "watchdog", &sender.public_key_hex(), &sealed).unwrap();
+        assert_eq!(reopened.send_chat("alert-1", &group, "watchdog alert").await.unwrap(), first);
+    }
+
     fn stored_chat(id: &str, event_id: &str) -> mdk_do_storage::PreparedPublication {
         use cgka_traits::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
         mdk_do_storage::PreparedPublication {
@@ -1876,7 +2153,7 @@ mod tests {
             .put_publication(stored_chat("alert-1", "event-1"))
             .unwrap();
         session
-            .note_message_outcome("alert-1", "relay_accepted", "event-1", "wss://later.example", "attempt-2")
+            .note_message_outcome("alert-1", "relay_accepted", "event-1", "wss://later.example", "attempt-2", "")
             .await
             .unwrap();
         session
@@ -1886,13 +2163,14 @@ mod tests {
                 "event-1",
                 "wss://earlier.example",
                 "attempt-1",
+                "publication_timeout",
             )
             .await
             .unwrap();
         let row = session.storage().publication("alert-1").unwrap().unwrap();
         assert_eq!(row.message_phase, "relay_accepted");
         assert!(session
-            .note_message_outcome("alert-1", "relay_accepted", "other-event", "wss://x.example", "attempt-3")
+            .note_message_outcome("alert-1", "relay_accepted", "other-event", "wss://x.example", "attempt-3", "")
             .await
             .is_err());
     }
@@ -2017,6 +2295,7 @@ mod tests {
                 first["id"].as_str().unwrap(),
                 "wss://relay.example",
                 "attempt-1",
+                "relay_rejected",
             )
             .await
             .unwrap();

@@ -274,6 +274,9 @@ async fn exchange() {
     let signed_welcome = relay_has_signed_welcome(&relay.url, &recipient_keys, &sender_keys);
     assert!(signed_welcome, "the relay did not store the signed Welcome");
     assert!(welcomed, "recipient welcome: {last_welcome}");
+    let row = runtime.chat_list_row(&recipient_hex, &group).unwrap().unwrap();
+    assert_eq!(row.conversation_kind, marmot_app::ChatConversationKind::Direct);
+
 
     let server = Keys::generate();
     let server_hex = server.public_key().to_hex();
@@ -723,6 +726,99 @@ struct Trigger {
     seq: u64,
     id: String,
     content: String,
+}
+
+#[test]
+fn native_named_group_projects_and_migrates_to_direct() {
+    run_exchange(named_exchange);
+}
+
+async fn named_exchange() {
+    use watchdog_core::marmot_conversation::{ConversationConfig, MarmotConversationMode};
+
+    let _guard = exclusive_fixture();
+    let relay = start_relay();
+    let relays = vec![relay.url.clone()];
+    let sender_root = temp_root("named-sender");
+    let recipient_root = temp_root("named-recipient");
+    let sender = Keys::generate();
+    let recipient = Keys::generate();
+    let account = sender.public_key().to_hex();
+    let peer = recipient.public_key().to_hex();
+    let receiver = MarmotApp::with_relays_and_config(&recipient_root, relays.clone(), isolated_recipient_config(&relay.url)).runtime();
+    receiver.create_or_import_account(AccountSetupRequest {
+        import_nsec: Some(Zeroizing::new(recipient.secret_key().to_bech32().unwrap())),
+        default_relays: endpoints(&relay.url), bootstrap_relays: endpoints(&relay.url), inbox_relays: endpoints(&relay.url),
+        publish_missing_relay_lists: true, publish_initial_key_package: true,
+        ..AccountSetupRequest::default()
+    }).await.unwrap();
+    let helper = watchdog_marmot::open(&sender_root, &relays, true).unwrap();
+    let group_config = ConversationConfig { mode: MarmotConversationMode::Group, name: "SmartFlowSocial Alerts".into() };
+    let direct = ConversationConfig::default();
+    let nsec = sender.secret_key().to_bech32().unwrap();
+    let first = helper.onboard_conversation("named-initial", nsec.clone(), &relays, &peer, false, &group_config).await.unwrap();
+    let group = first["group"].as_str().unwrap();
+    let repeated = helper.onboard_conversation("named-repeat", nsec, &relays, &peer, false, &direct).await.unwrap();
+    assert_eq!(repeated["group"], group);
+    for _ in 0..15 {
+        sync_recipient(&receiver).await;
+        if receiver.chat_list_row(&peer, group).unwrap().is_some() { break; }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let official = receiver.chat_list_row(&peer, group).unwrap().unwrap();
+    assert_eq!(official.conversation_kind, marmot_app::ChatConversationKind::Group);
+    assert_eq!(official.group_name, "SmartFlowSocial Alerts");
+    let first = until_published(&helper, "named-alert", &account, group, "named native alert", &peer).await;
+    assert!(wait_plaintext(&receiver, &peer, group, "named native alert").await);
+    assert_eq!(helper.conversation_readiness(&account, &peer, group, &direct).await.unwrap()["migrationRequired"], true);
+
+    let operation = "native-direct-v1";
+    let mut candidate = None;
+    for _ in 0..15 {
+        match helper.migrate("prepare", "smartflowsocial", operation, &account, &peer, group, &direct).await {
+            Ok(view) => { candidate = view["targetConversationId"].as_str().map(str::to_owned); break; },
+            Err(error) if error == "conversation_index_not_ready" => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                helper.sync().await.unwrap();
+            }
+            Err(error) => panic!("prepare: {error}"),
+        }
+    };
+    let candidate = candidate.expect("native migration target established");
+    assert_ne!(candidate, group);
+    assert_eq!(helper.conversation_readiness(&account, &peer, group, &direct).await.unwrap()["conversationId"], group);
+    assert_eq!(helper.migrate("commit", "smartflowsocial", operation, &account, &peer, group, &direct).await.unwrap()["blockedBy"], "migration_target_not_ready");
+    helper.shutdown().await.unwrap();
+    drop(helper);
+    let helper = watchdog_marmot::open(&sender_root, &relays, true).unwrap();
+    assert_eq!(helper.migrate("prepare", "smartflowsocial", operation, &account, &peer, group, &direct).await.unwrap()["targetConversationId"], candidate);
+    let server = Keys::generate();
+    receiver.set_native_push_enabled(&peer, true).await.unwrap();
+    receiver.upsert_push_registration(&peer, marmot_app::PushPlatform::Fcm, "named-migration-token", &server.public_key().to_hex(), Some(relay.url.clone())).await.unwrap();
+    wait_until_tokens(&helper, &receiver, &account, &peer, &candidate, 1).await;
+    let official = receiver.chat_list_row(&peer, &candidate).unwrap().unwrap();
+    assert_eq!(official.conversation_kind, marmot_app::ChatConversationKind::Direct);
+    for _ in 0..12 {
+        let reply = helper.migrate("test", "smartflowsocial", operation, &account, &peer, group, &direct).await.unwrap();
+        if reply["test"]["message_state"] == "relay_accepted" { break; }
+        let _ = helper.sync().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    for _ in 0..2 {
+        let committed = helper.migrate("commit", "smartflowsocial", operation, &account, &peer, group, &direct).await.unwrap();
+        assert_eq!(committed["migrationStatus"], "committed", "{committed}");
+    }
+    let old = helper.deliver("named-alert", "smartflowsocial", &account, &candidate, "named native alert", &[peer.clone()]).await.unwrap();
+    assert_eq!(old["message_ids"], first["message_ids"]);
+    assert_eq!(old["group"], group);
+    let after = helper.deliver("post-native-migration", "smartflowsocial", &account, group, "after native migration", &[peer.clone()]).await.unwrap();
+    assert_eq!(after["group"], candidate);
+    assert!(wait_plaintext(&receiver, &peer, &candidate, "after native migration").await);
+    helper.shutdown().await.unwrap();
+    receiver.shutdown().await;
+    drop(helper);
+    let _ = std::fs::remove_dir_all(&sender_root);
+    let _ = std::fs::remove_dir_all(&recipient_root);
 }
 
 fn http_base(url: &str) -> String {
