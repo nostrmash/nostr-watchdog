@@ -4,6 +4,7 @@ import type {
   MonitorMemory,
   MonitorStatus,
   Notice,
+  OpenIncident,
   Severity,
   TransitionResult,
 } from "../types";
@@ -68,17 +69,7 @@ export function transition(input: {
     if (memory.openIncident && memory.consecutiveSuccesses >= input.monitor.recoveryThreshold) {
       const incident = memory.openIncident;
       memory.openIncident = null;
-      notices.push(
-        notice(
-          "close",
-          incident.id,
-          incident.kind,
-          incident.severity,
-          input.result.summary,
-          input.now,
-          "healthy",
-        ),
-      );
+      notices.push(notice("close", incident, input.result.summary, input.now, "healthy"));
     }
     return done(memory, notices);
   }
@@ -107,15 +98,7 @@ export function transition(input: {
       ackedAt: null,
     };
     notices.push(
-      notice(
-        "open",
-        input.newIncidentId,
-        kind,
-        severity,
-        input.result.summary,
-        input.now,
-        input.result.status,
-      ),
+      notice("open", memory.openIncident, input.result.summary, input.now, input.result.status),
     );
     return done(memory, notices);
   }
@@ -130,17 +113,7 @@ export function transition(input: {
     open.kind = kind;
     open.severity = "critical";
     open.lastReminderAt = input.now;
-    notices.push(
-      notice(
-        "escalate",
-        open.id,
-        kind,
-        open.severity,
-        input.result.summary,
-        input.now,
-        input.result.status,
-      ),
-    );
+    notices.push(notice("escalate", open, input.result.summary, input.now, input.result.status));
     return done(memory, notices);
   }
   if (
@@ -154,17 +127,7 @@ export function transition(input: {
   ) {
     open.reminderCount += 1;
     open.lastReminderAt = input.now;
-    notices.push(
-      notice(
-        "remind",
-        open.id,
-        open.kind,
-        open.severity,
-        input.result.summary,
-        input.now,
-        input.result.status,
-      ),
-    );
+    notices.push(notice("remind", open, input.result.summary, input.now, input.result.status));
   }
   return done(memory, notices);
 }
@@ -198,9 +161,7 @@ function applyUnknown(
     };
     const opened = notice(
       "open",
-      id,
-      "inconclusive",
-      "warning",
+      memory.integrityIncident,
       input.result.summary,
       input.now,
       memory.status,
@@ -220,15 +181,7 @@ function closeIntegrity(
   const incident = memory.integrityIncident;
   memory.integrityIncident = null;
   notices.push(
-    notice(
-      "close",
-      incident.id,
-      "inconclusive",
-      incident.severity,
-      `Monitoring produced a conclusive sample. ${reason}`,
-      now,
-      "healthy",
-    ),
+    notice("close", incident, `Monitoring produced a conclusive sample. ${reason}`, now, "healthy"),
   );
 }
 
@@ -254,12 +207,19 @@ function severityFor(status: MonitorStatus, monitorSeverity: Severity): Severity
 
 function notice(
   event: Notice["event"],
-  incidentId: string,
-  kind: IncidentKind,
-  severity: Severity,
+  incident: OpenIncident,
   reason: string,
   occurredAt: number,
   monitorStatus: MonitorStatus,
 ): Notice {
-  return { event, incidentId, kind, severity, reason, occurredAt, monitorStatus };
+  return {
+    event,
+    incidentId: incident.id,
+    kind: incident.kind,
+    severity: incident.severity,
+    openedAt: incident.openedAt,
+    reason,
+    occurredAt,
+    monitorStatus,
+  };
 }

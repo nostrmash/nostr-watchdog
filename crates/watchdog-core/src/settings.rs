@@ -23,6 +23,7 @@ pub struct Settings {
     pub unknown_threshold: i64,
     pub delivery_claim_ms: i64,
     pub scheduler_stale_seconds: i64,
+    pub transport_health_pending_seconds: i64,
     pub telegram_mode: TelegramMode,
     pub bootstrap: Vec<String>,
     pub github_api: String,
@@ -80,6 +81,11 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
         scheduler_stale_seconds: clamp_i64(
             read_int(&get, "SCHEDULER_STALE_SECONDS", 180),
             90,
+            3600,
+        ),
+        transport_health_pending_seconds: clamp_i64(
+            read_int(&get, "TRANSPORT_HEALTH_PENDING_SECONDS", 600),
+            60,
             3600,
         ),
         telegram_mode: if mode == "nostr_fallback" {

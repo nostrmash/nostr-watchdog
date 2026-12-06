@@ -1,0 +1,25 @@
+{
+  "outage": [
+    "🔴 Critical outage · Blossom gateway readiness",
+    "SmartFlowSocial · 2026-12-06 14:32 UTC",
+    "Blossom readiness returned HTTP 503 (R2 storage timed out).",
+    "",
+    "Check the readiness endpoint and the dependencies it reports.",
+    "Runbook · https://runbooks.example/smartflowsocial/blossom",
+    "Incident · inc_fixture"
+  ],
+  "recovery": [
+    "✅ Recovered · Blossom gateway readiness",
+    "SmartFlowSocial · 2026-12-06 14:44 UTC",
+    "Readiness check passed.",
+    "2 consecutive healthy checks.",
+    "Incident was open for 12 minutes.",
+    "Runbook · https://runbooks.example/smartflowsocial/blossom",
+    "Incident · inc_fixture"
+  ],
+  "telegram": [
+    "🔴 Critical outage · Blossom gateway readiness",
+    "SmartFlowSocial",
+    "Incident · inc_fixture"
+  ]
+}

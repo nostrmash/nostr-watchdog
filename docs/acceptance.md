@@ -2,6 +2,12 @@
 
 On the iPhone, open WhiteNoise with the configured recipient account and enable its notifications. The account needs an eligible key package and an active notification registration. Use dedicated test identities for the native rehearsal and the existing authorized recipient and project senders for the production test.
 
+## Alert readability on iPhone
+
+Use a test project and test recipients to produce an outage and its recovery with a local fixture. Compare the full conversation and the notification preview in WhiteNoise and Telegram, first at normal text size and then at a large accessibility size. For the preview check, enable notification previews for the test account. Record when a client shows only a generic notification.
+
+Show each alert to an operator for five seconds. Ask which service it concerns, what changed, and whether it needs attention now. Record their answers and any text that was clipped. Repeat with VoiceOver and check that the status is clear from the words alone. In the full conversation verify that both messages carry the same incident ID, the recovery duration agrees with the opening time, and the configured runbook opens. Record the client, text size, phone state, and result separately from delivery acceptance.
+
 ## Native
 
 Build both release executables as described in [deployment.md](deployment.md). The script creates isolated operational and MDK state under `data/whitenoise-acceptance` by default. Use `WATCHDOG_ACCEPTANCE_ROOT` for a new test directory and `WATCHDOG_ACCEPTANCE_ADDR` to avoid a local port collision.
@@ -63,3 +69,13 @@ watchdog_request "$watchdog_url/v1/outbox/<alert-id>"
 For each foreground, background, locked-screen and post-restart send, record the returned `alertId` (the delivery operation ID), phone state, send time, observation time, elapsed seconds and duplicate count. Record any missing notification and keep accepted event IDs when available. A phone notification is the physical acceptance criterion. Automated relay and decryption tests are supporting evidence.
 
 After the first successful physical test, request separate authorization for the 100-send qualification. At the existing limit of three sends per project in a rolling hour, allow 34 rate-limit windows. Include foreground, background, locked-screen and post-restart sends. Targets are at least 99 observed deliveries under normal connectivity, median observed latency below 5 seconds, 95th-percentile latency below 15 seconds, zero unexplained duplicates, and intact cryptographic state across restart.
+
+### Score a recorded run
+
+Keep a private JSON Lines file for one 100-send run under normal connectivity. Include every send, including misses. Use the same time reference for both timestamps (Unix milliseconds). Each line records a distinct alert ID, project, phone state, send time, first phone observation time, and number of unexplained extra notifications. Record `observedAtMs: null` for a miss. For each observed `post-restart` send, open the message on the phone and record whether it decrypted in the original conversation.
+
+```json
+{"alertId":"example-id","project":"smartflowsocial","state":"post-restart","sentAtMs":1800000000000,"observedAtMs":1800000002100,"unexplainedDuplicates":0,"decryptedInOriginalConversation":true}
+```
+
+Run `node scripts/score-whitenoise.mjs /path/to/observations.jsonl`. The report lists the projects covered, sends, misses, observed median and nearest-rank p95 latency, unexplained duplicates, missing phone states and the restart result. Use `foreground`, `background`, `locked` and `post-restart` across the run. Each included project needs a verified post-restart decryption. Exit codes are 0 for a pass, 1 for an incomplete run or missed target, and 2 for invalid input. The scorer works offline and sends no notifications.

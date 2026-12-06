@@ -21,6 +21,8 @@ Query strings are rejected except on the relay diagnostic. There is no browser U
 
 `/v1/status` is the endpoint a second monitor, running outside Cloudflare, should call. Verify `X-Watchdog-Signature` against the raw body with `STATUS_SIGNING_SECRET`. Treat any HTTP status other than 200 as not healthy. `/healthz` only proves the Worker process answered. Neither endpoint proves a phone displayed an alert.
 
+The signed `delivery` object reports `oldestCriticalPendingAgeMs` (null when the queue has no eligible page), `criticalPendingThresholdMs` and `criticalPendingOverdue`. With alerts enabled, a critical page still queued or retrying at the threshold makes an otherwise healthy watchdog return `degraded` and HTTP 503. The default is 600 seconds. Set `TRANSPORT_HEALTH_PENDING_SECONDS` to a value from 60 through 3600 to tune it. Age includes time before the first attempt and across retries. The check covers enabled monitors and transport-health pages for their projects. Test sends, settled pages and disabled monitors do not contribute to this age.
+
 `status` in the body is one of:
 
 | Value             | Meaning                                                                                                                                             |
@@ -59,7 +61,9 @@ When an open warning on a critical monitor reaches the down threshold, the watch
 
 A failed heartbeat storage read marks the check cycle as failed and preserves that monitor’s last observation. A successful read with no heartbeat counts toward the down threshold. The failed-outbox endpoint returns HTTP 503 when its storage query fails.
 
-Incident messages include the project, severity, service, state, incident id, UTC time, a short reason, and a runbook link when `RUNBOOK_BASE_URL` is set. Version notices include the installed version, the latest stable tag, and an official GitHub release URL. They do not install anything. Security messages say whether the installed version is inside a published affected range, or whether a human should review because the range could not be applied. They do not say the software is secure.
+The first line names the change and the monitor. 🔴 marks an urgent condition, ⚠️ a warning, ✅ a confirmed recovery, ℹ️ an informational update such as a resumed check or available release, and 🧪 a delivery test. Each symbol has a text label. “Monitoring resumed” means the probe produced a conclusive observation. Read the result on the next lines to see whether the service is healthy.
+
+The full incident message gives the project, UTC observation time, sanitized evidence and the first diagnostic check. Follow-ups include elapsed time since the incident opened, including any earlier warning period. Service recoveries report how many healthy checks passed. The runbook appears when configured, and the final line contains the copyable incident ID. Compact Telegram incident notices contain the headline, project, and the same ID. Release notices show the installed and available versions. Advisory headlines distinguish a confirmed affected version from a version that needs review.
 
 `failed` rows in `alert_outbox` are the dead letters. `GET /v1/status` counts them. `last_error` is a short code such as `recipient_inbox_missing`, `relay_rejected`, or `telegram_failed`, not a response body.
 

@@ -31,6 +31,8 @@ case "${1:-overview}" in
                 watchdog_get "/v1/diagnostics/marmot?project=$project"
             done
         } | jq -es 'select(.[0].contract == "watchdog-status-v1" and .[1].contract == "watchdog-transport-health-v1") | {
+            status: .[0].status,
+            delivery: .[0].delivery,
             scheduler: .[0].scheduler,
             transportHealth: .[1].projects,
             monitors: .[2].monitors,

@@ -141,6 +141,7 @@ async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].alert_class, "escalation");
+    assert_eq!(rows[0].payload_text, format!("🔴 Escalated to critical · SmartFlowSocial worker loop\nSmartFlowSocial\nIncident · {}", warning.id));
     assert_eq!(
         rows[0].dedupe_key,
         format!("incident:{}:escalate:telegram", outage.id)
@@ -345,6 +346,157 @@ async fn storage_read_failures_are_reported_without_manufacturing_observations()
     .await;
     assert_eq!(failed.status, 503);
     assert_eq!(failed.body, json!({"error":"outbox_unavailable"}));
+    drop(sql);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn signed_status_detects_aged_critical_pages_and_recovers_on_settlement() {
+    let dir = std::env::temp_dir().join(format!("watchdog-{}", uuid::Uuid::new_v4()));
+    let file = dir.join("test.sqlite");
+    let store = SqliteStore::open(&file).unwrap();
+    let sql = Connection::open(&file).unwrap();
+    let now = 1_000_000;
+    let vars: Vars = &[
+        ("OPERATOR_TOKEN", "fixture"),
+        ("STATUS_SIGNING_SECRET", "signature-fixture"),
+        ("ENABLE_SFS_WORKER", "true"),
+        ("ENABLE_NIP17", "false"),
+        ("TELEGRAM_BOT_TOKEN", "fixture"),
+        ("TELEGRAM_CHAT_IDS", r#"{"smartflowsocial":"1"}"#),
+        ("TRANSPORT_HEALTH_PENDING_SECONDS", "90"),
+    ];
+    tick(&store, vars, now).await;
+    let status = |at| {
+        request(
+            &store,
+            vars,
+            ApiRequest::Status {
+                authorization: Some("Bearer fixture".into()),
+                marmot_supported: false,
+            },
+            at,
+        )
+    };
+    let insert = |id, monitor, project, class, severity, state, created: i64| {
+        sql.execute(
+            "INSERT INTO alert_outbox
+            (id, dedupe_key, monitor_id, project_id, alert_class, severity, state, created_at,
+             destination, payload_text, next_attempt_at, updated_at)
+            VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'telegram', 'fixture', ?7, ?7)",
+            rusqlite::params![id, monitor, project, class, severity, state, created],
+        )
+        .unwrap();
+    };
+    for (id, monitor, project, class, severity, state) in [
+        (
+            "probe",
+            "sfs-worker",
+            "smartflowsocial",
+            "test",
+            "critical",
+            "queued",
+        ),
+        (
+            "disabled",
+            "nostrmash-worker",
+            "nostrmash",
+            "outage",
+            "critical",
+            "queued",
+        ),
+        (
+            "warning",
+            "sfs-worker",
+            "smartflowsocial",
+            "outage",
+            "warning",
+            "queued",
+        ),
+        (
+            "closed",
+            "sfs-worker",
+            "smartflowsocial",
+            "outage",
+            "critical",
+            "relay_accepted",
+        ),
+        (
+            "other-project",
+            "transport-health-marmot",
+            "nostrmash",
+            "transport_health",
+            "critical",
+            "queued",
+        ),
+    ] {
+        insert(id, monitor, project, class, severity, state, 0);
+    }
+    let empty = status(now).await;
+    assert_eq!(empty.status, 200);
+    assert!(empty.body["delivery"]["oldestCriticalPendingAgeMs"].is_null());
+
+    insert(
+        "page",
+        "sfs-worker",
+        "smartflowsocial",
+        "outage",
+        "critical",
+        "queued",
+        now - 89_999,
+    );
+    assert_eq!(status(now).await.status, 200);
+    let overdue = status(now + 1).await;
+    assert_eq!(overdue.status, 503);
+    assert_eq!(overdue.body["status"], "degraded");
+    assert_eq!(
+        overdue.body["delivery"]["oldestCriticalPendingAgeMs"],
+        90_000
+    );
+    assert_eq!(
+        overdue.body["delivery"]["criticalPendingThresholdMs"],
+        90_000
+    );
+    assert_eq!(overdue.body["delivery"]["criticalPendingOverdue"], true);
+    assert_eq!(
+        overdue.signature.unwrap(),
+        watchdog_core::crypto::hmac_sha256_hex(
+            "signature-fixture",
+            std::str::from_utf8(&overdue.body_bytes).unwrap()
+        )
+    );
+
+    sql.execute(
+        "UPDATE alert_outbox SET state='retrying', operation_started_at=?1, updated_at=?1
+        WHERE id='page'",
+        [now],
+    )
+    .unwrap();
+    assert_eq!(
+        status(now + 2).await.body["delivery"]["oldestCriticalPendingAgeMs"],
+        90_001
+    );
+    sql.execute(
+        "UPDATE alert_outbox SET state='relay_accepted' WHERE id='page'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(status(now + 3).await.status, 200);
+
+    insert(
+        "transport",
+        "transport-health-marmot",
+        "smartflowsocial",
+        "transport_health",
+        "critical",
+        "queued",
+        10,
+    );
+    assert_eq!(
+        status(now).await.body["delivery"]["oldestCriticalPendingAgeMs"],
+        now - 10
+    );
     drop(sql);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();

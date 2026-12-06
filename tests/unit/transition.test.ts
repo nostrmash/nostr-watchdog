@@ -134,7 +134,9 @@ describe("incident transitions", () => {
       severity: "critical",
       kind: "outage",
       event: "open",
-      state: "down",
+      checkKind: "http_json",
+      healthyChecks: 0,
+      openedAt: 1_700_000_000_000,
       incidentId: "inc_00000000-0000-4000-8000-000000000001",
       occurredAt: 1_700_000_000_000,
       reason:

@@ -342,7 +342,9 @@ assert body["projects"] == "incomplete", body
 assert body["scheduler"] == "fresh"
 PY
 
-echo "status signature"
+echo "status signature and critical page age"
+d1 "INSERT INTO alert_outbox (id, dedupe_key, monitor_id, project_id, severity, alert_class, state, created_at, updated_at, next_attempt_at, destination, payload_text)
+    VALUES ('status-age-fixture', 'status-age-fixture', 'sfs-web', 'smartflowsocial', 'critical', 'outage', 'queued', 1, 1, 9999999999999, 'telegram', 'fixture')" >/dev/null
 status_code=$(curl -sS -D "$persist/status.headers" -o "$persist/status.json" -w "%{http_code}" -H "authorization: Bearer runtime-status-token" "http://127.0.0.1:${worker_port}/v1/status")
 # Both primary routes are off. Fallback-only Telegram has no new incident to deliver.
 test "$status_code" = "503"
@@ -357,12 +359,15 @@ for line in headers.splitlines():
 expected = hmac.new(b"runtime-signing-secret-32chars-min", body, hashlib.sha256).hexdigest()
 assert signature == expected, (signature, expected)
 parsed = json.loads(body)
+assert parsed["delivery"]["criticalPendingOverdue"] is True, parsed["delivery"]
+assert parsed["delivery"]["oldestCriticalPendingAgeMs"] >= parsed["delivery"]["criticalPendingThresholdMs"] == 600000
 assert parsed["contract"] == "watchdog-status-v1"
 assert parsed["status"] == "misconfigured", parsed["status"]
 assert parsed["delivery"]["projectsWithoutCriticalRoute"] == ["smartflowsocial"]
 assert parsed["deadLetters"] > 0, parsed
 assert b"nsec" not in body
 PY
+d1 "DELETE FROM alert_outbox WHERE id='status-age-fixture'" >/dev/null
 
 missing=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:${worker_port}/v1/diagnostics/marmot/onboard" -H "content-type: application/json" --data '{"projectId":"smartflowsocial","operationId":"op-1"}')
 test "$missing" = "401"

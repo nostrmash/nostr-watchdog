@@ -262,7 +262,7 @@ pub(crate) async fn sample(
     now: i64,
 ) -> Result<(), StoreError> {
     let threshold = setting(get, "TRANSPORT_HEALTH_FAILURE_THRESHOLD", 3, 1, 10);
-    let pending_after = setting(get, "TRANSPORT_HEALTH_PENDING_SECONDS", 600, 60, 3_600) * 1_000;
+    let pending_after = settings.transport_health_pending_seconds * 1_000;
     let warning = setting(get, "MARMOT_CAPACITY_WARNING_PERCENT", 80, 50, 95) as u64;
     let critical = setting(
         get,
@@ -384,9 +384,12 @@ pub(crate) async fn sample(
                 && !pending_notices.is_some_and(|ids| ids.iter().any(|id| id == &monitor))
             {
                 let (phase, description) = match notice {
-                    Notice::Degraded => ("open", "degraded"),
-                    Notice::Critical => ("critical", "critical"),
-                    Notice::Recovered => ("recovery", "recovered"),
+                    Notice::Degraded if severity == Severity::Critical => {
+                        ("open", "🔴 Delivery degraded")
+                    }
+                    Notice::Degraded => ("open", "⚠️ Capacity warning"),
+                    Notice::Critical => ("critical", "🔴 Critical"),
+                    Notice::Recovered => ("recovery", "✅ Recovered"),
                 };
                 let condition = if key == "capacity" {
                     "Marmot storage capacity"
@@ -426,7 +429,7 @@ pub(crate) async fn sample(
                         _ => "The transport configuration requires attention".into(),
                     };
                     format!(
-                        "Reason: {reason}\nLast confirmed delivery: {}",
+                        "{reason}.\nLast confirmed delivery: {}\nCheck the project’s transport diagnostics.",
                         reading["lastConfirmedAt"]
                             .as_i64()
                             .map_or_else(|| "none".into(), watchdog_core::format::format_unix_ms)
@@ -437,8 +440,8 @@ pub(crate) async fn sample(
                     "monitorId": monitor, "projectId": project.id,
                     "dedupeKey": format!("transport-health:{}:{key}:{}:{phase}", project.id, episode.started_at.unwrap_or(now)),
                     "destination": destination.as_str(), "severity": severity.as_str(),
-                    "text": format!("Nostr Watchdog: {condition} {description}\nProject: {}\n{reason}\nIndependent transport: {}",
-                        project.display_name, display(destination)),
+                    "text": format!("{description} · {condition}\n{}\n{reason}\nSent via {}",
+                        watchdog_core::format::alert_context(project.display_name, now), display(destination)),
                 }));
                 episode.record_notice(notice);
             }
