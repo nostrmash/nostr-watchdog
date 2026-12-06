@@ -94,6 +94,7 @@ export interface MonitorMemory {
 }
 
 export interface Notice {
+  openedAt: number;
   event: "open" | "escalate" | "close" | "remind";
   incidentId: string;
   kind: IncidentKind;

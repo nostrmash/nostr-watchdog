@@ -3,7 +3,7 @@ import { runBtcpayCheck } from "../checks/btcpay";
 import { evaluateHeartbeat } from "../checks/heartbeat";
 import { runHttpJsonCheck } from "../checks/http-json";
 import { misconfigured, networkFailure, unknownResult } from "../checks/result";
-import { formatIncidentMessage } from "../alerts/format";
+import { formatIncidentMessage, formatTelegramIncident } from "../alerts/format";
 import { PROJECTS } from "../config/projects";
 import { enabledMonitors } from "../config/monitors";
 import { loadSettings, type Settings } from "../config/settings";
@@ -179,6 +179,7 @@ async function applyProbe(
       settings,
       monitor,
       item,
+      next.memory.consecutiveSuccesses,
       check.observedVersion ?? loaded.memory.observedVersion,
       now,
     ),
@@ -200,6 +201,7 @@ function incidentAlerts(
   settings: Settings,
   monitor: MonitorDefinition,
   notice: Notice,
+  healthyChecks: number,
   observedVersion: string | null,
   now: number,
 ): AlertDraft[] {
@@ -210,7 +212,9 @@ function incidentAlerts(
     severity: notice.severity,
     kind: notice.kind,
     event: notice.event,
-    state: notice.monitorStatus,
+    checkKind: monitor.kind,
+    openedAt: notice.openedAt,
+    healthyChecks,
     incidentId: notice.incidentId,
     occurredAt: notice.occurredAt,
     reason: notice.reason,
@@ -226,7 +230,8 @@ function incidentAlerts(
     settings.telegramMode === "dual" &&
     telegramChat(readString(env, "TELEGRAM_CHAT_IDS"), monitor.projectId)
   ) {
-    drafts.push(draft(monitor, notice, "telegram", `${suffix}:telegram`, text));
+    const compact = formatTelegramIncident(project.displayName, monitor.displayName, notice);
+    drafts.push(draft(monitor, notice, "telegram", `${suffix}:telegram`, compact));
   }
   return drafts;
 }

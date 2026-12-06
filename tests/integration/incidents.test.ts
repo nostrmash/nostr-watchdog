@@ -65,11 +65,20 @@ describe("check cycle", () => {
       .all<{ status: string }>();
     expect(closed.results.map((row) => row.status)).toEqual(["closed"]);
     const recovery = await env.DB.prepare(
-      "SELECT alert_class FROM alert_outbox WHERE monitor_id = ? ORDER BY created_at",
+      "SELECT alert_class, payload_text FROM alert_outbox WHERE monitor_id = ? ORDER BY created_at",
     )
       .bind("sfs-web")
-      .all<{ alert_class: string }>();
+      .all<{ alert_class: string; payload_text: string }>();
     expect(recovery.results.map((row) => row.alert_class)).toEqual(["outage", "recovery"]);
+    expect(recovery.results[0].payload_text.split("\n")[0]).toBe(
+      "🔴 Critical outage · SmartFlowSocial app readiness",
+    );
+    expect(recovery.results[1].payload_text.split("\n")[0]).toBe(
+      "✅ Recovered · SmartFlowSocial app readiness",
+    );
+    expect(recovery.results[1].payload_text).toContain(
+      "2 consecutive healthy checks.\nIncident was open for 3 minutes.",
+    );
   });
 
   it("persists one critical escalation on an existing warning", async () => {

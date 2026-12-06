@@ -9,6 +9,8 @@ import {
   senderKeyFromNsec,
   workersRelayConnect,
 } from "../alerts/nip17";
+import { formatTelegramFallback } from "../alerts/format";
+import { monitorById } from "../config/monitors";
 import { sendTelegram, telegramChat } from "../alerts/telegram";
 import { projectById, projectRecipient } from "../config/projects";
 import type { Settings } from "../config/settings";
@@ -273,7 +275,8 @@ async function envelopeFor(
 }
 
 async function enqueueFallback(env: Env, row: OutboxRow, now: number): Promise<void> {
-  if (!projectById(row.project_id)) return;
+  const project = projectById(row.project_id);
+  if (!project) return;
   const chat = telegramChat(readString(env, "TELEGRAM_CHAT_IDS"), row.project_id);
   if (!chat || readString(env, "TELEGRAM_BOT_TOKEN") === "") return;
   const alert: AlertDraft = {
@@ -285,7 +288,15 @@ async function enqueueFallback(env: Env, row: OutboxRow, now: number): Promise<v
     dedupeKey: `fallback:${row.dedupe_key}`,
     destination: "telegram",
     severity: "critical",
-    text: row.payload_text,
+    text: formatTelegramFallback(
+      project.displayName,
+      monitorById(row.monitor_id)?.displayName ?? row.monitor_id,
+      row.alert_class as AlertDraft["alertClass"],
+      "critical",
+      row.incident_id,
+      row.id,
+      row.payload_text,
+    ),
   };
   await insertAlert(env.DB, alert, now);
 }

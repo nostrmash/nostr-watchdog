@@ -3300,6 +3300,7 @@ mod tests {
         }
         let incident = loaded.memory.open_incident.clone().unwrap();
         let remind = Notice {
+            opened_at: incident.opened_at,
             event: NoticeEvent::Remind,
             incident_id: incident.id.clone(),
             kind: IncidentKind::Outage,
@@ -3354,6 +3355,7 @@ mod tests {
     fn reminder_after_ack(store: &SqliteStore, loaded: &LoadedMemory, incident_id: &str) -> bool {
         let incident = loaded.memory.open_incident.clone().unwrap();
         let remind = Notice {
+            opened_at: incident.opened_at,
             event: NoticeEvent::Remind,
             incident_id: incident_id.to_string(),
             kind: IncidentKind::Outage,

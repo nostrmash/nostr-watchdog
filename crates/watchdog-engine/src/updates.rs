@@ -13,7 +13,7 @@ use watchdog_core::clock::Clock;
 use watchdog_core::domain::{
     AlertClass, AlertDraft, Destination, MonitorDefinition, Severity, VendorId,
 };
-use watchdog_core::format::{format_security_message, format_version_message};
+use watchdog_core::format::{alert_context, format_security_message, format_version_message};
 use watchdog_core::security_feed::{
     assess_security, official_github_url, AdvisoryRef, SecurityStatus,
 };
@@ -843,9 +843,9 @@ fn integrity_alerts(
         .map(|item| item.display_name)
         .unwrap_or(monitor.project_id);
     let text = format!(
-        "{} {} security checks failed {consecutive} times ({}). Cached advisories were kept.",
-        project,
+        "⚠️ Advisory checks failing · {}\n{}\n{consecutive} checks failed ({}). Cached advisories were kept. Check the upstream feed.",
         monitor.display_name,
+        alert_context(project, outcome.checked_at),
         outcome.error_code.unwrap_or("unavailable")
     );
     routed_drafts(
@@ -951,12 +951,12 @@ fn security_alerts(
     let text = format_security_message(
         project,
         monitor.display_name,
-        severity,
+        status,
         installed,
         summary,
         url,
         now,
-        Some(status.as_str()),
+        class == AlertClass::Reminder,
     );
     let route = route_for(settings, get, monitor.project_id, severity);
     let mut drafts = Vec::new();

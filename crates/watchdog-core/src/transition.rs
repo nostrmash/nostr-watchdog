@@ -41,9 +41,7 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
             if let Some(incident) = memory.open_incident.take() {
                 notices.push(notice(
                     NoticeEvent::Close,
-                    incident.id,
-                    incident.kind,
-                    incident.severity,
+                    &incident,
                     input.result.summary.clone(),
                     input.now,
                     MonitorStatus::Healthy,
@@ -73,7 +71,7 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
     };
     if memory.open_incident.is_none() && memory.consecutive_failures >= threshold {
         let severity = severity_for(input.result.status, input.severity);
-        memory.open_incident = Some(OpenIncident {
+        let incident = OpenIncident {
             id: input.new_incident_id.to_string(),
             kind,
             severity,
@@ -83,16 +81,15 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
             silenced_until: None,
             acked_at: None,
             decision_generation: 0,
-        });
+        };
         notices.push(notice(
             NoticeEvent::Open,
-            input.new_incident_id.to_string(),
-            kind,
-            severity,
+            &incident,
             input.result.summary.clone(),
             input.now,
             input.result.status,
         ));
+        memory.open_incident = Some(incident);
         return done(memory, notices);
     }
     if let Some(open) = memory.open_incident.as_mut() {
@@ -106,9 +103,7 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
             open.last_reminder_at = Some(input.now);
             notices.push(notice(
                 NoticeEvent::Escalate,
-                open.id.clone(),
-                kind,
-                open.severity,
+                open,
                 input.result.summary.clone(),
                 input.now,
                 input.result.status,
@@ -127,12 +122,9 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
             let reminder_count = open.reminder_count;
             open.reminder_count += 1;
             open.last_reminder_at = Some(input.now);
-            let id = open.id.clone();
             let mut item = notice(
                 NoticeEvent::Remind,
-                id,
-                IncidentKind::Outage,
-                Severity::Critical,
+                open,
                 input.result.summary.clone(),
                 input.now,
                 input.result.status,
@@ -161,7 +153,7 @@ fn apply_unknown(memory: &mut MonitorMemory, input: &TransitionInput<'_>) -> Tra
         } else {
             input.new_integrity_incident_id
         };
-        memory.integrity_incident = Some(OpenIncident {
+        let incident = OpenIncident {
             id: id.to_string(),
             kind: IncidentKind::Inconclusive,
             severity: Severity::Warning,
@@ -171,16 +163,15 @@ fn apply_unknown(memory: &mut MonitorMemory, input: &TransitionInput<'_>) -> Tra
             silenced_until: None,
             acked_at: None,
             decision_generation: 0,
-        });
+        };
         let opened = notice(
             NoticeEvent::Open,
-            id.to_string(),
-            IncidentKind::Inconclusive,
-            Severity::Warning,
+            &incident,
             input.result.summary.clone(),
             input.now,
             memory.status,
         );
+        memory.integrity_incident = Some(incident);
         return TransitionResult {
             memory: memory.clone(),
             notice: Some(opened.clone()),
@@ -202,9 +193,7 @@ fn close_integrity(memory: &mut MonitorMemory, notices: &mut Vec<Notice>, now: i
     };
     notices.push(notice(
         NoticeEvent::Close,
-        incident.id,
-        IncidentKind::Inconclusive,
-        incident.severity,
+        &incident,
         format!("Monitoring produced a conclusive sample. {reason}"),
         now,
         MonitorStatus::Healthy,
@@ -248,18 +237,17 @@ fn severity_for(status: MonitorStatus, monitor_severity: Severity) -> Severity {
 
 fn notice(
     event: NoticeEvent,
-    incident_id: String,
-    kind: IncidentKind,
-    severity: Severity,
+    incident: &OpenIncident,
     reason: String,
     occurred_at: i64,
     monitor_status: MonitorStatus,
 ) -> Notice {
     Notice {
         event,
-        incident_id,
-        kind,
-        severity,
+        incident_id: incident.id.clone(),
+        opened_at: incident.opened_at,
+        kind: incident.kind,
+        severity: incident.severity,
         reason,
         occurred_at,
         monitor_status,
@@ -469,7 +457,9 @@ mod tests {
             severity: Severity::Critical,
             kind: IncidentKind::Outage,
             event: NoticeEvent::Open,
-            state: "down",
+            check_kind: crate::domain::CheckKind::HttpJson,
+            opened_at: 1_700_000_000_000,
+            healthy_checks: 0,
             incident_id: "inc_00000000-0000-4000-8000-000000000001",
             occurred_at: 1_700_000_000_000,
             reason: "failed token=abc nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",

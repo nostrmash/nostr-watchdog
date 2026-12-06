@@ -2,13 +2,15 @@ use std::collections::HashMap;
 
 use futures_util::future::join_all;
 use uuid::Uuid;
-use watchdog_core::catalog::{project_by_id, telegram_chat, PROJECTS};
+use watchdog_core::catalog::{monitor_by_id, project_by_id, telegram_chat, PROJECTS};
 use watchdog_core::clock::Clock;
 use watchdog_core::domain::{
     AlertClass, AlertDraft, CheckResult, DeliveryState, Destination, MonitorDefinition, Notice,
     NoticeEvent, Severity,
 };
-use watchdog_core::format::{format_incident_message, format_telegram_notice, IncidentMessage};
+use watchdog_core::format::{
+    format_incident_message, format_telegram_fallback, format_telegram_incident, IncidentMessage,
+};
 use watchdog_core::settings::{
     fallback_required, logical_notification_key, queued_transport, route_for, Settings,
     TelegramMode, TransportAvailability,
@@ -795,7 +797,17 @@ async fn apply_probe<S: OperationalStore>(
     let alerts = next
         .notices
         .iter()
-        .flat_map(|notice| incident_alerts(settings, get, monitor, notice, check, now))
+        .flat_map(|notice| {
+            incident_alerts(
+                settings,
+                get,
+                monitor,
+                notice,
+                check,
+                next.memory.consecutive_successes,
+                now,
+            )
+        })
         .collect::<Vec<_>>();
     let outcome = store
         .commit_check(
@@ -818,6 +830,7 @@ fn incident_alerts(
     monitor: &MonitorDefinition,
     notice: &Notice,
     check: &CheckResult,
+    healthy_checks: i64,
     now: i64,
 ) -> Vec<AlertDraft> {
     let Some(project) = project_by_id(monitor.project_id) else {
@@ -833,7 +846,9 @@ fn incident_alerts(
         severity: notice.severity,
         kind: notice.kind,
         event: notice.event,
-        state: notice.monitor_status.as_str(),
+        check_kind: monitor.kind,
+        healthy_checks,
+        opened_at: notice.opened_at,
         incident_id: &notice.incident_id,
         occurred_at: notice.occurred_at,
         reason: &notice.reason,
@@ -874,18 +889,13 @@ fn incident_alerts(
         && !settings.emergency_disable_telegram
         && telegram_chat(&get("TELEGRAM_CHAT_IDS"), monitor.project_id).is_some()
     {
+        let compact = format_telegram_incident(project.display_name, monitor.display_name, notice);
         drafts.push(draft(
             monitor,
             notice,
             Destination::Telegram,
             &format!("{suffix}:telegram"),
-            &format_telegram_notice(
-                project.display_name,
-                monitor.display_name,
-                notice.severity,
-                notice.event,
-                &notice.incident_id,
-            ),
+            &compact,
         ));
     }
     let _ = marmot_blocker();
@@ -925,7 +935,8 @@ fn fallback_draft(
     row: &OutboxRow,
     _now: i64,
 ) -> Option<AlertDraft> {
-    if project_by_id(&row.project_id).is_none() || row.alert_class == "test" {
+    let project = project_by_id(&row.project_id)?;
+    if row.alert_class == "test" {
         return None;
     }
     let severity = Severity::parse(&row.severity)?;
@@ -937,29 +948,27 @@ fn fallback_draft(
     {
         return None;
     }
-    let event = match row.alert_class.as_str() {
-        "recovery" => watchdog_core::domain::NoticeEvent::Close,
-        "reminder" => watchdog_core::domain::NoticeEvent::Remind,
-        "escalation" => NoticeEvent::Escalate,
-        _ => watchdog_core::domain::NoticeEvent::Open,
-    };
+    let class = AlertClass::parse(&row.alert_class)?;
+    let display = monitor_by_id(&row.monitor_id)
+        .map(|m| m.display_name)
+        .unwrap_or(&row.monitor_id);
     Some(AlertDraft {
         id: format!("alt_{}", Uuid::new_v4()),
-        alert_class: AlertClass::parse(&row.alert_class).unwrap_or(AlertClass::Outage),
+        alert_class: class,
         incident_id: row.incident_id.clone(),
         monitor_id: row.monitor_id.clone(),
         project_id: row.project_id.clone(),
         dedupe_key: format!("fallback:{}", logical_notification_key(&row.dedupe_key)),
         destination: Destination::Telegram,
         severity,
-        text: format_telegram_notice(
-            project_by_id(&row.project_id)
-                .map(|project| project.display_name)
-                .unwrap_or(row.project_id.as_str()),
-            &row.monitor_id,
+        text: format_telegram_fallback(
+            project.display_name,
+            display,
+            class,
             severity,
-            event,
-            row.incident_id.as_deref().unwrap_or(&row.id),
+            row.incident_id.as_deref(),
+            &row.id,
+            &row.payload_text,
         ),
     })
 }

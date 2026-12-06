@@ -404,6 +404,7 @@ impl NoticeEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
+    pub opened_at: i64,
     pub event: NoticeEvent,
     pub incident_id: String,
     pub kind: IncidentKind,

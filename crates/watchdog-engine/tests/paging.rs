@@ -141,6 +141,7 @@ async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].alert_class, "escalation");
+    assert_eq!(rows[0].payload_text, format!("🔴 Escalated to critical · SmartFlowSocial worker loop\nSmartFlowSocial\nIncident · {}", warning.id));
     assert_eq!(
         rows[0].dedupe_key,
         format!("incident:{}:escalate:telegram", outage.id)
