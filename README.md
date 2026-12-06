@@ -98,7 +98,7 @@ The MDK helper and the compile probe are outside the workspace. The helper needs
 - [Security model](docs/security.md)
 - [Deployment](docs/deployment.md)
 - [WhiteNoise acceptance](docs/acceptance.md)
-- [Migration and rollback](docs/migration.md)
+- [Database migrations and rollback](docs/migration.md)
 - [Contributing](CONTRIBUTING.md)
 
 ## Release status

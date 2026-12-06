@@ -180,23 +180,13 @@ pnpm build:production
 pnpm deploy:production
 ```
 
-`wrangler.jsonc` and the TypeScript tree are retained for rollback reference and development. Their production environment belongs to the legacy deployment.
-
-### Consolidation cutover
-
-1. Record both deployed versions, both project conversation identities, the Durable Object namespace ID and the operational D1 binding and migration ledger. Verify backups and secure access to the existing `MARMOT_STORAGE_KEY`.
-2. Coordinate the deployment with Workers Builds. Supply the existing `MARMOT_STORAGE_KEY` in a protected Wrangler `--secrets-file` for the first combined deployment. The `marmot-consolidation-v1` migration transfers the namespace from `nostr-watchdog-marmot`. The deployment keeps the existing D1 binding and sender identities. Subsequent deployments inherit the key and retain the transfer tag.
-3. Check `/healthz`, `/readyz`, signed `/v1/status`, fresh scheduler and heartbeat data, the Durable Object namespace ID, token readiness, and the conversation identities for both projects. Verify that `/marmot` stays internal and that test alerts reach the existing WhiteNoise conversations. Retire the source Worker only after verifying the transfer and recovery procedure. [WhiteNoise procedure](acceptance.md#cloudflare)
-
-`wrangler.marmot-production.toml` describes the source Worker before the transfer. See [production rollback](migration.md#production-rollback) for recovery across this migration.
-
 ### Capacity and recovery
 
 Watch `authority.storageCapacity` in the authenticated project diagnostics, including sealed state size, publication journal, retired operations, and the largest history bucket. Watch pending operation age and collect CPU, wall time, exceptions, and Durable Object storage from the production account. Preserve the same namespace and storage key throughout code rollbacks and redeployments. [Rollback procedure](migration.md#production-rollback)
 
 ### Diagnose Marmot delivery
 
-Use the operator authorization helper in the conversation migration procedure.
+Use the operator authorization helper in the [WhiteNoise acceptance procedure](acceptance.md#cloudflare).
 `GET /v1/outbox/failed` lists terminal failures, and `GET /v1/outbox/<id>`
 shows the stored application and push evidence. When present, `transportFailure`
 contains the last observed stage, code, HTTP status, retry eligibility, and
@@ -240,17 +230,15 @@ MARMOT_SMARTFLOWSOCIAL_GROUP_NAME=SmartFlowSocial Alerts
 
 For NostrMash the override keys are `MARMOT_NOSTRMASH_CONVERSATION_MODE` and `MARMOT_NOSTRMASH_GROUP_NAME`. Both modes authorize one configured recipient account per project. `PROJECT_RECIPIENTS` still maps project IDs to a single public key, and `ADMIN_NPUB` remains the fallback when the map is absent. Multiple distinct recipient accounts are unsupported. The canonical roster can contain multiple MLS devices for either authorized account. Cloudflare founder discovery can select up to five eligible public device packages for the recipient.
 
-### Migrate the existing production conversations
+### Change an active conversation's mode
 
-Wait for the feature PR's six CI jobs and an isolated rehearsal before merging. Workers Builds deploys from `main`. Keep branch previews disabled and keep the existing sender keys, private Durable Object namespace, encryption key, and D1 binding during the rollout.
-
-After deployment, the authenticated `GET /v1/diagnostics/marmot?project=<id>` reports the desired and canonical active modes. For the existing `watchdog` groups, expect `configuredConversationMode: direct`, `activeConversationMode: group`, and `migrationRequired: true`. The current conversations continue to receive alerts. Keep scheduled Marmot sync enabled for both projects during the migration.
+Set the desired mode in your Worker configuration and deploy it. The authenticated `GET /v1/diagnostics/marmot?project=<id>` reports the configured mode, the active mode, and whether a conversation change is required. Keep scheduled Marmot sync enabled for the project throughout the change.
 
 Run the following definitions in an operator shell. Use a hidden prompt for the existing operational bearer token.
 
 ```bash
 read -r -s watchdog_operator_token
-watchdog_url=https://nostr-watchdog.birwix.workers.dev
+watchdog_url="https://<worker-name>.<your-subdomain>.workers.dev"
 watchdog_request() {
   printf 'Authorization: Bearer %s\n' "$watchdog_operator_token" |
     curl --fail-with-body --silent --show-error --header @- "$@"
@@ -261,14 +249,11 @@ watchdog_migrate() {
 }
 ```
 
-Run each stage for SmartFlowSocial first. Repeat it for NostrMash after acceptance.
+Run the stages for the project whose conversation mode you are changing. This example uses `smartflowsocial` and an operation ID chosen for this change.
 
 ```bash
 watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=smartflowsocial"
-watchdog_migrate smartflowsocial production-smartflowsocial-direct-v1 prepare
-
-watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=nostrmash"
-watchdog_migrate nostrmash production-nostrmash-direct-v1 prepare
+watchdog_migrate smartflowsocial smartflowsocial-direct-v1 prepare
 ```
 
 Keep the same operation ID when retrying after a network error or restart. Inspect diagnostics, accept the candidate in WhiteNoise, and leave the app open until `authority.pendingMigration.testReady` is true on Cloudflare. The candidate must complete synchronization after preparation and have an acknowledged Welcome, observed recipient participation, exactly the authorized member accounts, and an active recipient token. The app should show the sender's existing name and avatar. The previous conversation continues serving alerts during preparation.
@@ -276,17 +261,14 @@ Keep the same operation ID when retrying after a network error or restart. Inspe
 Lock the iPhone before the controlled test and record the displayed notification. On Cloudflare wait for the test response to show `messageState: relay_accepted` and `pushState: relay_accepted`. Retrying `test` uses the recorded alert identity.
 
 ```bash
-watchdog_migrate smartflowsocial production-smartflowsocial-direct-v1 test
-watchdog_migrate nostrmash production-nostrmash-direct-v1 test
+watchdog_migrate smartflowsocial smartflowsocial-direct-v1 test
 ```
 
 After observing the test in WhiteNoise and checking the recorded evidence, explicitly commit each route.
 
 ```bash
-watchdog_migrate smartflowsocial production-smartflowsocial-direct-v1 commit
-watchdog_migrate nostrmash production-nostrmash-direct-v1 commit
+watchdog_migrate smartflowsocial smartflowsocial-direct-v1 commit
 watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=smartflowsocial"
-watchdog_request "$watchdog_url/v1/diagnostics/marmot?project=nostrmash"
 ```
 
 A successful commit returns `migrationStatus: committed`. While it reports `source_operations_pending`, allow the old outbox to reconcile and retry the same commit. Keep historical operation identities and storage intact if an operation needs manual recovery. Confirm a fresh scheduled alert in each new conversation. The owner may archive the old chats in WhiteNoise after acceptance. [Phone acceptance](acceptance.md#cloudflare)
@@ -295,7 +277,7 @@ For native use the same endpoint on the local operational service. Check the `ta
 
 ### Rollback
 
-Before commit, use the same operation ID with `cancel` to abandon the candidate and keep the source active. Retry any unfinished test reconciliation before cancelling. After commit, set the desired mode back to the original mode. For the original Cloudflare production chats set each project's mode to `group` and its name to `watchdog`. Run `prepare`, `test`, and `commit` with a **new** operation ID. The retained matching conversation can be reused once current membership and token readiness are verified. Keep the old chat until the rollback window closes.
+Before commit, use the same operation ID with `cancel` to abandon the candidate and keep the source active. Retry any unfinished test reconciliation before cancelling. After commit, restore the previous mode and group name where applicable. Run `prepare`, `test`, and `commit` with a **new** operation ID. The retained matching conversation can be reused once current membership and token readiness are verified. Keep the old chat until the rollback window closes.
 
 A Worker version rollback alone leaves persistent routing and operation records at their current state. Preserve both bindings and use the explicit conversation procedure for routing rollback.
 
