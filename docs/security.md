@@ -32,4 +32,4 @@ The upstream MDK, binding, and SQLCipher notices are in `LICENSES/` and installe
 
 ## Cloudflare production
 
-`nostr-watchdog-marmot` has neither a public route nor a preview URL. The operational Worker accesses `MarmotSender` through a cross-script binding authenticated by `MARMOT_OPERATOR_TOKEN`. Keep the distinct 32-byte `MARMOT_STORAGE_KEY` in secure recovery custody and bind it only to the private Worker. See [deployment.md](deployment.md#cloudflare-production) for provisioning, backup, and rollback.
+The production Worker invokes `MarmotSender` through an internal Durable Object binding authenticated by `MARMOT_OPERATOR_TOKEN`. The cryptographic object receives `MARMOT_STORAGE_KEY` through its environment. The Worker disables global environment imports and omits the storage key from the bindings passed to HTTP and scheduled monitoring handlers. The monitoring and cryptographic modules now share one Cloudflare deployment and trust boundary. Keep the existing storage key in secure recovery custody. See [deployment.md](deployment.md#cloudflare-production) for cutover and recovery.

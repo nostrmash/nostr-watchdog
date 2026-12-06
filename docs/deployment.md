@@ -48,19 +48,18 @@ The shipped image supports Linux amd64. It runs as UID 10001 with `/data/watchdo
 
 ## Cloudflare production
 
-| Component                     | Production configuration                                                                               |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------ |
-| Public operational Worker     | `nostr-watchdog` at `https://nostr-watchdog.birwix.workers.dev`, managed by `wrangler.production.toml` |
-| Operational storage           | The existing `nostr-watchdog` D1 database through `DB`                                                 |
-| Scheduled jobs                | Checks and dispatch each minute, vendor updates each hour                                              |
-| Private cryptographic Worker  | `nostr-watchdog-marmot`, managed by `wrangler.marmot-production.toml`                                  |
-| Private cryptographic storage | The SQLite-backed `MarmotSender` Durable Object class created by migration `v1`                        |
+| Component             | Production configuration                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------ |
+| Worker                | `nostr-watchdog` at `https://nostr-watchdog.birwix.workers.dev`, managed by `wrangler.production.toml` |
+| Operational storage   | The existing `nostr-watchdog` D1 database through `DB`                                                 |
+| Scheduled jobs        | Checks and dispatch each minute, vendor updates each hour                                              |
+| Cryptographic storage | The existing SQLite-backed `MarmotSender` Durable Object namespace through `MARMOT_SENDER`             |
 
-The operational manifest binds `MARMOT_SENDER` to the private script by name. Leave both `workers.dev` and preview URLs disabled on the private Worker, with no route or domain. Both Workers use the Paid account CPU budget of 30 seconds. Preserve the production monitor and recipient variables already attached to the operational Worker. Set project routing flags on that Worker so they survive subsequent deployments. `MARMOT_BOOTSTRAP_RELAYS` configures initial Marmot key-package discovery without changing the existing NIP-17 `BOOTSTRAP_RELAYS`.
+The production entry point forwards HTTP and cron events to the monitoring module and exports the internal `MarmotSender` Durable Object. The Worker uses a CPU budget of 30 seconds. Preserve the production monitor and recipient variables already attached to `nostr-watchdog`. Set project routing flags on that Worker so they survive subsequent deployments. `MARMOT_BOOTSTRAP_RELAYS` configures initial Marmot key-package discovery independently of the NIP-17 `BOOTSTRAP_RELAYS`.
 
 ### Build and deploy
 
-Cloudflare Workers Builds watches `main`. Use `sh scripts/build-production-workers.sh --install-toolchain` as the build command and `npm run deploy:production` as the deploy command. The deploy command requires both built bundles, deploys the private Worker first, and records the Git commit on each Worker version. Leave branch previews disabled. GitHub Actions runs qualification on the integration branch and `main`.
+Cloudflare Workers Builds watches `main`. Use `sh scripts/build-production-workers.sh --install-toolchain` as the build command and `npm run deploy:production` as the deploy command. Wrangler packages the two compiled modules into one Worker and records the Git commit on the Worker version. Leave branch previews disabled. GitHub Actions runs qualification on the integration branch and `main`.
 
 For an explicitly authorized local deploy, install the pinned Rust toolchain and Wrangler dependencies, then use the same build and deploy scripts.
 
@@ -75,13 +74,13 @@ pnpm deploy:production
 
 `wrangler.jsonc` and the TypeScript tree are retained for rollback reference and development. Their production environment belongs to the legacy deployment.
 
-### First cutover and migrations
+### Consolidation cutover
 
-1. Record the active Worker version, deployment ID, routes, cron, settings, and D1 migration history. Export the production database to a protected location and verify a local restore. Retain the Time Travel bookmark alongside the export. Follow the compatibility and queue checks in [migration.md](migration.md).
-2. Provision `nostr-watchdog-marmot` using the private manifest and a protected JSON file supplied through Wrangler's `--secrets-file`. Generate a strong `MARMOT_OPERATOR_TOKEN` and an independent 32-byte hex `MARMOT_STORAGE_KEY` once. Save them in the production recovery secret store. Bind the same internal token to the operational Worker and bind the storage key exclusively to the private Worker. Subsequent deployments inherit the secrets.
-3. List the pending D1 migrations with `pnpm exec wrangler d1 migrations list DB --config wrangler.production.toml --remote`. Review the ledger and apply the expected pending files with `pnpm migrate:production`. The TypeScript cutover starts at `0005` and applies `0006` through `0012`. Apply any future schema changes before deploying a Worker that requires them.
-4. Deploy the Rust Worker pair. Verify `/healthz`, `/readyz`, signed `/v1/status`, D1 bindings, scheduler freshness, and existing heartbeat integrations. Confirm the private Worker has no public access.
-5. Onboard each project through the operational API with its existing sender and configured recipient, using a stable project-specific operation ID. Enable the project's Marmot route for scheduled synchronization and preserve working NIP-17 while acceptance is pending. Check Welcome acceptance, canonical member convergence, token readiness, and the last successful sync before relying on Marmot. Leave disabled destinations disabled. [WhiteNoise procedure](acceptance.md#cloudflare)
+1. Record both deployed versions, both project conversation identities, the Durable Object namespace ID and the operational D1 binding and migration ledger. Verify backups and secure access to the existing `MARMOT_STORAGE_KEY`.
+2. Coordinate the deployment with Workers Builds. Supply the existing `MARMOT_STORAGE_KEY` in a protected Wrangler `--secrets-file` for the first combined deployment. The `marmot-consolidation-v1` migration transfers the namespace from `nostr-watchdog-marmot`. The deployment keeps the existing D1 binding and sender identities. Subsequent deployments inherit the key and retain the transfer tag.
+3. Check `/healthz`, `/readyz`, signed `/v1/status`, fresh scheduler and heartbeat data, the Durable Object namespace ID, token readiness, and the conversation identities for both projects. Verify that `/marmot` stays internal and that test alerts reach the existing WhiteNoise conversations. Retire the source Worker only after verifying the transfer and recovery procedure. [WhiteNoise procedure](acceptance.md#cloudflare)
+
+`wrangler.marmot-production.toml` describes the source Worker before the transfer. See [production rollback](migration.md#production-rollback) for recovery across this migration.
 
 ### Capacity and recovery
 
