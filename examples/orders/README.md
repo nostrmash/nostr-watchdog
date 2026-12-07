@@ -7,10 +7,14 @@ This example starts the native watchdog and a small HTTP service. Its project, `
 From a checkout of the release, run the following in Bash with Docker Compose installed. Both containers run locally. The watchdog image supports Linux amd64.
 
 ```bash
+release_url=https://github.com/nostrmash/nostr-watchdog/releases/download/v0.3.0
+curl -fLO "$release_url/nostr-watchdog-linux-amd64.tar.gz" -O "$release_url/SHA256SUMS"
+shasum -a 256 -c SHA256SUMS
+docker load -i nostr-watchdog-linux-amd64.tar.gz
+
 cd examples/orders
 export WATCHDOG_IMAGE=ghcr.io/nostrmash/nostr-watchdog:0.3.0
 export OPERATOR_TOKEN="$(openssl rand -hex 32)"
-docker compose pull
 docker compose up -d --no-build
 export WATCHDOG_URL=http://127.0.0.1:8787
 orders_request() {
@@ -20,7 +24,7 @@ orders_request() {
 orders_request "$WATCHDOG_URL/v1/diagnostics/monitors"
 ```
 
-The [release](https://github.com/nostrmash/nostr-watchdog/releases/tag/v0.3.0) also provides a Docker archive and its SHA-256 checksum. After verifying the checksum, use `docker load -i nostr-watchdog-linux-amd64.tar.gz` to import the tagged image.
+The [release page](https://github.com/nostrmash/nostr-watchdog/releases/tag/v0.3.0) provides the public Docker archive and checksum. If you have registry access, you can also pull the same tag directly with `docker pull --platform linux/amd64 "$WATCHDOG_IMAGE"`.
 
 For a source build, unset `WATCHDOG_IMAGE` and use `docker compose up -d --build`. Within a minute the `orders-api` monitor should show `healthy`. The service returns `{"status":"ready"}` at `/ready`.
 
