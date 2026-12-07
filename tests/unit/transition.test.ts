@@ -52,6 +52,20 @@ describe("incident transitions", () => {
     expect(closed.memory.openIncident).toBeNull();
   });
 
+  it("escalates a warning on the second down sample only", () => {
+    const warning = step(step(emptyMemory(), "degraded", 1).memory, "degraded", 2);
+    const firstDown = step(warning.memory, "down", 3);
+    expect(firstDown.notices).toHaveLength(0);
+    const outage = step(firstDown.memory, "down", 4);
+    expect(outage.notice).toMatchObject({
+      event: "escalate",
+      severity: "critical",
+      kind: "outage",
+      incidentId: warning.notice?.incidentId,
+    });
+    expect(step(outage.memory, "down", 5).notices).toHaveLength(0);
+  });
+
   it("does not open while flapping below the threshold", () => {
     let memory = emptyMemory();
     for (const [status, now] of [
@@ -120,7 +134,9 @@ describe("incident transitions", () => {
       severity: "critical",
       kind: "outage",
       event: "open",
-      state: "down",
+      checkKind: "http_json",
+      healthyChecks: 0,
+      openedAt: 1_700_000_000_000,
       incidentId: "inc_00000000-0000-4000-8000-000000000001",
       occurredAt: 1_700_000_000_000,
       reason:

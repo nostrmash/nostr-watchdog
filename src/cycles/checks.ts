@@ -3,7 +3,7 @@ import { runBtcpayCheck } from "../checks/btcpay";
 import { evaluateHeartbeat } from "../checks/heartbeat";
 import { runHttpJsonCheck } from "../checks/http-json";
 import { misconfigured, networkFailure, unknownResult } from "../checks/result";
-import { formatIncidentMessage } from "../alerts/format";
+import { formatIncidentMessage, formatTelegramIncident } from "../alerts/format";
 import { PROJECTS } from "../config/projects";
 import { enabledMonitors } from "../config/monitors";
 import { loadSettings, type Settings } from "../config/settings";
@@ -99,6 +99,14 @@ async function probe(
   monitor: MonitorDefinition,
   deps: Dependencies,
 ): Promise<CheckResult> {
+  if (monitor.kind === "signed_heartbeat") {
+    return evaluateHeartbeat({
+      row: await readHeartbeat(env.DB, monitor.id),
+      now: deps.now(),
+      staleSeconds: settings.staleSeconds,
+      progressSeconds: settings.progressSeconds,
+    });
+  }
   try {
     if (monitor.kind === "http_json" && monitor.http) {
       const secretName = monitor.http.bearerSecret;
@@ -113,14 +121,6 @@ async function probe(
         timeoutMs: settings.timeoutMs,
         fetch: deps.fetch,
         bearerToken,
-      });
-    }
-    if (monitor.kind === "signed_heartbeat") {
-      return evaluateHeartbeat({
-        row: await readHeartbeat(env.DB, monitor.id),
-        now: deps.now(),
-        staleSeconds: settings.staleSeconds,
-        progressSeconds: settings.progressSeconds,
       });
     }
     if (monitor.kind === "alby_hub") {
@@ -179,6 +179,7 @@ async function applyProbe(
       settings,
       monitor,
       item,
+      next.memory.consecutiveSuccesses,
       check.observedVersion ?? loaded.memory.observedVersion,
       now,
     ),
@@ -200,6 +201,7 @@ function incidentAlerts(
   settings: Settings,
   monitor: MonitorDefinition,
   notice: Notice,
+  healthyChecks: number,
   observedVersion: string | null,
   now: number,
 ): AlertDraft[] {
@@ -210,7 +212,9 @@ function incidentAlerts(
     severity: notice.severity,
     kind: notice.kind,
     event: notice.event,
-    state: notice.monitorStatus,
+    checkKind: monitor.kind,
+    openedAt: notice.openedAt,
+    healthyChecks,
     incidentId: notice.incidentId,
     occurredAt: notice.occurredAt,
     reason: notice.reason,
@@ -221,15 +225,13 @@ function incidentAlerts(
     settings.reminderSeconds > 0 ? Math.floor(now / (settings.reminderSeconds * 1000)) : now;
   const suffix = notice.event === "remind" ? `remind:${bucket}` : notice.event;
   const drafts: AlertDraft[] = [draft(monitor, notice, "nostr", `${suffix}:nostr`, text)];
-  const criticalEvent =
-    notice.severity === "critical" &&
-    (notice.event === "open" || notice.event === "remind" || notice.event === "close");
   if (
-    criticalEvent &&
+    notice.severity === "critical" &&
     settings.telegramMode === "dual" &&
     telegramChat(readString(env, "TELEGRAM_CHAT_IDS"), monitor.projectId)
   ) {
-    drafts.push(draft(monitor, notice, "telegram", `${suffix}:telegram`, text));
+    const compact = formatTelegramIncident(project.displayName, monitor.displayName, notice);
+    drafts.push(draft(monitor, notice, "telegram", `${suffix}:telegram`, compact));
   }
   return drafts;
 }
@@ -243,8 +245,9 @@ function draft(
 ): AlertDraft {
   return {
     id: `alt_${crypto.randomUUID()}`,
-    alertClass:
-      notice.event === "close" ? "recovery" : notice.event === "remind" ? "reminder" : "outage",
+    alertClass: (
+      { open: "outage", escalate: "escalation", close: "recovery", remind: "reminder" } as const
+    )[notice.event],
     incidentId: notice.incidentId,
     monitorId: monitor.id,
     projectId: monitor.projectId,

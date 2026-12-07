@@ -16,6 +16,7 @@ export interface Settings {
   unknownThreshold: number;
   deliveryClaimMs: number;
   schedulerStaleSeconds: number;
+  transportHealthPendingSeconds: number;
   telegramMode: "dual" | "nostr_fallback";
   bootstrap: string[];
   githubApi: string;
@@ -44,6 +45,11 @@ export function loadSettings(env: Env): Settings {
     unknownThreshold: clamp(readInt(env, "UNKNOWN_THRESHOLD", 5), 2, 100),
     deliveryClaimMs: clamp(readInt(env, "DELIVERY_CLAIM_MS", 120_000), 30_000, 300_000),
     schedulerStaleSeconds: clamp(readInt(env, "SCHEDULER_STALE_SECONDS", 180), 90, 3600),
+    transportHealthPendingSeconds: clamp(
+      readInt(env, "TRANSPORT_HEALTH_PENDING_SECONDS", 600),
+      60,
+      3600,
+    ),
     telegramMode: mode === "nostr_fallback" ? "nostr_fallback" : "dual",
     bootstrap: readString(env, "BOOTSTRAP_RELAYS")
       .split(",")

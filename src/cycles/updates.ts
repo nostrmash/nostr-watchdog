@@ -1,4 +1,4 @@
-import { formatSecurityMessage, formatVersionMessage } from "../alerts/format";
+import { alertContext, formatSecurityMessage, formatVersionMessage } from "../alerts/format";
 import { telegramChat } from "../alerts/telegram";
 import { PROJECTS } from "../config/projects";
 import { enabledMonitors } from "../config/monitors";
@@ -351,7 +351,7 @@ async function recordVendorOutcome(env: Env, outcome: VendorCheckOutcome): Promi
         dedupeKey: `integrity:${monitor.id}:vendor:${previous?.succeededAt ?? 0}`,
         destination: "nostr",
         severity: "warning",
-        text: `${PROJECTS[monitor.projectId].displayName} ${monitor.displayName} security checks failed ${consecutiveFailures} times (${outcome.errorCode ?? "unavailable"}). Cached advisories were kept.`,
+        text: `⚠️ Advisory checks failing · ${monitor.displayName}\n${alertContext(PROJECTS[monitor.projectId].displayName, outcome.checkedAt)}\n${consecutiveFailures} checks failed (${outcome.errorCode ?? "unavailable"}). Cached advisories were kept. Check the upstream feed.`,
       },
       outcome.checkedAt,
     );
@@ -494,7 +494,7 @@ function securityAlerts(
   const text = formatSecurityMessage({
     projectName: PROJECTS[monitor.projectId].displayName,
     displayName: monitor.displayName,
-    severity,
+    reminder: alertClass === "reminder",
     installed,
     summary,
     url,

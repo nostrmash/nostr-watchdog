@@ -493,14 +493,7 @@ async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>)
     let response = dispatch(
         &state,
         ApiRequest::Ready {
-            marmot_supported: state
-                .vars
-                .get("MARMOT_SOCKET")
-                .is_some_and(|value| !value.is_empty())
-                || state
-                    .vars
-                    .get("MARMOT_ROOT")
-                    .is_some_and(|value| !value.is_empty()),
+            marmot_supported: marmot::socket_path(&state.vars).is_some(),
             startup_grace: startup_grace(),
         },
         None,
@@ -519,6 +512,7 @@ async fn status(
     let response = dispatch(
         &state,
         ApiRequest::Status {
+            marmot_supported: marmot::socket_path(&state.vars).is_some(),
             authorization: header(&headers, "authorization"),
         },
         None,

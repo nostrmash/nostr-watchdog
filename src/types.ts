@@ -10,7 +10,7 @@ export type ProjectId = string;
 export type Destination = "nostr" | "telegram";
 
 export type AlertClass =
-  "outage" | "recovery" | "reminder" | "update" | "security" | "integrity" | "test";
+  "outage" | "escalation" | "recovery" | "reminder" | "update" | "security" | "integrity" | "test";
 
 export type DeliveryState = "queued" | "relay_accepted" | "retrying" | "failed";
 
@@ -94,7 +94,8 @@ export interface MonitorMemory {
 }
 
 export interface Notice {
-  event: "open" | "close" | "remind";
+  openedAt: number;
+  event: "open" | "escalate" | "close" | "remind";
   incidentId: string;
   kind: IncidentKind;
   severity: Severity;

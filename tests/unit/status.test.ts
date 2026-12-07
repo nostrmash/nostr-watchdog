@@ -388,7 +388,15 @@ describe("operational status", () => {
       openIncidents: 4,
       openIncidentMonitorIds: ["sfs-alby-hub", "sfs-btcpay"],
       outbox: [{ state: "failed", count: 2 }],
-      outboxByMonitor: [{ monitorId: "sfs-alby-hub", state: "failed", count: 2 }],
+      outboxByMonitor: [
+        {
+          monitorId: "sfs-alby-hub",
+          state: "failed",
+          count: 2,
+          transportProject: null,
+          oldestCriticalPendingAt: null,
+        },
+      ],
       vendorChecks: [
         {
           monitorId: "sfs-alby-hub",

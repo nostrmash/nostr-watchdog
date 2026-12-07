@@ -14,6 +14,7 @@ use watchdog_core::domain::{
 use watchdog_core::status::{
     ErrorCount, HeartbeatView, OutboxCount, RunView, StateView, StatusSnapshot, VendorView,
 };
+use watchdog_store::incident_sql;
 use watchdog_store::{
     CommitOutcome, FailedAlert, HeartbeatStored, LoadedMemory, MarmotProjectRow, OperationalStore,
     OutboxRow, StoreError, UpstreamRow, VersionRow,
@@ -119,7 +120,7 @@ impl<'a> D1Store<'a> {
                    AND alert_class != 'transport_health'
                    AND COALESCE(last_error, '') NOT IN ('transport_disabled', 'transport_unavailable')
              ), pending AS (
-                SELECT destination, MIN(COALESCE(operation_started_at, created_at)) AS oldest, COUNT(*) AS count
+                SELECT destination, MIN(MIN(created_at, COALESCE(operation_started_at, created_at))) AS oldest, COUNT(*) AS count
                 FROM alert_outbox WHERE state IN ('queued', 'retrying') AND project_id = ?1
                   AND alert_class != 'transport_health' GROUP BY destination
              )
@@ -389,11 +390,7 @@ impl OperationalStore for D1Store<'_> {
         for item in notices {
             let statement = match item.event {
                 NoticeEvent::Open => self.prepare(
-                    "INSERT INTO incidents (id, monitor_id, project_id, status, kind, severity, opened_at, open_reason, reminder_count, updated_at)
-                     SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, 0, ?8 FROM monitor_state
-                     WHERE monitor_id = ?2 AND generation = ?9 AND commit_token = ?10 AND NOT EXISTS (
-                        SELECT 1 FROM incidents WHERE monitor_id = ?2 AND status = 'open' AND kind = ?4
-                     )",
+                    incident_sql::OPEN,
                     &[
                         text(&item.incident_id),
                         text(monitor_id),
@@ -407,11 +404,18 @@ impl OperationalStore for D1Store<'_> {
                         text(&commit_token),
                     ],
                 )?,
+                NoticeEvent::Escalate => self.prepare(
+                    incident_sql::ESCALATE,
+                    &[
+                        number(now),
+                        text(&item.incident_id),
+                        text(monitor_id),
+                        number(next_generation),
+                        text(&commit_token),
+                    ],
+                )?,
                 NoticeEvent::Close => self.prepare(
-                    "UPDATE incidents SET status = 'closed', closed_at = ?1, close_reason = ?2, updated_at = ?1
-                     WHERE id = ?3 AND status = 'open' AND EXISTS (
-                        SELECT 1 FROM monitor_state WHERE monitor_id = ?4 AND generation = ?5 AND commit_token = ?6
-                     )",
+                    incident_sql::CLOSE,
                     &[
                         number(now),
                         text(&item.reason),
@@ -422,14 +426,7 @@ impl OperationalStore for D1Store<'_> {
                     ],
                 )?,
                 NoticeEvent::Remind => self.prepare(
-                    "UPDATE incidents SET reminder_count = reminder_count + 1, last_reminder_at = ?1, updated_at = ?1
-                     WHERE id = ?2 AND status = 'open'
-                       AND decision_generation = ?3 AND reminder_count = ?4
-                       AND acked_at IS NULL
-                       AND (silenced_until IS NULL OR silenced_until <= ?1)
-                       AND EXISTS (
-                        SELECT 1 FROM monitor_state WHERE monitor_id = ?5 AND generation = ?6 AND commit_token = ?7
-                     )",
+                    incident_sql::REMIND,
                     &[
                         number(now),
                         text(&item.incident_id),
@@ -459,19 +456,7 @@ impl OperationalStore for D1Store<'_> {
                 None => (0, 0, 0, String::new()),
             };
             statements.push(self.prepare(
-                "INSERT OR IGNORE INTO alert_outbox (
-                    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-                    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
-                 )
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11
-                 FROM monitor_state WHERE monitor_id = ?4 AND generation = ?12 AND commit_token = ?13
-                   AND (
-                     ?14 = 0 OR EXISTS (
-                       SELECT 1 FROM incidents WHERE id = ?15 AND status = 'open'
-                         AND decision_generation = ?16 AND reminder_count = ?17
-                         AND last_reminder_at = ?10 AND acked_at IS NULL
-                     )
-                   )",
+                incident_sql::ENQUEUE,
                 &[
                     text(&alert.id),
                     text(alert.alert_class.as_str()),
@@ -483,7 +468,9 @@ impl OperationalStore for D1Store<'_> {
                     text(alert.severity.as_str()),
                     text(&alert.text),
                     number(now),
-                    text(watchdog_core::settings::logical_notification_key(&alert.dedupe_key)),
+                    text(watchdog_core::settings::logical_notification_key(
+                        &alert.dedupe_key,
+                    )),
                     number(next_generation),
                     text(&commit_token),
                     number(is_reminder),
@@ -1166,16 +1153,15 @@ impl OperationalStore for D1Store<'_> {
             })
             .collect();
         let outbox_by_monitor = self
-            .all(
-                "SELECT monitor_id, state, COUNT(*) AS n FROM alert_outbox GROUP BY monitor_id, state",
-                &[],
-            )
+            .all(watchdog_store::OUTBOX_STATUS_SQL, &[])
             .await?
             .into_iter()
             .map(|row| OutboxCount {
                 monitor_id: as_text(&row["monitor_id"]),
                 state: as_text(&row["state"]),
-                count: as_i64(&row["n"]),
+                count: as_i64(&row["count"]),
+                transport_project: row["transport_project"].as_str().map(str::to_string),
+                oldest_critical_pending_at: as_opt_i64(&row["oldest_critical_pending_at"]),
             })
             .collect();
         let open_incident_monitor_ids = self

@@ -5,6 +5,7 @@
 //! separate database.
 
 mod contract;
+pub mod incident_sql;
 mod model;
 mod schema;
 #[cfg(feature = "sqlite")]
@@ -17,8 +18,8 @@ pub use model::{
     UpstreamRow, VersionRow,
 };
 pub use schema::{
-    schema_status, MIGRATIONS, REQUIRED_COLUMNS, REQUIRED_INDEXES, SCHEMA_VERSION,
-    SETTLEMENT_PREDICATE,
+    schema_status, MIGRATIONS, OUTBOX_STATUS_SQL, REQUIRED_COLUMNS, REQUIRED_INDEXES,
+    SCHEMA_VERSION, SETTLEMENT_PREDICATE,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;

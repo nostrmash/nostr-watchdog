@@ -184,7 +184,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         }
         return exact_json(response);
     }
-    let request = match api_request(&mut req, &get("OPERATOR_TOKEN")).await {
+    let request = match api_request(&mut req, &get("OPERATOR_TOKEN"), marmot_supported).await {
         Some(request) => request,
         None => return Response::error("not_found", 404),
     };
@@ -1723,13 +1723,20 @@ fn operator_authorized(header: &Option<String>, operator: &str) -> bool {
     !operator.is_empty() && watchdog_core::crypto::secrets_equal(operator, token)
 }
 
-async fn api_request(req: &mut Request, operator: &str) -> Option<ApiRequest> {
+async fn api_request(
+    req: &mut Request,
+    operator: &str,
+    marmot_supported: bool,
+) -> Option<ApiRequest> {
     let path = req.path();
     let authorization = req.headers().get("authorization").ok().flatten();
     let header = |name: &str| req.headers().get(name).ok().flatten().unwrap_or_default();
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match (req.method(), parts.as_slice()) {
-        (Method::Get, ["v1", "status"]) => Some(ApiRequest::Status { authorization }),
+        (Method::Get, ["v1", "status"]) => Some(ApiRequest::Status {
+            authorization,
+            marmot_supported,
+        }),
         (Method::Get, ["v1", "outbox", "failed"]) => {
             Some(ApiRequest::FailedOutbox { authorization })
         }

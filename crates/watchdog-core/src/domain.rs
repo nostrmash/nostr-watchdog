@@ -121,6 +121,7 @@ impl Destination {
 #[serde(rename_all = "snake_case")]
 pub enum AlertClass {
     Outage,
+    Escalation,
     Recovery,
     Reminder,
     Update,
@@ -134,6 +135,7 @@ impl AlertClass {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Outage => "outage",
+            Self::Escalation => "escalation",
             Self::Recovery => "recovery",
             Self::Reminder => "reminder",
             Self::Update => "update",
@@ -147,6 +149,7 @@ impl AlertClass {
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "outage" => Self::Outage,
+            "escalation" => Self::Escalation,
             "recovery" => Self::Recovery,
             "reminder" => Self::Reminder,
             "update" => Self::Update,
@@ -383,6 +386,7 @@ impl MonitorMemory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeEvent {
     Open,
+    Escalate,
     Close,
     Remind,
 }
@@ -391,6 +395,7 @@ impl NoticeEvent {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::Escalate => "escalate",
             Self::Close => "close",
             Self::Remind => "remind",
         }
@@ -399,6 +404,7 @@ impl NoticeEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
+    pub opened_at: i64,
     pub event: NoticeEvent,
     pub incident_id: String,
     pub kind: IncidentKind,

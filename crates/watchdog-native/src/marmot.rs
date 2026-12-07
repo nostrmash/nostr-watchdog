@@ -238,7 +238,7 @@ pub async fn sync(vars: &HashMap<String, String>) -> Result<(), String> {
     }
 }
 
-fn socket_path(vars: &HashMap<String, String>) -> Option<PathBuf> {
+pub(super) fn socket_path(vars: &HashMap<String, String>) -> Option<PathBuf> {
     if let Some(path) = vars.get("MARMOT_SOCKET").filter(|path| !path.is_empty()) {
         return Some(PathBuf::from(path));
     }

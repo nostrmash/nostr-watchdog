@@ -172,6 +172,17 @@ export async function commitCheck(
           ),
       );
     }
+    if (item.event === "escalate") {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE incidents SET kind = 'outage', severity = 'critical', last_reminder_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'open' AND severity != 'critical'
+             AND EXISTS (SELECT 1 FROM monitor_state WHERE monitor_id = ? AND generation = ? AND status = 'down')`,
+          )
+          .bind(input.now, input.now, item.incidentId, input.monitorId, nextGeneration),
+      );
+    }
     if (item.event === "close") {
       statements.push(
         db
@@ -211,7 +222,11 @@ export async function commitCheck(
           state, payload_text, attempt_count, next_attempt_at, created_at, updated_at
         )
         SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?, ?, ?
-        FROM monitor_state WHERE monitor_id = ? AND generation = ?`,
+        FROM monitor_state WHERE monitor_id = ? AND generation = ?
+          AND (? != 'escalation' OR EXISTS (
+            SELECT 1 FROM incidents WHERE id = ? AND status = 'open' AND kind = 'outage'
+              AND severity = 'critical' AND last_reminder_at = ?
+          ))`,
         )
         .bind(
           alert.id,
@@ -228,6 +243,9 @@ export async function commitCheck(
           input.now,
           input.monitorId,
           nextGeneration,
+          alert.alertClass,
+          alert.incidentId,
+          input.now,
         ),
     );
   }
@@ -941,7 +959,13 @@ export interface OperationalSnapshot {
   heartbeats: Array<{ monitorId: string; receivedAt: number }>;
   vendorChecks?: VendorCheckRow[];
   openIncidentMonitorIds?: string[];
-  outboxByMonitor?: Array<{ monitorId: string; state: string; count: number }>;
+  outboxByMonitor?: Array<{
+    monitorId: string;
+    state: string;
+    count: number;
+    transportProject: string | null;
+    oldestCriticalPendingAt: number | null;
+  }>;
 }
 
 export async function operationalSnapshot(db: D1Database): Promise<OperationalSnapshot> {
@@ -954,9 +978,21 @@ export async function operationalSnapshot(db: D1Database): Promise<OperationalSn
       .all<{ monitor_id: string }>(),
     db
       .prepare(
-        "SELECT monitor_id, state, COUNT(*) AS count FROM alert_outbox GROUP BY monitor_id, state",
+        `SELECT monitor_id, state, COUNT(*) AS count,
+                CASE WHEN alert_class = 'transport_health' THEN project_id END AS transport_project,
+                MIN(CASE WHEN state IN ('queued', 'retrying') AND severity = 'critical'
+                              AND alert_class <> 'test'
+                         THEN MIN(created_at, COALESCE(operation_started_at, created_at)) END) AS oldest_critical_pending_at
+         FROM alert_outbox
+         GROUP BY monitor_id, state, transport_project`,
       )
-      .all<{ monitor_id: string; state: string; count: number }>(),
+      .all<{
+        monitor_id: string;
+        state: string;
+        count: number;
+        transport_project: string | null;
+        oldest_critical_pending_at: number | null;
+      }>(),
     db
       .prepare(
         `SELECT monitor_id, last_error AS error, COUNT(*) AS count FROM alert_outbox
@@ -1008,6 +1044,8 @@ export async function operationalSnapshot(db: D1Database): Promise<OperationalSn
     monitorId: row.monitor_id,
     state: row.state,
     count: row.count,
+    transportProject: row.transport_project,
+    oldestCriticalPendingAt: row.oldest_critical_pending_at,
   }));
   const outboxTotals = new Map<string, number>();
   for (const row of outboxByMonitor) {

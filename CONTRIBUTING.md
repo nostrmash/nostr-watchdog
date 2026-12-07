@@ -1,6 +1,6 @@
 # Contributing
 
-Work happens on a branch. Cloudflare Workers Builds deploys the Rust Worker pair from `main`. Use the local manifests when developing or testing.
+Work happens on a branch. Cloudflare Workers Builds deploys the Rust Worker and its Marmot Durable Object from `main`. Use the local manifests when developing or testing.
 
 ```bash
 cargo fmt --all -- --check

@@ -11,6 +11,19 @@ export default tseslint.config(
       "worker-configuration.d.ts",
     ],
   },
+  {
+    files: ["scripts/**/*.mjs", "tests/**/*.mjs", "crates/watchdog-marmot-worker/worker/*.mjs"],
+    languageOptions: {
+      globals: {
+        Buffer: "readonly",
+        URL: "readonly",
+        clearTimeout: "readonly",
+        console: "readonly",
+        process: "readonly",
+        setTimeout: "readonly",
+      },
+    },
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

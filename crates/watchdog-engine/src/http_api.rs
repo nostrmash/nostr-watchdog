@@ -8,7 +8,7 @@ use watchdog_core::crypto::{
 use watchdog_core::domain::{AlertClass, AlertDraft, Destination, Severity};
 use watchdog_core::format::format_test_message;
 use watchdog_core::heartbeat::parse_heartbeat;
-use watchdog_core::settings::Settings;
+use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::status::{derive_operational_status, DestinationFlags};
 use watchdog_notify::marmot_blocker;
 use watchdog_store::OperationalStore;
@@ -20,6 +20,7 @@ pub enum ApiRequest {
     Healthz,
     Status {
         authorization: Option<String>,
+        marmot_supported: bool,
     },
     Heartbeat {
         monitor_id: String,
@@ -107,8 +108,19 @@ pub async fn handle<S: OperationalStore, N: Notifier, C: Clock>(
                 "enabled": settings.enabled,
             }),
         ),
-        ApiRequest::Status { authorization } => {
-            status(store, settings, get, authorization.as_deref(), now).await
+        ApiRequest::Status {
+            authorization,
+            marmot_supported,
+        } => {
+            status(
+                store,
+                settings,
+                get,
+                authorization.as_deref(),
+                marmot_supported,
+                now,
+            )
+            .await
         }
         ApiRequest::Heartbeat {
             monitor_id,
@@ -215,6 +227,7 @@ async fn status<S: OperationalStore>(
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     authorization: Option<&str>,
+    marmot_supported: bool,
     now: i64,
 ) -> ApiResponse {
     if let Some(response) = authorize(get, authorization, true) {
@@ -224,18 +237,8 @@ async fn status<S: OperationalStore>(
         return json_response(503, json!({"error": "status_unavailable"}));
     };
     let enabled = watchdog_core::catalog::enabled_monitors(get);
-    let nostr_ready = destinations_ready(settings, get, &enabled);
-    let derived = derive_operational_status(
-        settings,
-        now,
-        &snapshot,
-        &enabled,
-        DestinationFlags {
-            nostr_ready,
-            telegram_configured: !get("TELEGRAM_BOT_TOKEN").is_empty()
-                && !get("TELEGRAM_CHAT_IDS").is_empty(),
-        },
-    );
+    let destinations = destination_flags(settings, get, &enabled, marmot_supported);
+    let derived = derive_operational_status(settings, now, &snapshot, &enabled, destinations);
     let mut response = json_response(derived.http_status, derived.body);
     let secret = get("STATUS_SIGNING_SECRET");
     if !secret.is_empty() {
@@ -514,31 +517,29 @@ async fn ready<S: OperationalStore>(
             .and_then(|run| run.success_at)
             .map(|finished| now.saturating_sub(finished))
     });
-    let (pending, recent) = store.count_delivery_pressure(now).await.unwrap_or((0, 0));
-    let marmot_requested = watchdog_core::catalog::PROJECTS
+    let Ok((pending, recent)) = store.count_delivery_pressure(now).await else {
+        return json_response(503, json!({"ready": false, "error": "outbox_unavailable"}));
+    };
+    let mut marmot_projects = watchdog_core::catalog::PROJECTS
         .iter()
-        .any(|project| watchdog_core::settings::marmot_enabled_for(settings, get, project.id));
-    let identity_ready = ["smartflowsocial", "nostrmash"].iter().any(|project| {
-        let Some(definition) = watchdog_core::catalog::project_by_id(project) else {
-            return false;
-        };
-        !get(definition.sender_secret).is_empty()
-            && watchdog_core::catalog::project_recipient(
-                &get("PROJECT_RECIPIENTS"),
-                &get("ADMIN_NPUB"),
-                project,
-            )
-            .is_some()
-    });
+        .filter(|project| watchdog_core::settings::marmot_enabled_for(settings, get, project.id))
+        .peekable();
+    let marmot_requested = marmot_projects.peek().is_some();
     let marmot_state = if !marmot_requested {
         "disabled"
     } else if !marmot_supported {
         "unavailable"
-    } else if !identity_ready {
+    } else if !marmot_projects.all(|project| valid_project_identity(project, get)) {
         "unconfigured"
     } else {
         "unknown"
     };
+    let destinations = destination_flags(
+        settings,
+        get,
+        &watchdog_core::catalog::enabled_monitors(get),
+        marmot_supported,
+    );
     let input = watchdog_core::readiness::ReadinessInput {
         database_ok: snapshot.is_some(),
         schema_ok: snapshot.is_some(),
@@ -546,14 +547,8 @@ async fn ready<S: OperationalStore>(
         monitors_enabled: settings.enabled,
         scheduler_age_ms: age,
         scheduler_stale_after_ms: settings.scheduler_stale_seconds * 1_000,
-        nip17_enabled: settings.nip17_enabled,
-        nip17_ready: !settings.bootstrap.is_empty()
-            && !settings.emergency_disable_nip17
-            && destinations_ready(
-                settings,
-                get,
-                &watchdog_core::catalog::enabled_monitors(get),
-            ),
+        nip17_enabled: settings.alerts_enabled && destinations.nip17_required,
+        nip17_ready: destinations.nostr_ready,
         telegram_enabled: !get("TELEGRAM_BOT_TOKEN").is_empty(),
         telegram_ready: !settings.emergency_disable_telegram,
         marmot_enabled: marmot_requested,
@@ -563,7 +558,7 @@ async fn ready<S: OperationalStore>(
         } else {
             "disabled"
         },
-        projects_ready: true,
+        projects_ready: !settings.alerts_enabled || destinations.missing_critical_routes.is_empty(),
         pending_recovery: pending,
         recent_retrying: recent,
         startup_grace,
@@ -741,7 +736,9 @@ async fn failed<S: OperationalStore>(
     if let Some(response) = authorize(get, authorization, false) {
         return response;
     }
-    let alerts = store.list_failed().await.unwrap_or_default();
+    let Ok(alerts) = store.list_failed().await else {
+        return json_response(503, json!({"error": "outbox_unavailable"}));
+    };
     json_response(
         200,
         json!({
@@ -830,34 +827,64 @@ async fn incident<S: OperationalStore>(
     )
 }
 
-fn destinations_ready(
+fn valid_project_identity(
+    project: &watchdog_core::ProjectDefinition,
+    get: &impl Fn(&str) -> String,
+) -> bool {
+    project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id)
+        .is_some_and(|recipient| watchdog_notify::recipient_pubkey(&recipient).is_ok())
+        && watchdog_notify::public_key_hex(&get(project.sender_secret)).is_ok()
+}
+
+fn destination_flags(
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     enabled: &[watchdog_core::MonitorDefinition],
-) -> bool {
-    if !settings.alerts_enabled {
-        return true;
-    }
-    if settings.bootstrap.is_empty() && settings.nip17_enabled {
-        return false;
-    }
-    let mut projects = Vec::new();
-    for monitor in enabled {
-        if !projects.contains(&monitor.project_id) {
-            projects.push(monitor.project_id);
-        }
-    }
-    for id in projects {
-        let Some(project) = project_by_id(id) else {
-            return false;
-        };
-        if get(project.sender_secret).is_empty()
-            || project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), id).is_none()
+    marmot_supported: bool,
+) -> DestinationFlags {
+    let bootstrap_ready = settings
+        .bootstrap
+        .iter()
+        .any(|url| watchdog_core::url_policy::assert_wss_url(url).is_ok());
+    let chat_ids = get("TELEGRAM_CHAT_IDS");
+    let telegram_enabled =
+        !settings.emergency_disable_telegram && !get("TELEGRAM_BOT_TOKEN").is_empty();
+    let mut flags = DestinationFlags::default();
+    let mut all_nip17_configured = true;
+    for project in watchdog_core::catalog::PROJECTS.iter() {
+        if !enabled
+            .iter()
+            .any(|monitor| monitor.project_id == project.id)
         {
-            return false;
+            continue;
+        }
+        let identity_ready = valid_project_identity(project, get);
+        let nip17 = !settings.emergency_disable_nip17 && bootstrap_ready && identity_ready;
+        let marmot = !settings.emergency_disable_marmot && marmot_supported && identity_ready;
+        let telegram = telegram_enabled
+            && watchdog_core::catalog::telegram_chat(&chat_ids, project.id).is_some();
+        let routes = [Severity::Info, Severity::Warning, Severity::Critical]
+            .map(|severity| route_for(settings, get, project.id, severity));
+        if !settings.emergency_disable_nip17 && routes.iter().any(|route| route.nip17) {
+            flags.nip17_required = true;
+            all_nip17_configured &= nip17;
+        }
+        flags.telegram_configured |= telegram && routes.iter().any(|route| route.telegram);
+        flags.marmot_configured |= marmot && routes.iter().any(|route| route.marmot);
+        let [_, _, critical] = &routes;
+        // In fallback mode an incident must enqueue a primary row to trigger Telegram.
+        let telegram_reachable = critical.telegram
+            && telegram
+            && (settings.telegram_mode == TelegramMode::Dual || critical.nip17 || critical.marmot);
+        if enabled.iter().any(|monitor| {
+            monitor.project_id == project.id && monitor.severity == Severity::Critical
+        }) && !(critical.nip17 && nip17 || critical.marmot && marmot || telegram_reachable)
+        {
+            flags.missing_critical_routes.push(project.id);
         }
     }
-    true
+    flags.nostr_ready = flags.nip17_required && all_nip17_configured;
+    flags
 }
 
 fn authorize(

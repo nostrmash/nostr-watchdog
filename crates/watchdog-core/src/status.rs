@@ -86,6 +86,8 @@ pub struct VendorView {
 #[derive(Clone, Debug)]
 pub struct OutboxCount {
     pub monitor_id: String,
+    pub transport_project: Option<String>,
+    pub oldest_critical_pending_at: Option<i64>,
     pub state: String,
     pub count: i64,
 }
@@ -97,10 +99,13 @@ pub struct ErrorCount {
     pub count: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DestinationFlags {
+    pub nip17_required: bool,
     pub nostr_ready: bool,
     pub telegram_configured: bool,
+    pub marmot_configured: bool,
+    pub missing_critical_routes: Vec<&'static str>,
 }
 
 pub struct DerivedStatus {
@@ -165,7 +170,13 @@ pub fn derive_operational_status(
     }
     let checks = run_of(snapshot, "checks");
     let updates = run_of(snapshot, "updates");
-    let (delivery_counts, inactive_dead) = delivery_counts(snapshot, &enabled_ids);
+    let enabled_projects = enabled.iter().map(|monitor| monitor.project_id).collect();
+    let (delivery_counts, inactive_dead, oldest_pending_at) =
+        delivery_counts(snapshot, &enabled_ids, &enabled_projects);
+    let critical_pending_age = oldest_pending_at.map(|at| now.saturating_sub(at).max(0));
+    let critical_pending_threshold = settings.transport_health_pending_seconds * 1000;
+    let critical_pending_overdue =
+        critical_pending_age.is_some_and(|age| age >= critical_pending_threshold);
     let pending = *delivery_counts.get("queued").unwrap_or(&0);
     let retrying = *delivery_counts.get("retrying").unwrap_or(&0);
     let dead_letters = *delivery_counts.get("failed").unwrap_or(&0);
@@ -219,6 +230,7 @@ pub fn derive_operational_status(
     let degraded = (scheduler_stale && !check_unhealthy)
         || scheduler_failed
         || repeated_delivery_failures
+        || (settings.alerts_enabled && critical_pending_overdue)
         || stale_monitor_results > 0
         || (update_overdue && !update_unhealthy)
         || update_failed
@@ -229,7 +241,9 @@ pub fn derive_operational_status(
         "disabled"
     } else if enabled.is_empty() {
         "not_configured"
-    } else if (settings.nip17_enabled && settings.alerts_enabled && !destinations.nostr_ready)
+    } else if (settings.alerts_enabled
+        && ((destinations.nip17_required && !destinations.nostr_ready)
+            || !destinations.missing_critical_routes.is_empty()))
         || counts["misconfigured"] > 0
     {
         "misconfigured"
@@ -292,11 +306,15 @@ pub fn derive_operational_status(
         "inactiveDeadLetters": inactive_dead,
         "heartbeats": { "stale": stale_heartbeats, "missing": missing_heartbeats },
         "delivery": {
+            "oldestCriticalPendingAgeMs": critical_pending_age,
+            "criticalPendingThresholdMs": critical_pending_threshold,
+            "criticalPendingOverdue": critical_pending_overdue,
             "destinationsConfigured": {
                 "nostr": destinations.nostr_ready,
                 "telegram": destinations.telegram_configured,
-                "marmot": settings.marmot_enabled,
+                "marmot": destinations.marmot_configured,
             },
+            "projectsWithoutCriticalRoute": destinations.missing_critical_routes,
             "recentErrors": errors,
         },
         "projects": PROJECTS.iter().map(|project| project.id).collect::<Vec<_>>(),
@@ -335,19 +353,28 @@ fn feed_overdue(stale: bool, checked_at: Option<i64>, failures: i64, now: i64) -
 fn delivery_counts(
     snapshot: &StatusSnapshot,
     enabled_ids: &std::collections::HashSet<&str>,
-) -> (std::collections::BTreeMap<String, i64>, i64) {
+    enabled_projects: &std::collections::HashSet<&str>,
+) -> (std::collections::BTreeMap<String, i64>, i64, Option<i64>) {
     let mut counts = std::collections::BTreeMap::new();
     let mut inactive = 0;
+    let mut oldest_pending_at: Option<i64> = None;
     for row in &snapshot.outbox_by_monitor {
-        if !enabled_ids.contains(row.monitor_id.as_str()) {
+        let active = match &row.transport_project {
+            Some(project) => enabled_projects.contains(project.as_str()),
+            None => enabled_ids.contains(row.monitor_id.as_str()),
+        };
+        if !active {
             if row.state == "failed" {
                 inactive += row.count;
             }
             continue;
         }
         *counts.entry(row.state.clone()).or_insert(0) += row.count;
+        if let Some(at) = row.oldest_critical_pending_at {
+            oldest_pending_at = Some(oldest_pending_at.unwrap_or(at).min(at));
+        }
     }
-    (counts, inactive)
+    (counts, inactive, oldest_pending_at)
 }
 
 fn incident_counts(
