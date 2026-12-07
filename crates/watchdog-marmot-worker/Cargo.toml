@@ -21,7 +21,7 @@ openmls = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c
 openmls_memory_storage = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2", features = ["extensions-draft"] }
 openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2", features = ["extensions-draft"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.10"
 thiserror = "2"
 transport-nostr-peeler = { git = "https://github.com/marmot-protocol/mdk", rev = "ca52a04718628f08ed76b777df9c444594074182" }

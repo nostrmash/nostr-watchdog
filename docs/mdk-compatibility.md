@@ -2,14 +2,14 @@
 
 Checked against the public repositories on 2026-11-26.
 
-| Component | What this branch uses |
-| --- | --- |
-| MDK git | `https://github.com/marmot-protocol/mdk` rev `ca52a04718628f08ed76b777df9c444594074182` |
-| Crate version at that rev | unpublished `0.20.0-dev` (`publish = false`). This is not crates.io `mdk-core` 0.8.0. |
-| OpenMLS | `https://github.com/openmls/openmls` rev `6100df3fb1d8c3eeab53e349fcbd621f98c44fe2`, via the MDK pin |
-| nostr | `https://github.com/nostrdevkit/nostr` rev `4904ffb85f60178375a1dda659a61793f36f03b8` (`nostr` 0.45.7) |
-| Linked into `nostr-watchdog` | `nostr`, for NIP-17. Not MDK. |
-| Linked into `watchdog-marmot` | `marmot-app` and its MDK crates, in a separate Cargo workspace. |
+| Component                     | What this branch uses                                                                                  |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------ |
+| MDK git                       | `https://github.com/marmot-protocol/mdk` rev `ca52a04718628f08ed76b777df9c444594074182`                |
+| Crate version at that rev     | unpublished `0.20.0-dev` (`publish = false`). This is not crates.io `mdk-core` 0.8.0.                  |
+| OpenMLS                       | `https://github.com/openmls/openmls` rev `6100df3fb1d8c3eeab53e349fcbd621f98c44fe2`, via the MDK pin   |
+| nostr                         | `https://github.com/nostrdevkit/nostr` rev `4904ffb85f60178375a1dda659a61793f36f03b8` (`nostr` 0.45.7) |
+| Linked into `nostr-watchdog`  | `nostr`, for NIP-17. Not MDK.                                                                          |
+| Linked into `watchdog-marmot` | `marmot-app` and its MDK crates, in a separate Cargo workspace.                                        |
 
 `mdk-core` 0.8.0 on crates.io is an older API. WhiteNoise current code follows the unpublished MDK tree. Nightly MarmotKit builds are deleted after about 30 days, so the git revision above is the pin, not a crates.io version.
 

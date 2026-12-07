@@ -1,3 +1,6 @@
+mod config;
+pub use config::configure;
+
 use serde_json::{json, Value};
 
 use crate::domain::{
@@ -10,6 +13,7 @@ const COMMON_FAILURE: i64 = 2;
 const COMMON_RECOVERY: i64 = 2;
 const COMMON_UNKNOWN: i64 = 5;
 
+/// Built-in definitions. Use `projects()` to read the active deployment catalog.
 pub static PROJECTS: &[ProjectDefinition] = &[
     ProjectDefinition {
         id: "smartflowsocial",
@@ -25,11 +29,22 @@ pub static PROJECTS: &[ProjectDefinition] = &[
     },
 ];
 
+pub fn projects() -> &'static [ProjectDefinition] {
+    config::projects().unwrap_or(PROJECTS)
+}
+
+pub fn uses_builtin_catalog() -> bool {
+    config::projects().is_none()
+}
+
 fn predicate(pointer: &'static str, equals: Value) -> JsonPredicate {
     JsonPredicate { pointer, equals }
 }
 
 pub fn monitors() -> Vec<MonitorDefinition> {
+    if let Some(monitors) = config::monitors() {
+        return monitors.to_vec();
+    }
     vec![
         http(
             "sfs-web",
@@ -295,7 +310,7 @@ fn http(
 }
 
 pub fn project_by_id(id: &str) -> Option<&'static ProjectDefinition> {
-    PROJECTS.iter().find(|project| project.id == id)
+    projects().iter().find(|project| project.id == id)
 }
 
 pub fn monitor_by_id(id: &str) -> Option<MonitorDefinition> {

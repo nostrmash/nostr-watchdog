@@ -30,6 +30,15 @@ pub fn verify_hmac_sha256(secret: &str, message: &str, signature_hex: &str) -> b
     mac.verify_slice(&expected).is_ok()
 }
 
+pub fn operator_authorized(header: &str, operator: &str) -> bool {
+    let token = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .unwrap_or("")
+        .trim();
+    !operator.is_empty() && secrets_equal(operator, token)
+}
+
 /// Compare two secrets without revealing which one was longer.
 /// Both values are hashed first, matching the previous Worker.
 pub fn secrets_equal(left: &str, right: &str) -> bool {

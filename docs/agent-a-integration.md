@@ -28,45 +28,45 @@ Newline-delimited JSON on the Unix socket. Requests that carry `nsec` must not b
 
 `send` response fields:
 
-| Field | Meaning |
-| --- | --- |
-| `ok` | The helper produced a record. A published message can still need reconciliation. |
-| `operation_id` | The alert id. |
-| `project` | Project id when one was supplied. |
-| `message_state` and `message_phase` | Canonical application-message state below. |
-| `message_event_id` | First MDK message id, or null. |
-| `message_ids` | MDK message ids. Empty when nothing was admitted. |
-| `push_state` and `push` | Canonical push state below. |
-| `push_event_id` | Always null. This MDK revision discards the gift-wrap id. |
-| `push_evidence` | Why `push` has that value. |
-| `push_error` | Null. A tracing warning is not attributed to this operation. |
-| `push_attempts` | Null. This revision has no push-attempt counter. Do not infer one. |
-| `published` | MDK `SendSummary.published`. |
-| `preserve_message` | The application message must not be described as unpublished. |
-| `settled` | This phase does not need another helper poll. |
-| `reconcile` | Same as `hold`. Poll again without encrypting again. |
-| `hold` | Retry later without encrypting again. |
-| `terminal` | Stop automatic retries for this phase. |
-| `retry_after_ms` | Relative delay in milliseconds. It is not an absolute timestamp. |
-| `operation_age_ms` | Age since the first observation of this operation. |
-| `message_attempts`, `unknown_attempts`, `token_wait_attempts`, `unobservable_attempts` | Authoritative cumulative counters for those phases. Unknown counters stay absent or null. |
-| `started_at_ms` | First observation of this operation. |
-| `status_detail` | `refused_new_members` or null. |
-| `account`, `group`, `payload_sha256` | Binding checked on every retry. |
-| `operation` | Nested view for Agent C. Its `disposition` is `settled` or `reconcile`. It does not replace the journal `disposition`. |
+| Field                                                                                  | Meaning                                                                                                                |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `ok`                                                                                   | The helper produced a record. A published message can still need reconciliation.                                       |
+| `operation_id`                                                                         | The alert id.                                                                                                          |
+| `project`                                                                              | Project id when one was supplied.                                                                                      |
+| `message_state` and `message_phase`                                                    | Canonical application-message state below.                                                                             |
+| `message_event_id`                                                                     | First MDK message id, or null.                                                                                         |
+| `message_ids`                                                                          | MDK message ids. Empty when nothing was admitted.                                                                      |
+| `push_state` and `push`                                                                | Canonical push state below.                                                                                            |
+| `push_event_id`                                                                        | Always null. This MDK revision discards the gift-wrap id.                                                              |
+| `push_evidence`                                                                        | Why `push` has that value.                                                                                             |
+| `push_error`                                                                           | Null. A tracing warning is not attributed to this operation.                                                           |
+| `push_attempts`                                                                        | Null. This revision has no push-attempt counter. Do not infer one.                                                     |
+| `published`                                                                            | MDK `SendSummary.published`.                                                                                           |
+| `preserve_message`                                                                     | The application message must not be described as unpublished.                                                          |
+| `settled`                                                                              | This phase does not need another helper poll.                                                                          |
+| `reconcile`                                                                            | Same as `hold`. Poll again without encrypting again.                                                                   |
+| `hold`                                                                                 | Retry later without encrypting again.                                                                                  |
+| `terminal`                                                                             | Stop automatic retries for this phase.                                                                                 |
+| `retry_after_ms`                                                                       | Relative delay in milliseconds. It is not an absolute timestamp.                                                       |
+| `operation_age_ms`                                                                     | Age since the first observation of this operation.                                                                     |
+| `message_attempts`, `unknown_attempts`, `token_wait_attempts`, `unobservable_attempts` | Authoritative cumulative counters for those phases. Unknown counters stay absent or null.                              |
+| `started_at_ms`                                                                        | First observation of this operation.                                                                                   |
+| `status_detail`                                                                        | `refused_new_members` or null.                                                                                         |
+| `account`, `group`, `payload_sha256`                                                   | Binding checked on every retry.                                                                                        |
+| `operation`                                                                            | Nested view for Agent C. Its `disposition` is `settled` or `reconcile`. It does not replace the journal `disposition`. |
 
 `operation` is the object Agent C should copy. `retryAtMs` and `retryAfterMs` are the same relative delay. Convert it with `now + retryAfterMs`. Do not treat either name as an absolute clock time. `startedAtMs` is frozen on the first observation. `updatedAtMs` is the time of this response.
 
-| `operation` field | Authoritative meaning |
-| --- | --- |
-| `messageSubmissions` | `1` after MDK has a local-send record (`relay_accepted`, `accepted_pending`, or `rejected`). Null while admission is still unknown. This is not `message_attempts`. |
-| `messagePublications` | Null. This revision does not count external publication attempts. |
-| `messageReconciles` | Cumulative `accepted_pending` observations, and only then. Null on other message states. |
-| `ambiguousReconciles` | Cumulative `completion_unknown` or `prepared` observations. Null on other message states. |
-| `tokenWaits` | Cumulative missing-token observations while push is `token_unavailable`. Null otherwise. |
-| `pushPublications` | Null. No correlated push attempt is visible. |
-| `pushReconciles` | Cumulative observations that settled push as `unobservable`. Null otherwise. |
-| `retryAfterMs` | Relative delay while `disposition` is `reconcile`. Null when `settled`. |
+| `operation` field     | Authoritative meaning                                                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `messageSubmissions`  | `1` after MDK has a local-send record (`relay_accepted`, `accepted_pending`, or `rejected`). Null while admission is still unknown. This is not `message_attempts`. |
+| `messagePublications` | Null. This revision does not count external publication attempts.                                                                                                   |
+| `messageReconciles`   | Cumulative `accepted_pending` observations, and only then. Null on other message states.                                                                            |
+| `ambiguousReconciles` | Cumulative `completion_unknown` or `prepared` observations. Null on other message states.                                                                           |
+| `tokenWaits`          | Cumulative missing-token observations while push is `token_unavailable`. Null otherwise.                                                                            |
+| `pushPublications`    | Null. No correlated push attempt is visible.                                                                                                                        |
+| `pushReconciles`      | Cumulative observations that settled push as `unobservable`. Null otherwise.                                                                                        |
+| `retryAfterMs`        | Relative delay while `disposition` is `reconcile`. Null when `settled`.                                                                                             |
 
 The older flat fields `message_attempts`, `unknown_attempts`, `token_wait_attempts`, and `unobservable_attempts` are the same raw counters `advance_phase` keeps. `message_attempts` counts pending-publication reconciliations. It is not a submission count. Leave a null nested field null in `auth_*`. Do not substitute zero.
 
@@ -314,15 +314,15 @@ A physical notification is unverified until the phone owner sees it. Relay accep
 
 ## Gates
 
-| Gate | Result |
-| --- | --- |
-| Journal checkpoint order and update regressions | verified |
-| Fail-closed ambiguous admission, including re-onboard and delayed visibility | verified |
-| Relay dial filter for private, loopback, link-local, and metadata targets | verified |
-| Atomic membership with kind-9 send | partial. The pre-send roster check remains, and the race after it is documented above. |
-| Nested operation contract and fixtures | verified on this branch. Agent C's parser at `84b2640` still reads the flat counters and has not been changed here. |
-| Locked builds, recovery tests, fixture exchange, public WhiteNoise exchange | verified |
-| Acceptance script prepare, start, onboard, status, restart, stop | verified |
-| Acceptance-script alert to a phone, and a locked-screen notification | untested. The generated recipient had no key package, so no alert was sent. |
+| Gate                                                                         | Result                                                                                                              |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| Journal checkpoint order and update regressions                              | verified                                                                                                            |
+| Fail-closed ambiguous admission, including re-onboard and delayed visibility | verified                                                                                                            |
+| Relay dial filter for private, loopback, link-local, and metadata targets    | verified                                                                                                            |
+| Atomic membership with kind-9 send                                           | partial. The pre-send roster check remains, and the race after it is documented above.                              |
+| Nested operation contract and fixtures                                       | verified on this branch. Agent C's parser at `84b2640` still reads the flat counters and has not been changed here. |
+| Locked builds, recovery tests, fixture exchange, public WhiteNoise exchange  | verified                                                                                                            |
+| Acceptance script prepare, start, onboard, status, restart, stop             | verified                                                                                                            |
+| Acceptance-script alert to a phone, and a locked-screen notification         | untested. The generated recipient had no key package, so no alert was sent.                                         |
 
 Handoff commit: the tip of `feat/rust-marmot-native` after this file is committed.

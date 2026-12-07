@@ -32,9 +32,7 @@ function matches(filter, event) {
   for (const [key, values] of Object.entries(filter)) {
     if (!key.startsWith("#") || !Array.isArray(values)) continue;
     const tag = key.slice(1);
-    const present = (event.tags || [])
-      .filter((item) => item[0] === tag)
-      .map((item) => item[1]);
+    const present = (event.tags || []).filter((item) => item[0] === tag).map((item) => item[1]);
     if (!values.some((value) => present.includes(value))) return false;
   }
   return true;
@@ -47,8 +45,7 @@ function matching(filters, event) {
 function limited(filters, found) {
   found.sort((left, right) => right.created_at - left.created_at);
   const limit = filters.reduce(
-    (bound, filter) =>
-      typeof filter.limit === "number" ? Math.min(bound, filter.limit) : bound,
+    (bound, filter) => (typeof filter.limit === "number" ? Math.min(bound, filter.limit) : bound),
     found.length,
   );
   return found.slice(0, limit);
@@ -73,8 +70,11 @@ sockets.on("connection", (socket) => {
     if (type === "EVENT" && rest[0] && typeof rest[0].id === "string") {
       const event = rest[0];
       attempts.set(event.id, (attempts.get(event.id) || 0) + 1);
-      if (interruptedRecipient && event.kind === 1059 &&
-          event.tags.some(([name, value]) => name === "p" && value === interruptedRecipient)) {
+      if (
+        interruptedRecipient &&
+        event.kind === 1059 &&
+        event.tags.some(([name, value]) => name === "p" && value === interruptedRecipient)
+      ) {
         socket.close(1011, "fixture interruption");
         return;
       }

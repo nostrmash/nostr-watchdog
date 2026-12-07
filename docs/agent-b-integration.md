@@ -12,23 +12,23 @@ One Durable Object per project sender. The object name is the project id.
 
 Isolated Wrangler config: `crates/watchdog-marmot-worker/worker/wrangler.toml`.
 
-| Setting | Value |
-| --- | --- |
-| Worker name | `marmot-sender-probe` |
-| Entrypoint | `build/worker/shim.mjs` |
-| Compatibility date | `2026-11-26` |
-| Binding | `MARMOT_SENDER` class `MarmotSender` |
-| Migration | tag `v1`, `new_sqlite_classes = ["MarmotSender"]` |
+| Setting                 | Value                                                        |
+| ----------------------- | ------------------------------------------------------------ |
+| Worker name             | `marmot-sender-probe`                                        |
+| Entrypoint              | `build/worker/shim.mjs`                                      |
+| Compatibility date      | `2026-11-26`                                                 |
+| Binding                 | `MARMOT_SENDER` class `MarmotSender`                         |
+| Migration               | tag `v1`, `new_sqlite_classes = ["MarmotSender"]`            |
 | `MARMOT_ALLOW_LOOPBACK` | `0` in the config. Set to `1` only for a local workerd test. |
 
 There is no route, no production account binding, and no public unauthenticated mutation route. `workers_dev` is false.
 
 Secrets, supplied locally by a gitignored `.dev.vars` and in production as Worker secrets:
 
-| Name | Rule |
-| --- | --- |
-| `MARMOT_STORAGE_KEY` | 32 bytes, hex, 64 characters. A missing or wrong-length key fails closed. The object does not substitute a zero key. |
-| `MARMOT_OPERATOR_TOKEN` | Bearer token for every mutation. Empty fails closed. |
+| Name                    | Rule                                                                                                                 |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `MARMOT_STORAGE_KEY`    | 32 bytes, hex, 64 characters. A missing or wrong-length key fails closed. The object does not substitute a zero key. |
+| `MARMOT_OPERATOR_TOKEN` | Bearer token for every mutation. Empty fails closed.                                                                 |
 
 The storage key is the ChaCha20-Poly1305 key for the account snapshot. Associated data binds the magic, format version, key version, project id, and account public key. A snapshot from another project or account does not decrypt. Key version 1 is the only accepted version. A new key version fails closed. Rotation is a new Durable Object and a new onboarding, not an online re-seal.
 
@@ -62,13 +62,13 @@ Requires a prior `onboard` with the recipient public key and the account relays.
 
 Schedule, owned by Agent C:
 
-| Operation | When |
-| --- | --- |
-| `onboard` | once per project object |
-| `establish` | until `welcomeAccepted` is true. Repeat the same conversation; do not mint a second group |
-| `sync` | every 30 seconds while any cursor is not caught up, otherwise every 2 minutes |
-| `maintain` | every 6 hours |
-| `deliver` / `reconcile` | per alert. Wait `retryAfterMs` while `disposition` is `reconcile` |
+| Operation               | When                                                                                      |
+| ----------------------- | ----------------------------------------------------------------------------------------- |
+| `onboard`               | once per project object                                                                   |
+| `establish`             | until `welcomeAccepted` is true. Repeat the same conversation; do not mint a second group |
+| `sync`                  | every 30 seconds while any cursor is not caught up, otherwise every 2 minutes             |
+| `maintain`              | every 6 hours                                                                             |
+| `deliver` / `reconcile` | per alert. Wait `retryAfterMs` while `disposition` is `reconcile`                         |
 
 ### deliver
 
@@ -129,16 +129,16 @@ Republishes the stored kind 30443 key package. A failed publication does not min
 
 Counters, present when the operation row exists:
 
-| Field | Advances when |
-| --- | --- |
-| `messageAttempts` | a new ciphertext is stored. Returning the stored ciphertext does not increment it |
-| `messagePublicationAttempts` | a network publication attempt is persisted, before the socket opens |
-| `messageReconcileAttempts` | a correlated message acceptance is recorded |
-| `unknownAttempts` | the message becomes `completion_unknown` |
-| `tokenWaitAttempts` | each token wait, including a repeated wait |
-| `pushPublicationAttempts` | a trigger network attempt is persisted, before the socket opens. Preparing a trigger does not increment it |
-| `unobservableAttempts` | a trigger outcome becomes `unobservable` |
-| `pushAttempts` | a trigger reaches `relay_accepted`, `rejected`, or `unobservable`. An acknowledgement of an already recorded attempt does not increment it |
+| Field                        | Advances when                                                                                                                              |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `messageAttempts`            | a new ciphertext is stored. Returning the stored ciphertext does not increment it                                                          |
+| `messagePublicationAttempts` | a network publication attempt is persisted, before the socket opens                                                                        |
+| `messageReconcileAttempts`   | a correlated message acceptance is recorded                                                                                                |
+| `unknownAttempts`            | the message becomes `completion_unknown`                                                                                                   |
+| `tokenWaitAttempts`          | each token wait, including a repeated wait                                                                                                 |
+| `pushPublicationAttempts`    | a trigger network attempt is persisted, before the socket opens. Preparing a trigger does not increment it                                 |
+| `unobservableAttempts`       | a trigger outcome becomes `unobservable`                                                                                                   |
+| `pushAttempts`               | a trigger reaches `relay_accepted`, `rejected`, or `unobservable`. An acknowledgement of an already recorded attempt does not increment it |
 
 `retryAfterMs`, `retryAtMs`, and `reconcileAfterMs` are the same value: 15000 while `disposition` is `reconcile`, and 0 when `disposition` is `settled`. `startedAtMs` is immutable. `updatedAtMs` is the latest persisted update. The response is rebuilt from that persisted row after publication. A status read is not a submission.
 
@@ -179,11 +179,13 @@ Response includes `bytesHex`, `protocolProfile: "current"`, `pubkey`, and the st
   "operationId": "create-1",
   "name": "watchdog",
   "relays": ["wss://relay.example.com"],
-  "members": [{
-    "bytesHex": "<key package bytes>",
-    "protocolProfile": "current",
-    "eventIdHex": "<64 hex chars>"
-  }]
+  "members": [
+    {
+      "bytesHex": "<key package bytes>",
+      "protocolProfile": "current",
+      "eventIdHex": "<64 hex chars>"
+    }
+  ]
 }
 ```
 
@@ -379,8 +381,14 @@ One accepted trigger and one terminal missing inbox:
   "pushRetryable": false,
   "retryAfterMs": 0,
   "targets": [
-    {"eventId": "trigger-a", "phase": "relay_accepted", "retryable": false},
-    {"eventId": "gap:server-b", "server": "server-b", "phase": "unobservable", "reason": "push_unobservable", "retryable": false}
+    { "eventId": "trigger-a", "phase": "relay_accepted", "retryable": false },
+    {
+      "eventId": "gap:server-b",
+      "server": "server-b",
+      "phase": "unobservable",
+      "reason": "push_unobservable",
+      "retryable": false
+    }
   ]
 }
 ```

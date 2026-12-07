@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use futures_util::future::join_all;
 use uuid::Uuid;
-use watchdog_core::catalog::{monitor_by_id, project_by_id, telegram_chat, PROJECTS};
+use watchdog_core::catalog::{monitor_by_id, project_by_id, telegram_chat};
 use watchdog_core::clock::Clock;
 use watchdog_core::domain::{
     AlertClass, AlertDraft, CheckResult, DeliveryState, Destination, MonitorDefinition, Notice,
@@ -899,7 +899,7 @@ fn incident_alerts(
         ));
     }
     let _ = marmot_blocker();
-    let _ = PROJECTS;
+
     drafts
 }
 

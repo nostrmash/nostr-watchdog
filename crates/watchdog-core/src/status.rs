@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use crate::catalog::{monitors, PROJECTS};
+use crate::catalog::{monitors, projects};
 use crate::domain::{CheckKind, MonitorStatus};
 use crate::settings::Settings;
 
@@ -317,7 +317,7 @@ pub fn derive_operational_status(
             "projectsWithoutCriticalRoute": destinations.missing_critical_routes,
             "recentErrors": errors,
         },
-        "projects": PROJECTS.iter().map(|project| project.id).collect::<Vec<_>>(),
+        "projects": projects().iter().map(|project| project.id).collect::<Vec<_>>(),
     });
     DerivedStatus {
         status,

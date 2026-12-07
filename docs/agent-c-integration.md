@@ -10,11 +10,11 @@ Agent A's helper and Agent B's Durable Object are not modified on this branch. T
 
 Legacy aliases, accepted only at the boundary:
 
-| Incoming | Canonical |
-| --- | --- |
-| `message_prepared` | `prepared` |
+| Incoming                                    | Canonical        |
+| ------------------------------------------- | ---------------- |
+| `message_prepared`                          | `prepared`       |
 | `message_accepted`, `accepted`, `published` | `relay_accepted` |
-| `failed` | `rejected` |
+| `failed`                                    | `rejected`       |
 
 `relay_accepted` stays `relay_accepted` when push fails, expires, or is unobservable. Human acknowledgement is `operator_ack_at` and incident `acked_at`. Neither is inferred from relay acceptance, and relay acceptance is not phone delivery.
 
@@ -43,16 +43,16 @@ Counters are copied from the transport for one operation id. They are not derive
 
 The columns added by migration `0010` (`message_attempts`, `message_reconcile_attempts`, `unknown_attempts`, `token_wait_attempts`, `push_publication_attempts`, `unobservable_attempts`) stay at their historical values. New writes do not increment them. The authoritative columns are nullable:
 
-| Column | Meaning |
-| --- | --- |
-| `auth_message_submissions` | Application-message submissions reported by the transport |
-| `auth_message_publications` | External message publication attempts |
-| `auth_message_reconciles` | Application-message reconciliation observations |
-| `auth_ambiguous_reconciles` | Ambiguous-outcome reconciliation observations |
-| `auth_token_waits` | Token waits |
-| `auth_push_publications` | Push publication attempts |
-| `auth_push_reconciles` | Push reconciliation observations |
-| `attempt_count` | Scheduler attempts. It does not increase on a reconciliation |
+| Column                      | Meaning                                                      |
+| --------------------------- | ------------------------------------------------------------ |
+| `auth_message_submissions`  | Application-message submissions reported by the transport    |
+| `auth_message_publications` | External message publication attempts                        |
+| `auth_message_reconciles`   | Application-message reconciliation observations              |
+| `auth_ambiguous_reconciles` | Ambiguous-outcome reconciliation observations                |
+| `auth_token_waits`          | Token waits                                                  |
+| `auth_push_publications`    | Push publication attempts                                    |
+| `auth_push_reconciles`      | Push reconciliation observations                             |
+| `attempt_count`             | Scheduler attempts. It does not increase on a reconciliation |
 
 When the transport sends a count, the store keeps the greater value for that operation. A smaller later value does not move the counter backward. `watchdog_core::delivery::interpret` is the only state parser the engine uses. SQLite and D1 store a canonical name or leave the previous state. An unknown name is `unknown_transport_state` and stays in reconciliation. It is not stored as `rejected`.
 

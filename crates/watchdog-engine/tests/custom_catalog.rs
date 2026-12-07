@@ -1,0 +1,150 @@
+use serde_json::{json, Value};
+use watchdog_core::{catalog, clock::ManualClock, settings::load_settings};
+use watchdog_engine::{
+    handle, run_check_cycle, ApiRequest, DeliveryOutcome, HttpClient, Notifier, ProbeRequest,
+    ProbeResponse,
+};
+use watchdog_store::{OutboxRow, SqliteStore};
+
+const EXAMPLE: &str = include_str!("../../../examples/orders/catalog.json");
+
+struct Fixture(bool);
+
+impl HttpClient for Fixture {
+    async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+        assert_eq!(request.url, "https://orders.example/ready");
+        Ok(ProbeResponse {
+            status: 200,
+            headers: Default::default(),
+            body: json!({"status": if self.0 { "ready" } else { "down" }})
+                .to_string()
+                .into_bytes(),
+            too_large: false,
+        })
+    }
+}
+
+impl Notifier for Fixture {
+    async fn deliver_nostr(&self, _: &OutboxRow, _: &str) -> DeliveryOutcome {
+        unreachable!()
+    }
+    async fn deliver_marmot(&self, _: &OutboxRow, _: &str) -> DeliveryOutcome {
+        unreachable!()
+    }
+    async fn deliver_telegram(&self, _: &OutboxRow) -> DeliveryOutcome {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
+    // Invalid catalogs fail closed and never replace the active catalog.
+    for bad in [
+        "",
+        &EXAMPLE.replace(
+            "\"urlVar\"",
+            "\"bearerSecret\":\"OPERATOR_TOKEN\",\"urlVar\"",
+        ),
+        "{}",
+        &EXAMPLE.replace("orders-worker", "orders-api"),
+        &EXAMPLE.replace("\"project\": \"orders\"", "\"project\": \"missing\""),
+        &EXAMPLE.replace("\"enableVar\"", "\"enableTypo\""),
+    ] {
+        assert!(catalog::configure(Some(bad)).is_err());
+    }
+    catalog::configure(Some(EXAMPLE)).unwrap();
+    catalog::configure(Some(EXAMPLE)).unwrap();
+    assert!(catalog::configure(None).is_err());
+    assert_eq!(catalog::projects().len(), 1);
+    assert!(!catalog::known_project("smartflowsocial"));
+
+    let store = SqliteStore::memory().unwrap();
+    let get = |key: &str| {
+        match key {
+            "ENABLE_ORDERS_API" | "ENABLE_MARMOT" => "true",
+            "ENABLE_NIP17" | "ALERTS_ENABLED" => "false",
+            "ORDERS_READY_URL" => "https://orders.example/ready",
+            "HEARTBEAT_KEYS" => r#"{"orders-worker":"public-heartbeat-test-vector-key-0001"}"#,
+            _ => "",
+        }
+        .to_owned()
+    };
+    let settings = load_settings(get);
+    let at = 1_780_000_000_000;
+    let ts = (at / 1000i64).to_string();
+    let nonce = "catalog-test-nonce-01";
+    let body = br#"{"idle":true}"#;
+    let canonical = watchdog_core::crypto::canonical_heartbeat(
+        &ts,
+        nonce,
+        "POST",
+        "/v1/heartbeats/orders-worker",
+        body,
+    );
+    let signature =
+        watchdog_core::crypto::hmac_sha256_hex("public-heartbeat-test-vector-key-0001", &canonical);
+    let result = handle(
+        &store,
+        &settings,
+        &get,
+        &Fixture(true),
+        ApiRequest::Heartbeat {
+            monitor_id: "orders-worker".into(),
+            content_type: "application/json".into(),
+            timestamp: ts,
+            nonce: nonce.into(),
+            signature,
+            body: body.to_vec(),
+        },
+        at,
+        &ManualClock::new(at),
+    )
+    .await;
+    assert_eq!(result.status, 200, "{}", result.body);
+
+    for (i, ready) in [true, false, false, true, true].into_iter().enumerate() {
+        let now = at + i as i64 * 61_000;
+        run_check_cycle(
+            &store,
+            &settings,
+            &get,
+            &Fixture(ready),
+            &Fixture(ready),
+            now,
+            &ManualClock::new(now),
+            now + 30_000,
+        )
+        .await
+        .unwrap();
+    }
+    let rows = store
+        .claim_outbox(
+            at + 305_000,
+            at + 365_000,
+            Some("marmot"),
+            10,
+            "delivery",
+            0,
+            "test",
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r.alert_class == "outage"));
+    assert!(rows.iter().any(|r| r.alert_class == "recovery"));
+    assert!(rows[0].incident_id.is_some());
+    assert_eq!(rows[0].incident_id, rows[1].incident_id);
+    assert!(rows.iter().all(|r| r.project_id == "orders"
+        && r.monitor_id == "orders-api"
+        && r.payload_text.contains("Orders API readiness")));
+    let observations = store.monitor_observations().unwrap();
+    let view = watchdog_engine::monitor_diagnostics(&settings, &get, &observations);
+    assert_eq!(view["monitors"][0]["status"], "healthy");
+    assert_eq!(
+        view["monitors"][1]["heartbeat"]["receivedAt"],
+        Value::from(at)
+    );
+    assert_eq!(
+        store.transport_evidence().unwrap()["projects"][0]["projectId"],
+        "orders"
+    );
+}

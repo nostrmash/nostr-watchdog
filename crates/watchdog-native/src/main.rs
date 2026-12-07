@@ -185,6 +185,8 @@ async fn main() {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/status", get(status))
+        .route("/v1/status/transports", get(transport_evidence))
+        .route("/v1/diagnostics/monitors", get(monitor_diagnostics))
         .route("/v1/heartbeats/{monitor_id}", post(heartbeat))
         .route("/v1/diagnostics/test-alert", post(test_alert))
         .route("/v1/diagnostics/marmot", get(marmot))
@@ -405,7 +407,7 @@ async fn push_loop(
 async fn sync_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBool>) {
     let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
     let settings = load_settings(&get);
-    if !watchdog_core::catalog::PROJECTS
+    if !watchdog_core::catalog::projects()
         .iter()
         .any(|project| watchdog_core::settings::marmot_enabled_for(&settings, &get, project.id))
     {
@@ -503,6 +505,62 @@ async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>)
         StatusCode::from_u16(response.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
         Json(response.body),
     )
+}
+
+fn operator_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    let authorization = header(headers, "authorization").unwrap_or_default();
+    let operator = state
+        .vars
+        .get("OPERATOR_TOKEN")
+        .map(String::as_str)
+        .unwrap_or("");
+    watchdog_core::crypto::operator_authorized(&authorization, operator)
+}
+
+async fn monitor_diagnostics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !operator_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        );
+    }
+    let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+    match state.store.monitor_observations() {
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(watchdog_engine::monitor_diagnostics(
+                &load_settings(&get),
+                &get,
+                &rows,
+            )),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"monitor_status_unavailable"})),
+        ),
+    }
+}
+
+async fn transport_evidence(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !operator_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        );
+    }
+    match state.store.transport_evidence() {
+        Ok(view) => (StatusCode::OK, Json(view)),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"transport_status_unavailable"})),
+        ),
+    }
 }
 
 async fn status(
@@ -640,18 +698,7 @@ async fn onboard(
 ) -> (StatusCode, Json<Value>) {
     if let Ok(request) = serde_json::from_slice::<Value>(&body) {
         if let Some(action) = request.get("migration") {
-            let authorization = header(&headers, "authorization").unwrap_or_default();
-            let token = authorization
-                .strip_prefix("Bearer ")
-                .or_else(|| authorization.strip_prefix("bearer "))
-                .unwrap_or_default()
-                .trim();
-            let operator = state
-                .vars
-                .get("OPERATOR_TOKEN")
-                .map(String::as_str)
-                .unwrap_or_default();
-            if operator.is_empty() || !watchdog_core::crypto::secrets_equal(operator, token) {
+            if !operator_authorized(&state, &headers) {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({"error": "unauthorized"})),
@@ -914,6 +961,17 @@ fn load_vars() -> Result<HashMap<String, String>, String> {
     for (key, value) in std::env::vars() {
         vars.insert(key, value);
     }
+    let raw = match (
+        vars.get("WATCHDOG_CATALOG_FILE"),
+        vars.get("WATCHDOG_CATALOG"),
+    ) {
+        (Some(_), Some(_)) => return Err("choose WATCHDOG_CATALOG or WATCHDOG_CATALOG_FILE".into()),
+        (Some(path), None) => {
+            Some(std::fs::read_to_string(path).map_err(|e| format!("cannot read catalog: {e}"))?)
+        }
+        (None, raw) => raw.cloned(),
+    };
+    watchdog_core::catalog::configure(raw.as_deref())?;
     Ok(vars)
 }
 

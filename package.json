@@ -1,6 +1,6 @@
 {
   "name": "nostr-watchdog",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Local development and deployment tools for the Rust Nostr Watchdog.",
   "license": "Unlicense",
@@ -27,7 +27,7 @@
     "dev": "pnpm migrate:local && wrangler dev --local",
     "start": "pnpm dev",
     "test": "cargo test --locked --workspace --exclude watchdog-worker && pnpm test:tools",
-    "test:tools": "node --test tests/heartbeat-client.mjs tests/score-whitenoise.mjs",
+    "test:tools": "node --test tests/heartbeat-client.mjs tests/operator.mjs tests/score-whitenoise.mjs",
     "test:integration": "sh tests/runtime/worker-scheduled.sh",
     "lint": "eslint .",
     "lint:fix": "eslint --fix .",

@@ -1675,26 +1675,33 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
     let relay = start_relay(&worker_dir);
     let _relay_guard = KillProcess(relay.child.id());
 
+    let mut catalog: Value = serde_json::from_str(include_str!("../../../../examples/orders/catalog.json")).unwrap();
+    // This two-recipient fixture has its own readiness contract and a second sender.
+    catalog["monitors"][0]["http"]["path"] = json!("/healthcheck");
+    catalog["monitors"][0]["http"]["predicates"][0]["equals"] = json!("ok");
+    catalog["projects"].as_array_mut().unwrap().push(json!({
+        "id": "nostrmash", "name": "NostrMash", "senderSecret": "NOSTRMASH_BOT_NSEC",
+    }));
     let original = fs::read_to_string(root.join("wrangler.rust-local.toml")).unwrap();
     let config = original
-        .replace("ENVIRONMENT = \"development\"", "ENVIRONMENT = \"test\"")
+        .replace("ENVIRONMENT = \"development\"", &format!("ENVIRONMENT = \"test\"\nWATCHDOG_CATALOG = '{catalog}'"))
         .replace("crates/watchdog-worker/build/worker/shim.mjs", root.join("crates/watchdog-worker/production.mjs").to_str().unwrap())
         .replace("compatibility_date = \"2026-11-22\"", "compatibility_date = \"2026-11-22\"\ncompatibility_flags = [\"nodejs_compat\", \"disallow_importable_env\"]")
         .replace("script_name = \"nostr-watchdog-marmot-local\"", "\n[[migrations]]\ntag = \"test-v1\"\nnew_sqlite_classes = [\"MarmotSender\"]")
         .replace("migrations_dir = \"migrations\"", &format!("migrations_dir = \"{}\"", root.join("migrations").display()))
         .replace("ALERTS_ENABLED = \"false\"", "ALERTS_ENABLED = \"true\"")
         .replace("ENABLE_MARMOT = \"false\"", &format!(
-            "ENABLE_MARMOT = \"true\"\nENABLE_SFS_WEB = \"true\"\nPRIVATE_NETWORK_PROFILE = \"true\"\nSFS_WEB_READY_URL = \"{}/healthcheck\"\nCHECK_TIMEOUT_MS = \"5000\"\nMARMOT_ALLOW_LOOPBACK = \"1\"\nMARMOT_BOOTSTRAP_RELAYS = \"{}\"",
+            "ENABLE_MARMOT = \"true\"\nENABLE_ORDERS_API = \"true\"\nPRIVATE_NETWORK_PROFILE = \"true\"\nORDERS_READY_URL = \"{}/healthcheck\"\nCHECK_TIMEOUT_MS = \"5000\"\nMARMOT_ALLOW_LOOPBACK = \"1\"\nMARMOT_BOOTSTRAP_RELAYS = \"{}\"",
             relay.http, relay.url,
         ));
     fs::write(operational.as_path(), config).unwrap();
     let recipients = json!({
-        "smartflowsocial": recipient.keys().public_key().to_bech32().unwrap(),
+        "orders": recipient.keys().public_key().to_bech32().unwrap(),
         "nostrmash": other_recipient.public_key_hex(),
     });
     let storage_key = Keys::generate().secret_key().to_secret_hex();
     fs::write(scratch.0.join(".dev.vars"), format!(
-        "OPERATOR_TOKEN={TOKEN}\nMARMOT_OPERATOR_TOKEN={TOKEN}\nMARMOT_STORAGE_KEY={storage_key}\nSFS_BOT_NSEC={}\nNOSTRMASH_BOT_NSEC={}\nPROJECT_RECIPIENTS='{}'\nTELEGRAM_CRITICAL_MODE=nostr_fallback\nTELEGRAM_BOT_TOKEN=local-fixture\nTELEGRAM_CHAT_IDS='{{\"smartflowsocial\":\"1\"}}'\nWATCHDOG_TEST_TELEGRAM_ENDPOINT={}/telegram\n",
+        "OPERATOR_TOKEN={TOKEN}\nMARMOT_OPERATOR_TOKEN={TOKEN}\nMARMOT_STORAGE_KEY={storage_key}\nORDERS_BOT_NSEC={}\nNOSTRMASH_BOT_NSEC={}\nPROJECT_RECIPIENTS='{}'\nTELEGRAM_CRITICAL_MODE=nostr_fallback\nTELEGRAM_BOT_TOKEN=local-fixture\nTELEGRAM_CHAT_IDS='{{\"orders\":\"1\"}}'\nWATCHDOG_TEST_TELEGRAM_ENDPOINT={}/telegram\n",
         sender.secret_key().to_bech32().unwrap(), other_sender.secret_key().to_secret_hex(), recipients, relay.http,
     )).unwrap();
 
@@ -1746,7 +1753,7 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
         "bad_request"
     );
     let direct = worker_request(
-        &format!("{worker_url}/marmot?sender=smartflowsocial"),
+        &format!("{worker_url}/marmot?sender=orders"),
         Some(&json!({"action": "diagnostics"})),
     );
     assert!(!direct.status.success());
@@ -1754,7 +1761,7 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
         direct.stdout, b"not_found",
         "direct Marmot requests stay private"
     );
-    let diagnostics_url = format!("{worker_url}/v1/diagnostics/marmot?project=smartflowsocial");
+    let diagnostics_url = format!("{worker_url}/v1/diagnostics/marmot?project=orders");
     let uninitialized = worker_json(&diagnostics_url, None);
     assert_eq!(uninitialized["authority"]["failure"]["code"], "account_uninitialized");
     assert_eq!(uninitialized["authority"]["failure"]["stage"], "open_account");
@@ -1765,8 +1772,8 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
         assert_eq!(reply["engineStatus"], "account_initialized", "{reply}");
         reply
     };
-    let sfs = onboard("smartflowsocial", "onboard-sfs");
-    assert_eq!(sfs["accountPrefix"], &sender.public_key().to_hex()[..8]);
+    let orders = onboard("orders", "onboard-orders");
+    assert_eq!(orders["accountPrefix"], &sender.public_key().to_hex()[..8]);
     let nm = onboard("nostrmash", "onboard-nm");
     assert_eq!(
         nm["accountPrefix"],
@@ -1902,7 +1909,7 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
     // Advance the persisted synchronization interval without waiting a minute.
     query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
     tick();
-    for project in ["smartflowsocial", "nostrmash"] {
+    for project in ["orders", "nostrmash"] {
         let diagnostics = worker_json(
             &format!("{worker_url}/v1/diagnostics/marmot?project={project}"),
             None,
@@ -1918,7 +1925,7 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
         assert_eq!(diagnostics["authority"]["activeConversationMode"], "direct");
         assert_eq!(diagnostics["authority"]["configuredConversationMode"], "direct");
         assert_eq!(diagnostics["authority"]["recipientAccounts"], 1);
-        assert_eq!(diagnostics["authority"]["recipientDevices"], if project == "smartflowsocial" { 2 } else { 1 });
+        assert_eq!(diagnostics["authority"]["recipientDevices"], if project == "orders" { 2 } else { 1 });
         let capacity = &diagnostics["authority"]["storageCapacity"];
         assert!(capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap() > 0);
         assert_eq!(capacity["groups"]["used"], 1);
@@ -1930,7 +1937,7 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
         "SELECT a.id, a.payload_text, a.message_state, a.push_state, a.message_event_id, a.push_event_id,
                 a.auth_message_submissions AS message_attempts, a.auth_push_publications, a.transport_disposition, a.evidence
          FROM alert_outbox a JOIN incidents i ON i.id = a.incident_id
-         WHERE i.monitor_id = 'sfs-web' AND a.destination = 'marmot'
+         WHERE i.monitor_id = 'orders-api' AND a.destination = 'marmot'
          ORDER BY a.created_at, a.id"
     )
     };
@@ -2173,7 +2180,7 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(health()["projects"][1]["transports"]["marmot"]["health"], "healthy");
     query("INSERT INTO alert_outbox (id, alert_class, monitor_id, project_id, dedupe_key,
         destination, severity, state, payload_text, next_attempt_at, created_at, updated_at)
-        SELECT 'health-test-' || id, 'outage', 'sfs-web', 'smartflowsocial', 'health-test-' || id,
+        SELECT 'health-test-' || id, 'outage', 'orders-api', 'orders', 'health-test-' || id,
             'marmot', 'critical', 'failed', '', 0, 0, unixepoch() * 1000
         FROM (SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3)");
     for _ in 0..5 { health_tick(); }
@@ -2189,7 +2196,7 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(transports["marmot"]["independentChannel"], "Telegram", "{transports}");
     assert_eq!(transports["marmot"]["consecutiveUnsuccessfulOperations"], 3, "{transports}");
     let repair_test = worker_json(&format!("{worker_url}/v1/diagnostics/test-alert"),
-        Some(&json!({"projectId": "smartflowsocial", "transport": "marmot", "dispatch": "scheduled"})));
+        Some(&json!({"projectId": "orders", "transport": "marmot", "dispatch": "scheduled"})));
     tick();
     assert_delivered(&repair_test["alertId"]);
     for _ in 0..4 { health_tick(); }
@@ -2201,7 +2208,7 @@ MARMOT_BOOTSTRAP_RELAYS =",
 
     // At retention time the accepted rows can expire before older dead letters.
     // The last confirmed receipt still proves those earlier failures were cleared.
-    query("DELETE FROM alert_outbox WHERE project_id = 'smartflowsocial'
+    query("DELETE FROM alert_outbox WHERE project_id = 'orders'
         AND destination = 'marmot' AND state = 'relay_accepted'");
     for _ in 0..4 { health_tick(); }
     let quiet = health()["projects"][0]["transports"]["marmot"].clone();

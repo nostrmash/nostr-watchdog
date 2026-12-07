@@ -6,11 +6,15 @@ The default Cloudflare setup uses one Rust Worker for monitoring, alert delivery
 
 The project is licensed under the [Unlicense](LICENSE). Third-party crates keep their own licenses. See [deny.toml](deny.toml).
 
+## Monitor your own service
+
+Use the tagged Linux amd64 image and the Orders example to run a readiness check, trigger an outage, and receive the recovery in WhiteNoise. The same JSON catalog configures native and Cloudflare deployments. [First service walkthrough](examples/orders/README.md) · [Catalog configuration](docs/configuration.md#service-catalog)
+
 ## Capabilities
 
 The native binary (`nostr-watchdog`) runs the shared monitoring core:
 
-- The same projects and monitors, all disabled until their enable flag is set.
+- Configurable projects, HTTP readiness checks and job heartbeats. Each monitor has its own enable flag.
 - HTTP JSON checks, signed heartbeats, Alby Hub, and BTCPay Server.
 - Incident thresholds, recovery, reminders, acknowledgement, and silence.
 - A durable notification outbox with claim leases and per-alert delivery evidence. On Cloudflare, Marmot records relay acceptance separately for the encrypted message and its push trigger.
@@ -39,7 +43,7 @@ Install the [Worker build prerequisites](docs/deployment.md#cloudflare-install),
 cargo run -p watchdog-native
 ```
 
-The process listens on `127.0.0.1:8787` and stores state in `data/watchdog.sqlite` (file mode `0600` on Unix). `GET /healthz` is liveness. `GET /readyz` checks that the database opened.
+The process listens on `127.0.0.1:8787` and stores state in `data/watchdog.sqlite` (file mode `0600` on Unix). `GET /healthz` is liveness. `GET /readyz` checks storage, scheduler progress and required alert routes.
 
 ```bash
 curl -sS http://127.0.0.1:8787/healthz
@@ -57,7 +61,7 @@ Configure the native service with these environment variables.
 | `MARMOT_ROOT`                        | Directory for the helper's SQLCipher state. Mode `0700`.                                                                                                                          |
 | `MARMOT_SOCKET`                      | Unix socket. Default `$MARMOT_ROOT/watchdog.sock`.                                                                                                                                |
 | `MARMOT_CONVERSATION_MODE`           | Global default. Valid values are `direct` and `group`. Defaults to `direct`.                                                                                                      |
-| `MARMOT_<PROJECT>_CONVERSATION_MODE` | Optional project override. Use `SMARTFLOWSOCIAL` or `NOSTRMASH`.                                                                                                                  |
+| `MARMOT_<PROJECT>_CONVERSATION_MODE` | Optional project override. Use the uppercase project ID with hyphens replaced by underscores.                                                                                     |
 | `MARMOT_<PROJECT>_GROUP_NAME`        | Required when the effective project mode is `group`.                                                                                                                              |
 | `MARMOT_HELPER`                      | Path to `watchdog-marmot`. The native process spawns it when the socket is absent.                                                                                                |
 | `MARMOT_SYNC_SECONDS`                | How often the native process asks the helper to catch up. Clamped to 30–3600. Default 60.                                                                                         |

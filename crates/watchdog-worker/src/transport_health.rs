@@ -1,5 +1,5 @@
 use serde_json::{json, Map, Value};
-use watchdog_core::catalog::{telegram_chat, PROJECTS};
+use watchdog_core::catalog::{projects, telegram_chat};
 use watchdog_core::settings::{route_for, Settings};
 use watchdog_core::transport_health::{
     Capacity, CapacityLevel, Episode, Health, Notice, Observation,
@@ -121,7 +121,7 @@ pub(crate) async fn project_view(
 
 pub(crate) async fn status(store: &D1Store<'_>, now: i64) -> Result<Value, StoreError> {
     let projects = futures_util::future::try_join_all(
-        PROJECTS
+        projects()
             .iter()
             .map(|project| project_view(store, project.id, now)),
     )
