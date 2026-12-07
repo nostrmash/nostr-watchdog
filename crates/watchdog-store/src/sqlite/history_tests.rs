@@ -332,12 +332,17 @@ fn prune_removes_checks_after_a_week_and_daily_totals_after_400_days() {
 }
 
 #[test]
-fn pruning_history_walks_the_primary_key_and_not_the_whole_table() {
-    // Prune runs after every check cycle. On D1 a full scan would read every
-    // history row once a minute.
+fn frequent_history_statements_walk_the_primary_key_and_not_the_whole_table() {
+    // Prune runs after every check cycle, and the pages read the daily totals
+    // on every load. On D1 a full scan would read every history row each time.
     let store = SqliteStore::memory().unwrap();
     let conn = store.lock().unwrap();
-    for statement in [sql::history::PRUNE_CHECKS, sql::history::PRUNE_ROLLUPS] {
+    for statement in [
+        sql::history::PRUNE_CHECKS,
+        sql::history::PRUNE_ROLLUPS,
+        // The dashboard and the public status page read this one.
+        sql::history::ALL_DAILY_TOTALS,
+    ] {
         let mut stmt = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
             .unwrap();
@@ -356,6 +361,80 @@ fn pruning_history_walks_the_primary_key_and_not_the_whole_table() {
             "{statement} scans the table: {plan}"
         );
     }
+}
+
+#[test]
+fn the_daily_totals_of_every_monitor_come_back_grouped_and_oldest_first() {
+    let store = SqliteStore::memory().unwrap();
+    let today = 30 * DAY;
+    record(&store, "web", MonitorStatus::Down, None, today - 5 * DAY);
+    record(
+        &store,
+        "web",
+        MonitorStatus::Healthy,
+        Some(40),
+        today + 1_000,
+    );
+    record(&store, "api", MonitorStatus::Healthy, Some(10), today - DAY);
+    record(
+        &store,
+        "api",
+        MonitorStatus::Healthy,
+        Some(30),
+        today + 2_000,
+    );
+    record(&store, "api", MonitorStatus::Down, None, today + 62_000);
+
+    let all = store.all_daily_totals(0).unwrap();
+    let days: Vec<(&str, i64, i64, i64)> = all
+        .iter()
+        .map(|(monitor, day)| {
+            (
+                monitor.as_str(),
+                day.day,
+                day.totals.checks,
+                day.totals.down,
+            )
+        })
+        .collect();
+    assert_eq!(
+        days,
+        [
+            ("api", today - DAY, 1, 0),
+            ("api", today, 2, 1),
+            ("web", today - 5 * DAY, 1, 1),
+            ("web", today, 1, 0),
+        ]
+    );
+    // Days before the first one asked for are left out.
+    let recent = store.all_daily_totals(today).unwrap();
+    assert_eq!(recent.len(), 2);
+    assert!(recent.iter().all(|(_, day)| day.day == today));
+    assert!(store.all_daily_totals(today + DAY).unwrap().is_empty());
+}
+
+#[test]
+fn monitor_gauges_carry_the_last_result_of_each_monitor() {
+    let store = SqliteStore::memory().unwrap();
+    assert!(store.monitor_gauges().unwrap().is_empty());
+    record(&store, "web", MonitorStatus::Healthy, Some(40), 1_000);
+    record(&store, "api", MonitorStatus::Down, None, 2_000);
+
+    let mut gauges = store.monitor_gauges().unwrap();
+    gauges.sort_by(|left, right| left.monitor_id.cmp(&right.monitor_id));
+    assert_eq!(gauges.len(), 2);
+    assert_eq!(gauges[0].monitor_id, "api");
+    assert_eq!(gauges[0].status, "down");
+    assert_eq!(gauges[0].last_check_at, Some(2_000));
+    assert_eq!(gauges[0].last_success_at, None);
+    assert_eq!(gauges[0].last_error_class.as_deref(), Some("http_status"));
+    assert_eq!(gauges[1].monitor_id, "web");
+    assert_eq!(gauges[1].status, "healthy");
+    assert_eq!(gauges[1].last_success_at, Some(1_000));
+    assert_eq!(gauges[1].last_latency_ms, Some(40));
+    assert_eq!(gauges[1].last_error_class, None);
+    // The metrics snapshot reads the same rows.
+    assert_eq!(store.metrics().unwrap().monitors.len(), 2);
 }
 
 fn insert_incident(

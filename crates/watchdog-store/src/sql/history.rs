@@ -60,6 +60,14 @@ FROM check_history WHERE monitor_id = ?1 AND checked_at >= ?2";
        latency_sum_ms, latency_count, latency_max_ms
 FROM check_rollups WHERE monitor_id = ?1 AND day >= ?2 ORDER BY day";
 
+    /// The daily totals of every monitor from the day `?1`, by monitor and then oldest first.
+    /// Naming the monitors lets the read walk the primary key, as the prunes do.
+    ALL_DAILY_TOTALS = "SELECT monitor_id, day, checks, healthy, degraded, down, inconclusive,
+       latency_sum_ms, latency_count, latency_max_ms
+FROM check_rollups
+WHERE monitor_id IN (SELECT monitor_id FROM monitor_state) AND day >= ?1
+ORDER BY monitor_id, day";
+
     /// Removes checks older than `?1`. Naming the monitors lets the delete walk the primary key,
     /// one short range per monitor, in place of the whole table. It runs every cycle.
     PRUNE_CHECKS = "DELETE FROM check_history

@@ -6,7 +6,7 @@ statements! {
 
     /// What the metrics page reports for every monitor.
     MONITOR_GAUGES = "SELECT monitor_id, project_id, status, last_check_at, last_success_at,
-       last_latency_ms, consecutive_failures FROM monitor_state";
+       last_latency_ms, consecutive_failures, last_error_class FROM monitor_state";
 
     /// Outbox rows counted per destination and state.
     OUTBOX_COUNTS = "SELECT destination, state, COUNT(*) AS count FROM alert_outbox

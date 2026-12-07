@@ -93,6 +93,45 @@ impl D1Store<'_> {
             .collect())
     }
 
+    pub(crate) async fn all_daily_totals(
+        &self,
+        from_day: i64,
+    ) -> Result<Vec<(String, DayTotals)>, StoreError> {
+        let rows = self
+            .all(sql::history::ALL_DAILY_TOTALS, &[number(from_day)])
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    as_text(&row["monitor_id"]),
+                    DayTotals {
+                        day: as_i64(&row["day"]),
+                        totals: totals(row),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    pub(crate) async fn monitor_gauges(&self) -> Result<Vec<MonitorGauge>, StoreError> {
+        Ok(self
+            .all(sql::status::MONITOR_GAUGES, &[])
+            .await?
+            .iter()
+            .map(|row| MonitorGauge {
+                monitor_id: as_text(&row["monitor_id"]),
+                project_id: as_text(&row["project_id"]),
+                status: as_text(&row["status"]),
+                last_check_at: as_opt_i64(&row["last_check_at"]),
+                last_success_at: as_opt_i64(&row["last_success_at"]),
+                last_latency_ms: as_opt_i64(&row["last_latency_ms"]),
+                consecutive_failures: as_i64(&row["consecutive_failures"]),
+                last_error_class: optional_string(&row["last_error_class"]),
+            })
+            .collect())
+    }
+
     pub(crate) async fn list_incidents(
         &self,
         filter: &IncidentFilter<'_>,
@@ -128,20 +167,7 @@ impl D1Store<'_> {
     }
 
     pub(crate) async fn metrics(&self) -> Result<MetricsSnapshot, StoreError> {
-        let monitors = self
-            .all(sql::status::MONITOR_GAUGES, &[])
-            .await?
-            .iter()
-            .map(|row| MonitorGauge {
-                monitor_id: as_text(&row["monitor_id"]),
-                project_id: as_text(&row["project_id"]),
-                status: as_text(&row["status"]),
-                last_check_at: as_opt_i64(&row["last_check_at"]),
-                last_success_at: as_opt_i64(&row["last_success_at"]),
-                last_latency_ms: as_opt_i64(&row["last_latency_ms"]),
-                consecutive_failures: as_i64(&row["consecutive_failures"]),
-            })
-            .collect();
+        let monitors = self.monitor_gauges().await?;
         let open_incidents = self
             .all(sql::incident::OPEN_COUNTS, &[])
             .await?

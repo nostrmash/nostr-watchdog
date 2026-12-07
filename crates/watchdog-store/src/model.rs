@@ -326,6 +326,7 @@ pub struct MonitorGauge {
     pub last_success_at: Option<i64>,
     pub last_latency_ms: Option<i64>,
     pub consecutive_failures: i64,
+    pub last_error_class: Option<String>,
 }
 
 /// A count under two labels.
