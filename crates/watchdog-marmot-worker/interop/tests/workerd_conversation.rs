@@ -1682,18 +1682,50 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
     catalog["projects"].as_array_mut().unwrap().push(json!({
         "id": "nostrmash", "name": "NostrMash", "senderSecret": "NOSTRMASH_BOT_NSEC",
     }));
-    let original = fs::read_to_string(root.join("wrangler.rust-local.toml")).unwrap();
-    let config = original
-        .replace("ENVIRONMENT = \"development\"", &format!("ENVIRONMENT = \"test\"\nWATCHDOG_CATALOG = '{catalog}'"))
-        .replace("crates/watchdog-worker/build/worker/shim.mjs", root.join("crates/watchdog-worker/production.mjs").to_str().unwrap())
-        .replace("compatibility_date = \"2026-11-22\"", "compatibility_date = \"2026-11-22\"\ncompatibility_flags = [\"nodejs_compat\", \"disallow_importable_env\"]")
-        .replace("script_name = \"nostr-watchdog-marmot-local\"", "\n[[migrations]]\ntag = \"test-v1\"\nnew_sqlite_classes = [\"MarmotSender\"]")
-        .replace("migrations_dir = \"migrations\"", &format!("migrations_dir = \"{}\"", root.join("migrations").display()))
-        .replace("ALERTS_ENABLED = \"false\"", "ALERTS_ENABLED = \"true\"")
-        .replace("ENABLE_MARMOT = \"false\"", &format!(
-            "ENABLE_MARMOT = \"true\"\nENABLE_ORDERS_API = \"true\"\nPRIVATE_NETWORK_PROFILE = \"true\"\nORDERS_READY_URL = \"{}/healthcheck\"\nCHECK_TIMEOUT_MS = \"5000\"\nMARMOT_ALLOW_LOOPBACK = \"1\"\nMARMOT_BOOTSTRAP_RELAYS = \"{}\"",
-            relay.http, relay.url,
-        ));
+    // A complete config for this test. `main` and `migrations_dir` are absolute
+    // because the file is written to a scratch directory.
+    let config = format!(
+        r#"name = "nostr-watchdog-rust-local"
+main = "{main}"
+compatibility_date = "2026-11-22"
+compatibility_flags = ["nodejs_compat", "disallow_importable_env"]
+
+[limits]
+cpu_ms = 30000
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nostr-watchdog-rust-local"
+database_id = "00000000-0000-4000-8000-0000000000aa"
+migrations_dir = "{migrations}"
+
+[vars]
+ENVIRONMENT = "test"
+WATCHDOG_CATALOG = '{catalog}'
+WATCHDOG_ENABLED = "true"
+ALERTS_ENABLED = "true"
+ENABLE_MARMOT = "true"
+ENABLE_ORDERS_API = "true"
+PRIVATE_NETWORK_PROFILE = "true"
+ORDERS_READY_URL = "{fixture}/healthcheck"
+CHECK_TIMEOUT_MS = "5000"
+MARMOT_ALLOW_LOOPBACK = "1"
+MARMOT_BOOTSTRAP_RELAYS = "{relay}"
+ENABLE_NIP17 = "false"
+
+[[durable_objects.bindings]]
+name = "MARMOT_SENDER"
+class_name = "MarmotSender"
+
+[[migrations]]
+tag = "test-v1"
+new_sqlite_classes = ["MarmotSender"]
+"#,
+        main = root.join("crates/watchdog-worker/production.mjs").display(),
+        migrations = root.join("migrations").display(),
+        fixture = relay.http,
+        relay = relay.url,
+    );
     fs::write(operational.as_path(), config).unwrap();
     let recipients = json!({
         "orders": recipient.keys().public_key().to_bech32().unwrap(),
