@@ -69,7 +69,7 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
         }
         .to_owned()
     };
-    let settings = load_settings(&get);
+    let settings = load_settings(get);
     let at = 1_780_000_000_000;
     let ts = (at / 1000i64).to_string();
     let nonce = "catalog-test-nonce-01";

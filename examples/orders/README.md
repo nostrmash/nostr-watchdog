@@ -47,7 +47,7 @@ docker compose up -d watchdog
 printf '%s\n' '{"status":"down"}' > fixture/ready
 ```
 
-Wait for two failed samples, about two minutes, and look for the Orders API outage in WhiteNoise. Restore the service and wait for two healthy samples.
+Wait for two failed samples, allowing several minute ticks, and look for the Orders API outage in WhiteNoise. Restore the service and wait for two healthy samples.
 
 ```bash
 printf '%s\n' '{"status":"ready"}' > fixture/ready

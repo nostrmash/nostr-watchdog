@@ -13,7 +13,8 @@ const COMMON_FAILURE: i64 = 2;
 const COMMON_RECOVERY: i64 = 2;
 const COMMON_UNKNOWN: i64 = 5;
 
-static BUILTIN_PROJECTS: &[ProjectDefinition] = &[
+/// Built-in definitions. Use `projects()` to read the active deployment catalog.
+pub static PROJECTS: &[ProjectDefinition] = &[
     ProjectDefinition {
         id: "smartflowsocial",
         display_name: "SmartFlowSocial",
@@ -29,7 +30,7 @@ static BUILTIN_PROJECTS: &[ProjectDefinition] = &[
 ];
 
 pub fn projects() -> &'static [ProjectDefinition] {
-    config::projects().unwrap_or(BUILTIN_PROJECTS)
+    config::projects().unwrap_or(PROJECTS)
 }
 
 pub fn uses_builtin_catalog() -> bool {
