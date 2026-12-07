@@ -52,6 +52,7 @@ fn incident_label(event: NoticeEvent, kind: IncidentKind, severity: Severity) ->
         (NoticeEvent::Close, _) => "✅ Recovered",
         (NoticeEvent::Escalate, _) => "🔴 Escalated to critical",
         (NoticeEvent::Remind, _) => "🔴 Still failing",
+        (NoticeEvent::Unacknowledged, _) => "🔴 Not acknowledged",
         (NoticeEvent::Open, IncidentKind::Inconclusive) => "⚠️ Checks inconclusive",
         (NoticeEvent::Open, IncidentKind::Misconfigured) => "⚠️ Monitor misconfigured",
         (NoticeEvent::Open, IncidentKind::Degraded) => "⚠️ Degraded",
@@ -148,6 +149,7 @@ pub fn format_telegram_fallback(
         }
         (AlertClass::Recovery, _) => "ℹ️ Incident closed",
         (AlertClass::Escalation, _) => "🔴 Escalated to critical",
+        (AlertClass::Unacknowledged, _) => "🔴 Not acknowledged",
         (AlertClass::Reminder, Some(_)) => "🔴 Still failing",
         (AlertClass::Reminder, None) => "🔴 Version still affected",
         (AlertClass::Security, _) if severity == Severity::Critical => {
@@ -384,6 +386,7 @@ fn labeled_link(label: Option<&str>, url: Option<&str>) -> Option<String> {
 fn preserved_headline(first: &str) -> Option<&str> {
     const PREFIXES: &[&str] = &[
         "🔴 Escalated to critical",
+        "🔴 Not acknowledged",
         "🔴 Installed version affected",
         "🔴 Version still affected",
         "🔴 Delivery degraded",

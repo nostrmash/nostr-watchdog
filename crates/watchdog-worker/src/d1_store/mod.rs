@@ -20,6 +20,7 @@ mod heartbeat;
 mod history;
 mod incident;
 mod lease;
+mod maintenance;
 mod marmot;
 mod monitor;
 mod outbox;
@@ -486,5 +487,29 @@ impl OperationalStore for D1Store<'_> {
 
     async fn metrics(&self) -> Result<watchdog_store::MetricsSnapshot, StoreError> {
         D1Store::metrics(self).await
+    }
+
+    async fn create_maintenance(
+        &self,
+        window: &watchdog_store::MaintenanceWindow,
+        limit: i64,
+    ) -> Result<bool, StoreError> {
+        D1Store::create_maintenance(self, window, limit).await
+    }
+
+    async fn list_maintenance(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<watchdog_store::MaintenanceWindow>, StoreError> {
+        D1Store::list_maintenance(self, now, limit).await
+    }
+
+    async fn end_maintenance(&self, id: &str, now: i64) -> Result<bool, StoreError> {
+        D1Store::end_maintenance(self, id, now).await
+    }
+
+    async fn monitors_in_maintenance(&self, now: i64) -> Result<Vec<String>, StoreError> {
+        D1Store::monitors_in_maintenance(self, now).await
     }
 }

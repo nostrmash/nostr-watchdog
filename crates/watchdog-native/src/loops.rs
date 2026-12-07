@@ -24,6 +24,7 @@ pub fn spawn_all(
     for (destination, critical) in [
         (Destination::Telegram, 2),
         (Destination::Webhook, 2),
+        (Destination::SecondaryWebhook, 2),
         (Destination::Nostr, 2),
         (Destination::Marmot, 1),
     ] {

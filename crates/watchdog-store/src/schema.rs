@@ -57,9 +57,13 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0013_check_history",
         include_str!("../../../migrations/0013_check_history.sql"),
     ),
+    (
+        "0014_secondary_page_maintenance",
+        include_str!("../../../migrations/0014_secondary_page_maintenance.sql"),
+    ),
 ];
 
-pub const SCHEMA_VERSION: &str = "0013_check_history";
+pub const SCHEMA_VERSION: &str = "0014_secondary_page_maintenance";
 
 /// Columns the running binary selects. A ledger entry without the column is
 /// not ready. A column without its ledger entry is not ready either.
@@ -109,6 +113,9 @@ pub const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("marmot_push_records", "group_id_hex"),
     ("check_history", "error_class"),
     ("check_rollups", "inconclusive"),
+    ("incidents", "critical_at"),
+    ("incidents", "secondary_paged_at"),
+    ("maintenance_windows", "ends_at"),
 ];
 
 pub const REQUIRED_INDEXES: &[&str] = &[
@@ -125,6 +132,7 @@ pub const REQUIRED_INDEXES: &[&str] = &[
     "relay_list_cache_expiry",
     "idx_marmot_push_records_group",
     "incidents_opened",
+    "maintenance_windows_ends",
 ];
 
 pub const REQUIRED_TABLES: &[&str] = &[
@@ -145,6 +153,7 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "marmot_onboard_history",
     "check_history",
     "check_rollups",
+    "maintenance_windows",
 ];
 
 /// `applied` is the migration ledger. `missing` names absent tables, columns,

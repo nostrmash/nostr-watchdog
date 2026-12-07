@@ -147,6 +147,7 @@ impl SqliteStore {
                     reminder_count: row.get(10)?,
                     acked_at: row.get(11)?,
                     silenced_until: row.get(12)?,
+                    secondary_paged_at: row.get(13)?,
                 })
             },
         )?;

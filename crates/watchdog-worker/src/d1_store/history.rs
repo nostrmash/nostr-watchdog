@@ -162,6 +162,7 @@ impl D1Store<'_> {
                 reminder_count: as_i64(&row["reminder_count"]),
                 acked_at: as_opt_i64(&row["acked_at"]),
                 silenced_until: as_opt_i64(&row["silenced_until"]),
+                secondary_paged_at: as_opt_i64(&row["secondary_paged_at"]),
             })
             .collect())
     }

@@ -522,6 +522,7 @@ where
         "marmot" => Destination::Marmot,
         "telegram" => Destination::Telegram,
         "webhook" => Destination::Webhook,
+        "secondary_webhook" => Destination::SecondaryWebhook,
         "nip17" | "nostr" => Destination::Nostr,
         _ => return json_response(400, json!({"error": "transport_invalid"})),
     };

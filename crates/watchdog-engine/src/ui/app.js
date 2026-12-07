@@ -281,6 +281,7 @@
     ["marmot", "Marmot group"],
     ["telegram", "Telegram"],
     ["webhook", "Webhook"],
+    ["secondary_webhook", "Secondary webhook"],
   ];
 
   const MONITOR_COLUMNS = [
@@ -796,6 +797,9 @@
             ? ". Acknowledged " + ago(incident.ackedAt, now)
             : ". Not acknowledged") +
           (silenced ? ". Silenced until " + clock(incident.silencedUntil) : "") +
+          (typeof incident.secondaryPagedAt === "number"
+            ? ". Secondary route paged " + ago(incident.secondaryPagedAt, now)
+            : "") +
           ". " +
           incident.reminderCount +
           " reminders sent.",

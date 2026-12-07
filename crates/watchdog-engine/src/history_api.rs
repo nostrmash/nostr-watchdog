@@ -248,6 +248,7 @@ pub(crate) async fn incidents<S: OperationalStore>(
                 "reminderCount": incident.reminder_count,
                 "ackedAt": incident.acked_at,
                 "silencedUntil": incident.silenced_until,
+                "secondaryPagedAt": incident.secondary_paged_at,
             })
         })
         .collect();

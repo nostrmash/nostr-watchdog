@@ -22,6 +22,7 @@ pub mod heartbeat;
 pub mod history;
 pub mod incident;
 pub mod lease;
+pub mod maintenance;
 pub mod marmot;
 pub mod migration;
 pub mod monitor;
@@ -45,6 +46,8 @@ pub mod retention {
     pub const CHECK_HISTORY_MS: i64 = 7 * DAY_MS;
     /// Daily check totals.
     pub const CHECK_ROLLUP_MS: i64 = 400 * DAY_MS;
+    /// Maintenance windows that have ended.
+    pub const MAINTENANCE_MS: i64 = 7 * DAY_MS;
 }
 
 /// The retention deletes for one prune at `now`, each with the values it binds.
@@ -71,6 +74,7 @@ pub fn prune_plan(now: i64) -> Vec<(&'static str, Vec<i64>)> {
             history::PRUNE_ROLLUPS,
             vec![now - retention::CHECK_ROLLUP_MS],
         ),
+        (maintenance::PRUNE, vec![now - retention::MAINTENANCE_MS]),
     ]
 }
 
@@ -81,6 +85,7 @@ pub fn all() -> impl Iterator<Item = (&'static str, &'static str, &'static str)>
         ("history", history::ALL),
         ("incident", incident::ALL),
         ("lease", lease::ALL),
+        ("maintenance", maintenance::ALL),
         ("marmot", marmot::ALL),
         ("migration", migration::ALL),
         ("monitor", monitor::ALL),

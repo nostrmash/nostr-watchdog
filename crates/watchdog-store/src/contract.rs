@@ -9,9 +9,9 @@ use watchdog_core::status::{StatusSnapshot, VendorView};
 
 use crate::model::{
     CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
-    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MarmotProjectRow,
-    MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow,
-    VersionRow,
+    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
+    MarmotProjectRow, MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode,
+    StoreError, UpstreamRow, VersionRow,
 };
 use crate::request::{
     CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
@@ -199,4 +199,21 @@ pub trait OperationalStore {
         filter: &IncidentFilter<'_>,
     ) -> Result<Vec<IncidentRecord>, StoreError>;
     async fn metrics(&self) -> Result<MetricsSnapshot, StoreError>;
+    /// Stores a maintenance window. `false` when `limit` windows that have not
+    /// ended exist already.
+    async fn create_maintenance(
+        &self,
+        window: &MaintenanceWindow,
+        limit: i64,
+    ) -> Result<bool, StoreError>;
+    /// Windows that have not ended at `now`, the earliest first.
+    async fn list_maintenance(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<MaintenanceWindow>, StoreError>;
+    /// Ends a window now. `false` when it had ended or does not exist.
+    async fn end_maintenance(&self, id: &str, now: i64) -> Result<bool, StoreError>;
+    /// The monitors inside a maintenance window at `now`.
+    async fn monitors_in_maintenance(&self, now: i64) -> Result<Vec<String>, StoreError>;
 }

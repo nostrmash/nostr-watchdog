@@ -3,9 +3,9 @@
 
 statements! {
     /// Opens an incident when the monitor row still carries this cycle's commit token and no
-    /// incident of the same kind is open.
-    OPEN = "INSERT INTO incidents (id, monitor_id, project_id, status, kind, severity, opened_at, open_reason, reminder_count, updated_at)
-SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, 0, ?8 FROM monitor_state
+    /// incident of the same kind is open. An incident that opens critical is critical from then.
+    OPEN = "INSERT INTO incidents (id, monitor_id, project_id, status, kind, severity, opened_at, open_reason, reminder_count, updated_at, critical_at)
+SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, 0, ?8, CASE WHEN ?5 = 'critical' THEN ?6 END FROM monitor_state
 WHERE monitor_id = ?2 AND generation = ?9 AND commit_token = ?10 AND NOT EXISTS (
    SELECT 1 FROM incidents WHERE monitor_id = ?2 AND status = 'open' AND kind = ?4
 )";
@@ -27,8 +27,20 @@ WHERE id = ?2 AND status = 'open'
    SELECT 1 FROM monitor_state WHERE monitor_id = ?5 AND generation = ?6 AND commit_token = ?7
 )";
 
+    /// Pages the secondary route once. Nothing changes when the incident was acknowledged or
+    /// silenced since the decision was made, or was paged already.
+    PAGE_SECONDARY = "UPDATE incidents SET secondary_paged_at = ?1, updated_at = ?1
+WHERE id = ?2 AND status = 'open'
+  AND decision_generation = ?3 AND secondary_paged_at IS NULL
+  AND acked_at IS NULL
+  AND (silenced_until IS NULL OR silenced_until <= ?1)
+  AND EXISTS (
+   SELECT 1 FROM monitor_state WHERE monitor_id = ?4 AND generation = ?5 AND commit_token = ?6
+)";
+
     /// Queues an alert when the monitor row still carries this cycle's commit token. A reminder
-    /// (`?14 = 1`) is queued only when [`REMIND`] counted it.
+    /// (`?14 = 1`) is queued only when [`REMIND`] counted it, and a page of the secondary route
+    /// (`?14 = 2`) only when [`PAGE_SECONDARY`] recorded it.
     ENQUEUE = "INSERT OR IGNORE INTO alert_outbox (
    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
@@ -36,21 +48,26 @@ WHERE id = ?2 AND status = 'open'
 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11
 FROM monitor_state WHERE monitor_id = ?4 AND generation = ?12 AND commit_token = ?13
   AND (
-    ?14 = 0 OR EXISTS (
+    ?14 = 0
+    OR (?14 = 1 AND EXISTS (
       SELECT 1 FROM incidents WHERE id = ?15 AND status = 'open'
         AND decision_generation = ?16 AND reminder_count = ?17
         AND last_reminder_at = ?10 AND acked_at IS NULL
-    )
+    ))
+    OR (?14 = 2 AND EXISTS (
+      SELECT 1 FROM incidents WHERE id = ?15 AND status = 'open'
+        AND decision_generation = ?16 AND secondary_paged_at = ?10 AND acked_at IS NULL
+    ))
   )";
 
     /// Raises an open warning to a critical outage.
     ESCALATE = "UPDATE incidents
-SET kind = 'outage', severity = 'critical', last_reminder_at = ?1, updated_at = ?1
+SET kind = 'outage', severity = 'critical', last_reminder_at = ?1, critical_at = ?1, updated_at = ?1
 WHERE id = ?2 AND status = 'open'
   AND EXISTS (SELECT 1 FROM monitor_state WHERE monitor_id = ?3 AND generation = ?4 AND commit_token = ?5)";
 
     /// The open incidents for one monitor.
-    LOAD_OPEN = "SELECT id, kind, severity, opened_at, reminder_count, last_reminder_at, silenced_until, acked_at, decision_generation FROM incidents WHERE monitor_id = ?1 AND status = 'open'";
+    LOAD_OPEN = "SELECT id, kind, severity, opened_at, reminder_count, last_reminder_at, silenced_until, acked_at, decision_generation, critical_at, secondary_paged_at FROM incidents WHERE monitor_id = ?1 AND status = 'open'";
 
     /// Acknowledges an open incident. The decision generation moves, so a reminder decided before
     /// the acknowledgement is not sent.
@@ -74,7 +91,7 @@ WHERE id = ?3 AND status = 'open' AND (silenced_until IS NULL OR silenced_until 
     /// Incidents, newest first. An empty `?1` matches every status and an empty `?2` every
     /// monitor.
     LIST = "SELECT id, monitor_id, project_id, status, kind, severity, opened_at, closed_at,
-       open_reason, close_reason, reminder_count, acked_at, silenced_until
+       open_reason, close_reason, reminder_count, acked_at, silenced_until, secondary_paged_at
 FROM incidents
 WHERE (?1 = '' OR status = ?1) AND (?2 = '' OR monitor_id = ?2)
 ORDER BY opened_at DESC, id LIMIT ?3";

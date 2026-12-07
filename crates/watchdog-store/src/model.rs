@@ -53,7 +53,9 @@ impl RetryMode {
     pub fn for_failed(destination: Option<Destination>, has_envelope: bool) -> Self {
         match destination {
             Some(Destination::Marmot) => Self::Reconcile,
-            Some(Destination::Telegram | Destination::Webhook) => Self::SameOperation,
+            Some(Destination::Telegram | Destination::Webhook | Destination::SecondaryWebhook) => {
+                Self::SameOperation
+            }
             Some(Destination::Nostr) | None if has_envelope => Self::SameOperation,
             Some(Destination::Nostr) | None => Self::NewSubmission,
         }
@@ -314,6 +316,19 @@ pub struct IncidentRecord {
     pub reminder_count: i64,
     pub acked_at: Option<i64>,
     pub silenced_until: Option<i64>,
+    /// When the project's secondary route was paged for this incident.
+    pub secondary_paged_at: Option<i64>,
+}
+
+/// A time during which one monitor is not checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaintenanceWindow {
+    pub id: String,
+    pub monitor_id: String,
+    pub starts_at: i64,
+    pub ends_at: i64,
+    pub note: Option<String>,
+    pub created_at: i64,
 }
 
 /// The stored state of one monitor, as the metrics page reports it.

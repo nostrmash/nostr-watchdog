@@ -229,6 +229,15 @@ async fn apply_probe<S: OperationalStore>(
         incident_on_degraded: monitor.incident_on_degraded,
         unknown_threshold: settings.unknown_threshold,
         reminder_seconds: settings.reminder_seconds,
+        secondary_page_seconds: if crate::webhook::secondary_wanted(
+            settings,
+            get,
+            monitor.project_id,
+        ) {
+            settings.secondary_page_seconds
+        } else {
+            0
+        },
         new_incident_id: &incident_id,
         new_integrity_incident_id: &integrity_id,
     });
@@ -303,8 +312,30 @@ fn incident_alerts(
         NoticeEvent::Remind => format!("remind:{bucket}"),
         event => event.as_str().to_string(),
     };
+    let secondary = || {
+        draft(
+            monitor,
+            notice,
+            Destination::SecondaryWebhook,
+            &format!("{suffix}:secondary_webhook"),
+            &text,
+        )
+    };
+    // Only the secondary route hears that nobody acknowledged the incident.
+    // The first route was paged when it opened and is reminded on its own schedule.
+    if notice.event == NoticeEvent::Unacknowledged {
+        return vec![secondary()];
+    }
     let route = route_for(settings, get, monitor.project_id, notice.severity);
     let mut drafts = Vec::new();
+    // A route that was paged is told when the incident closes. A PagerDuty
+    // incident opened there would otherwise stay open.
+    if notice.event == NoticeEvent::Close
+        && notice.secondary_paged
+        && crate::webhook::secondary_wanted(settings, get, monitor.project_id)
+    {
+        drafts.push(secondary());
+    }
     if route.nip17 {
         drafts.push(draft(
             monitor,
@@ -363,6 +394,7 @@ fn draft(
         NoticeEvent::Remind => AlertClass::Reminder,
         NoticeEvent::Open => AlertClass::Outage,
         NoticeEvent::Escalate => AlertClass::Escalation,
+        NoticeEvent::Unacknowledged => AlertClass::Unacknowledged,
     };
     AlertDraft {
         id: format!("alt_{}", Uuid::new_v4()),

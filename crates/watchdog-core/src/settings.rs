@@ -21,6 +21,9 @@ pub struct Settings {
     pub stale_seconds: i64,
     pub progress_seconds: i64,
     pub reminder_seconds: i64,
+    /// Seconds a critical incident may stay unacknowledged before the
+    /// project's secondary webhook is paged. Zero never pages it.
+    pub secondary_page_seconds: i64,
     pub unknown_threshold: i64,
     pub delivery_claim_ms: i64,
     pub scheduler_stale_seconds: i64,
@@ -100,6 +103,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
             86_400,
         ),
         reminder_seconds: clamp_i64(read_int(&get, "CRITICAL_REMINDER_SECONDS", 0), 0, 604_800),
+        secondary_page_seconds: secondary_page_seconds(read_int(&get, "SECONDARY_PAGE_SECONDS", 0)),
         unknown_threshold: clamp_i64(read_int(&get, "UNKNOWN_THRESHOLD", 5), 2, 100),
         delivery_claim_ms: clamp_i64(
             read_int(&get, "DELIVERY_CLAIM_MS", 120_000),
@@ -266,6 +270,8 @@ pub const CONFIG_KEYS: &[&str] = &[
     "WATCHDOG_TEST_TELEGRAM_ENDPOINT",
     "TELEGRAM_CHAT_IDS",
     "WEBHOOKS",
+    "SECONDARY_WEBHOOKS",
+    "SECONDARY_PAGE_SECONDS",
     "WEBHOOK_SIGNING_SECRET",
     "OPERATOR_TOKEN",
     "MARMOT_OPERATOR_TOKEN",
@@ -334,6 +340,16 @@ pub fn telegram_fixture_url(environment: &str, endpoint: &str) -> Option<url::Ur
         && url.fragment().is_none()
         && url.path() == "/telegram")
         .then_some(url)
+}
+
+/// Zero is off. A shorter delay than a minute would page the secondary route
+/// before the first route had a chance to answer.
+fn secondary_page_seconds(raw: i64) -> i64 {
+    if raw <= 0 {
+        0
+    } else {
+        raw.clamp(60, 604_800)
+    }
 }
 
 pub fn config_alias(key: &str) -> Option<&'static str> {
@@ -481,7 +497,7 @@ pub fn queued_transport(
         let configured = match destination {
             Destination::Nostr => settings.nip17_enabled,
             Destination::Marmot => marmot_enabled_for(settings, get, project_id),
-            Destination::Telegram | Destination::Webhook => {
+            Destination::Telegram | Destination::Webhook | Destination::SecondaryWebhook => {
                 availability != TransportAvailability::NotConfigured
             }
         };
@@ -513,6 +529,9 @@ pub fn queued_transport(
         Destination::Marmot => route.marmot,
         Destination::Telegram => route.telegram,
         Destination::Webhook => route.webhook,
+        // The secondary route has no severity choice. It exists for a project
+        // when `SECONDARY_WEBHOOKS` names one, and only critical incidents page it.
+        Destination::SecondaryWebhook => true,
     };
     if !allowed {
         return if fallback_wanted(
@@ -541,17 +560,20 @@ pub fn emergency_disabled(settings: &Settings, destination: Destination) -> bool
         Destination::Nostr => settings.emergency_disable_nip17,
         Destination::Marmot => settings.emergency_disable_marmot,
         Destination::Telegram => settings.emergency_disable_telegram,
-        Destination::Webhook => settings.emergency_disable_webhook,
+        Destination::Webhook | Destination::SecondaryWebhook => settings.emergency_disable_webhook,
     }
 }
 
-/// The transport's name in `NOTIFY_<PROJECT>_<TRANSPORT>`.
-fn route_key(destination: Destination) -> &'static str {
+/// The transport's name in `NOTIFY_<PROJECT>_<TRANSPORT>`. The secondary
+/// route has no such setting: a project has one when `SECONDARY_WEBHOOKS`
+/// names it.
+fn route_key(destination: Destination) -> Option<&'static str> {
     match destination {
-        Destination::Nostr => "NIP17",
-        Destination::Marmot => "MARMOT",
-        Destination::Telegram => "TELEGRAM",
-        Destination::Webhook => "WEBHOOK",
+        Destination::Nostr => Some("NIP17"),
+        Destination::Marmot => Some("MARMOT"),
+        Destination::Telegram => Some("TELEGRAM"),
+        Destination::Webhook => Some("WEBHOOK"),
+        Destination::SecondaryWebhook => None,
     }
 }
 
@@ -560,7 +582,9 @@ fn explicitly_disabled(
     project_id: &str,
     destination: Destination,
 ) -> bool {
-    let transport = route_key(destination);
+    let Some(transport) = route_key(destination) else {
+        return false;
+    };
     let project = project_id.to_ascii_uppercase().replace('-', "_");
     matches!(
         get(&format!("NOTIFY_{project}_{transport}"))
@@ -595,8 +619,10 @@ pub fn fallback_required(
     destination: Destination,
     severity: crate::domain::Severity,
 ) -> bool {
-    if matches!(destination, Destination::Telegram | Destination::Webhook)
-        || severity != crate::domain::Severity::Critical
+    if matches!(
+        destination,
+        Destination::Telegram | Destination::Webhook | Destination::SecondaryWebhook
+    ) || severity != crate::domain::Severity::Critical
     {
         return false;
     }
@@ -684,6 +710,62 @@ mod tests {
             Destination::Webhook,
             Critical
         ));
+    }
+
+    #[test]
+    fn the_secondary_page_is_off_unless_a_delay_is_set_and_never_under_a_minute() {
+        let delay = |value: &'static str| {
+            load_settings(move |key| {
+                if key == "SECONDARY_PAGE_SECONDS" {
+                    value.to_string()
+                } else {
+                    String::new()
+                }
+            })
+            .secondary_page_seconds
+        };
+        assert_eq!(delay(""), 0);
+        assert_eq!(delay("0"), 0);
+        assert_eq!(delay("-5"), 0);
+        assert_eq!(delay("soon"), 0);
+        assert_eq!(delay("1"), 60);
+        assert_eq!(delay("900"), 900);
+        assert_eq!(delay("99999999"), 604_800);
+        for name in ["SECONDARY_WEBHOOKS", "SECONDARY_PAGE_SECONDS"] {
+            assert!(CONFIG_KEYS.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_secondary_webhook_follows_the_webhook_stop_and_no_project_route() {
+        use crate::domain::Severity::Critical;
+        let queued = |vars: &'static [(&'static str, &'static str)], class| {
+            let get = move |key: &str| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map_or(String::new(), |(_, value)| (*value).to_string())
+            };
+            queued_transport(
+                &load_settings(get),
+                &get,
+                "order-desk",
+                Destination::SecondaryWebhook,
+                Critical,
+                class,
+                TransportAvailability::Ready,
+            )
+        };
+        let off: &[(&str, &str)] = &[("NOTIFY_ORDER_DESK_WEBHOOK", "false")];
+        let stopped: &[(&str, &str)] = &[("EMERGENCY_DISABLE_WEBHOOK", "true")];
+        for class in [
+            AlertClass::Unacknowledged,
+            AlertClass::Recovery,
+            AlertClass::Test,
+        ] {
+            assert_eq!(queued(&[], class), QueuedTransport::Deliver);
+            assert_eq!(queued(off, class), QueuedTransport::Deliver);
+            assert_eq!(queued(stopped, class), QueuedTransport::Suppress);
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 
 use crate::crypto::hmac_sha256_hex;
-use crate::domain::{AlertClass, Severity};
+use crate::domain::{AlertClass, Destination, Severity};
 use crate::url_policy::{assert_probe_url, UrlPolicy};
 
 /// The Events API v2 endpoint a PagerDuty target posts to when it names no URL.
@@ -125,14 +125,36 @@ pub fn signing_secret(raw: &str) -> Option<&str> {
     (secret.len() >= MIN_SIGNING_SECRET_BYTES).then_some(secret)
 }
 
+/// The setting that maps projects to the webhooks of `destination`: the
+/// primary route or the secondary one. `None` for a destination that is not
+/// a webhook.
+pub fn webhook_map_name(destination: Destination) -> Option<&'static str> {
+    match destination {
+        Destination::Webhook => Some("WEBHOOKS"),
+        Destination::SecondaryWebhook => Some("SECONDARY_WEBHOOKS"),
+        Destination::Nostr | Destination::Telegram | Destination::Marmot => None,
+    }
+}
+
 /// Whether `project_id` has a webhook that can be delivered to. The
 /// watchdog's own payload is only ever sent signed, so a `json` target
 /// without a signing secret is not configured.
 pub fn webhook_configured(get: &impl Fn(&str) -> String, project_id: &str) -> bool {
-    webhook_target(&get("WEBHOOKS"), project_id).is_some_and(|target| {
-        target.format != WebhookFormat::Json
-            || signing_secret(&get("WEBHOOK_SIGNING_SECRET")).is_some()
-    })
+    webhook_configured_for(get, Destination::Webhook, project_id)
+}
+
+/// [`webhook_configured`] for the primary or the secondary webhook.
+pub fn webhook_configured_for(
+    get: &impl Fn(&str) -> String,
+    destination: Destination,
+    project_id: &str,
+) -> bool {
+    webhook_map_name(destination)
+        .and_then(|name| webhook_target(&get(name), project_id))
+        .is_some_and(|target| {
+            target.format != WebhookFormat::Json
+                || signing_secret(&get("WEBHOOK_SIGNING_SECRET")).is_some()
+        })
 }
 
 /// The signature sent as `X-Watchdog-Signature`: `sha256=` and the HMAC of
@@ -467,6 +489,42 @@ mod tests {
         // A notice outside an incident is its own event.
         let notice = event(AlertClass::Test, None);
         assert_eq!(notice["dedup_key"], "incident:inc_1:open:webhook");
+    }
+
+    #[test]
+    fn the_secondary_webhook_has_its_own_address_book() {
+        let get = |key: &str| {
+            match key {
+            "WEBHOOKS" => r#"{"orders": {"url": "https://hooks.slack.com/services/T/B/x", "format": "slack"}}"#.to_string(),
+            "SECONDARY_WEBHOOKS" => r#"{"billing": {"format": "pagerduty", "routingKey": "SECONDROUTE"}, "orders": "https://hooks.example.com/second"}"#.to_string(),
+            _ => String::new(),
+        }
+        };
+        assert!(webhook_configured_for(&get, Destination::Webhook, "orders"));
+        assert!(!webhook_configured_for(
+            &get,
+            Destination::Webhook,
+            "billing"
+        ));
+        assert!(webhook_configured_for(
+            &get,
+            Destination::SecondaryWebhook,
+            "billing"
+        ));
+        // The watchdog's own payload needs the signing secret on either route.
+        assert!(!webhook_configured_for(
+            &get,
+            Destination::SecondaryWebhook,
+            "orders"
+        ));
+        for destination in [
+            Destination::Nostr,
+            Destination::Marmot,
+            Destination::Telegram,
+        ] {
+            assert_eq!(webhook_map_name(destination), None);
+            assert!(!webhook_configured_for(&get, destination, "orders"));
+        }
     }
 
     #[test]

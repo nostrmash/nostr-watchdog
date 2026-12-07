@@ -12,9 +12,9 @@ use watchdog_core::domain::Destination;
 
 use crate::model::{
     CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
-    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MarmotProjectRow,
-    MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow,
-    VersionRow,
+    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
+    MarmotProjectRow, MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode,
+    StoreError, UpstreamRow, VersionRow,
 };
 use crate::request::{
     CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
@@ -26,6 +26,7 @@ mod heartbeat;
 mod history;
 mod incident;
 mod lease;
+mod maintenance;
 mod marmot;
 mod monitor;
 mod outbox;
@@ -438,6 +439,26 @@ impl OperationalStore for SqliteStore {
     async fn metrics(&self) -> Result<MetricsSnapshot, StoreError> {
         SqliteStore::metrics(self)
     }
+    async fn create_maintenance(
+        &self,
+        window: &MaintenanceWindow,
+        limit: i64,
+    ) -> Result<bool, StoreError> {
+        SqliteStore::create_maintenance(self, window, limit)
+    }
+    async fn list_maintenance(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<MaintenanceWindow>, StoreError> {
+        SqliteStore::list_maintenance(self, now, limit)
+    }
+    async fn end_maintenance(&self, id: &str, now: i64) -> Result<bool, StoreError> {
+        SqliteStore::end_maintenance(self, id, now)
+    }
+    async fn monitors_in_maintenance(&self, now: i64) -> Result<Vec<String>, StoreError> {
+        SqliteStore::monitors_in_maintenance(self, now)
+    }
 }
 
 fn logical_notification_id(dedupe_key: &str) -> String {
@@ -499,5 +520,7 @@ fn is_constraint(error: &rusqlite::Error) -> bool {
 
 #[cfg(test)]
 mod history_tests;
+#[cfg(test)]
+mod maintenance_tests;
 #[cfg(test)]
 mod tests;

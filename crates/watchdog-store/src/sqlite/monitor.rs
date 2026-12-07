@@ -2,7 +2,7 @@
 
 use rusqlite::{params, OptionalExtension};
 use watchdog_core::domain::{
-    AlertClass, IncidentKind, MonitorMemory, MonitorStatus, NoticeEvent, OpenIncident, Severity,
+    IncidentKind, MonitorMemory, MonitorStatus, NoticeEvent, OpenIncident, Severity,
 };
 
 use crate::model::{CommitOutcome, LoadedMemory, StoreError};
@@ -81,6 +81,8 @@ impl SqliteStore {
                 silenced_until: row.get(6)?,
                 acked_at: row.get(7)?,
                 decision_generation: row.get(8)?,
+                critical_at: row.get(9)?,
+                secondary_paged_at: row.get(10)?,
             })
         })?;
         for incident in rows {
@@ -230,23 +232,23 @@ impl SqliteStore {
                         ],
                     )?;
                 }
+                NoticeEvent::Unacknowledged => {
+                    tx.execute(
+                        sql::incident::PAGE_SECONDARY,
+                        params![
+                            now,
+                            item.incident_id,
+                            item.decision_generation,
+                            monitor_id,
+                            next_generation,
+                            commit_token,
+                        ],
+                    )?;
+                }
             }
         }
         for alert in alerts {
-            let remind = notices.iter().find(|notice| {
-                notice.event == NoticeEvent::Remind
-                    && alert.incident_id.as_deref() == Some(notice.incident_id.as_str())
-                    && alert.alert_class == AlertClass::Reminder
-            });
-            let (is_reminder, decision, count_after, incident_id) = match remind {
-                Some(notice) => (
-                    1_i64,
-                    notice.decision_generation,
-                    notice.reminder_count + 1,
-                    notice.incident_id.as_str(),
-                ),
-                None => (0, 0, 0, ""),
-            };
+            let guard = commit.enqueue_guard(alert);
             tx.execute(
                 sql::incident::ENQUEUE,
                 params![
@@ -263,10 +265,10 @@ impl SqliteStore {
                     logical_notification_id(&alert.dedupe_key),
                     next_generation,
                     commit_token,
-                    is_reminder,
-                    incident_id,
-                    decision,
-                    count_after,
+                    guard.kind,
+                    guard.incident_id,
+                    guard.decision_generation,
+                    guard.reminder_count_after,
                 ],
             )?;
         }

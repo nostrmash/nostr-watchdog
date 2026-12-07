@@ -13,7 +13,7 @@ use watchdog_core::settings::{
     emergency_disabled, fallback_required, fallback_wanted, logical_notification_key,
     queued_transport, route_for, QueuedTransport, Settings, TransportAvailability,
 };
-use watchdog_core::webhook::{webhook_configured, WebhookRequest};
+use watchdog_core::webhook::{webhook_configured_for, WebhookRequest};
 use watchdog_store::{
     ClaimKind, Completion, DeliveryFinish, OperationalStore, OutboxClaim, OutboxRow,
     TransportReport,
@@ -153,6 +153,7 @@ where
     for (destination, max_critical, max_other, kind) in [
         (Destination::Telegram, 2, 1, DispatchKind::Delivery),
         (Destination::Webhook, 2, 1, DispatchKind::Delivery),
+        (Destination::SecondaryWebhook, 2, 1, DispatchKind::Delivery),
         (Destination::Nostr, 2, 1, DispatchKind::Delivery),
         (Destination::Marmot, 1, 1, DispatchKind::Delivery),
         (Destination::Marmot, 1, 0, DispatchKind::Push),
@@ -439,7 +440,7 @@ where
     let notifier = engine.notifier;
     let mut outcome = match row.destination {
         Destination::Telegram => notifier.deliver_telegram(row).await,
-        Destination::Webhook => {
+        Destination::Webhook | Destination::SecondaryWebhook => {
             crate::webhook::deliver_webhook(
                 notifier,
                 engine.settings,
@@ -695,7 +696,9 @@ fn availability_for(
 ) -> TransportAvailability {
     let configured = match destination {
         Destination::Telegram => !get("TELEGRAM_BOT_TOKEN").is_empty(),
-        Destination::Webhook => webhook_configured(get, project_id),
+        Destination::Webhook | Destination::SecondaryWebhook => {
+            webhook_configured_for(get, destination, project_id)
+        }
         Destination::Nostr | Destination::Marmot => true,
     };
     if configured {
