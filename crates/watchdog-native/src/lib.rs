@@ -20,6 +20,8 @@ pub struct AppState {
     pub store: SqliteStore,
     pub vars: HashMap<String, String>,
     pub http: ReqwestClient,
+    /// The last public status answer. See `routes::public_status`.
+    pub public_status: watchdog_engine::PublicStatusCache,
 }
 
 pub fn now_ms() -> i64 {

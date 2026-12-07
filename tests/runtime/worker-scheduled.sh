@@ -297,6 +297,57 @@ assert 'watchdog_incidents_open{project="smartflowsocial",severity="critical"} 1
 assert 'watchdog_job_last_run_failed{job="checks"} 0\n' in metrics, metrics
 HISTORY
 
+echo "dashboard, monitor overview and public status on D1"
+curl -sS -D "$persist/dashboard.headers" "$base/dashboard" -o "$persist/dashboard.html"
+curl -sS -D "$persist/status-page.headers" "$base/status" -o "$persist/status-page.html"
+curl -sS -H "$status_auth_header" "$base/v1/monitors?days=90" -o "$persist/overview.json"
+curl -sS -o /dev/null -w "%{http_code}" "$base/v1/monitors" >"$persist/overview-anonymous.code"
+curl -sS -o /dev/null -w "%{http_code}" -H "$status_auth_header" "$base/v1/monitors?days=7" >"$persist/overview-bad.code"
+curl -sS -D "$persist/public-status.headers" "$base/v1/public/status" -o "$persist/public-status-1.json"
+curl -sS "$base/v1/public/status" -o "$persist/public-status-2.json"
+python3 - "$persist" <<'PAGES'
+import json, sys
+from pathlib import Path
+persist = Path(sys.argv[1])
+for name, view, title in (
+    ("dashboard", "operator", "Nostr Watchdog"),
+    ("status-page", "public", "Runtime fixture status"),
+):
+    headers = (persist / f"{name}.headers").read_text().lower()
+    assert " 200" in headers.splitlines()[0], headers
+    assert "content-type: text/html; charset=utf-8" in headers, headers
+    assert "content-security-policy: default-src 'none'; script-src 'sha256-" in headers, headers
+    assert "x-content-type-options: nosniff" in headers, headers
+    html = (persist / f"{name}.html").read_text()
+    assert html.startswith("<!doctype html>"), html[:80]
+    assert f'<body data-view="{view}">' in html and f"<title>{title}</title>" in html, name
+    assert "runtime-operator-token" not in html and "runtime-status-token" not in html, name
+overview = json.loads((persist / "overview.json").read_text())
+assert overview["operator"] is False and overview["recording"] is True, overview
+web = next(monitor for monitor in overview["monitors"] if monitor["id"] == "sfs-web")
+assert web["status"] == "down" and web["enabled"] is True and web["public"] is False, web
+# Both checks answered 500, today or, across midnight, yesterday as well.
+assert len(web["dailyUptime"]) == 90, web
+recorded = [day for day in web["dailyUptime"][-2:] if day is not None]
+assert recorded and all(day == 0 for day in recorded), web
+assert all(day is None for day in web["dailyUptime"][:-2]), web
+assert web["uptime"]["90d"] == 0, web
+worker = next(monitor for monitor in overview["monitors"] if monitor["id"] == "sfs-worker")
+assert worker["status"] == "disabled" and worker["lastCheckAt"] is None, worker
+assert (persist / "overview-anonymous.code").read_text() == "401"
+assert (persist / "overview-bad.code").read_text() == "400"
+headers = (persist / "public-status.headers").read_text().lower()
+assert "content-type: application/json" in headers and "cache-control: public, max-age=30" in headers, headers
+first = (persist / "public-status-1.json").read_text()
+public = json.loads(first)
+# The bundled catalog marks no monitor public, so nothing is published.
+assert public["title"] == "Runtime fixture status" and public["groups"] == [], public
+assert public["status"] == "unknown", public
+assert "sfs-web" not in first and "smartflowsocial" not in first, first
+# The second request is answered from the isolate's memory, without D1.
+assert (persist / "public-status-2.json").read_text() == first
+PAGES
+
 echo "acknowledging an incident while a scheduled reminder is in flight"
 incident=$(cat "$persist/incident")
 d1 "UPDATE incidents SET opened_at = opened_at - 60000 WHERE id = '${incident}'; UPDATE monitor_state SET last_check_at = 0 WHERE monitor_id = 'sfs-web';" >/dev/null

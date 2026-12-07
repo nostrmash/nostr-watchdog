@@ -29,6 +29,7 @@ async fn main() {
         store,
         vars,
         http: ReqwestClient,
+        public_status: Default::default(),
     });
     let app = routes::router(state.clone());
     let addr: SocketAddr = match state.vars.get("LISTEN_ADDR") {

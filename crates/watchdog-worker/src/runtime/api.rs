@@ -8,9 +8,13 @@ use crate::d1_store::{self, D1Store};
 
 use super::http::read_limited;
 
-pub(super) fn exact_json(response: ApiResponse) -> Result<Response> {
+/// The exact bytes, content type and headers the shared API produced.
+pub(super) fn exact_response(response: ApiResponse) -> Result<Response> {
     let headers = Headers::new();
     headers.set("content-type", response.content_type)?;
+    for (name, value) in &response.headers {
+        headers.set(name, value)?;
+    }
     if let Some(signature) = &response.signature {
         headers.set("x-watchdog-signature", signature)?;
     }
@@ -53,6 +57,11 @@ pub(super) async fn api_request(
             marmot_supported,
         }),
         (Method::Get, ["metrics"]) => Some(ApiRequest::Metrics { authorization }),
+        (Method::Get, ["v1", "monitors"]) => Some(ApiRequest::MonitorsOverview {
+            authorization,
+            query: raw_query(req),
+        }),
+        (Method::Get, ["v1", "public", "status"]) => Some(ApiRequest::PublicStatus),
         (Method::Get, ["v1", "incidents"]) => Some(ApiRequest::Incidents {
             authorization,
             query: raw_query(req),

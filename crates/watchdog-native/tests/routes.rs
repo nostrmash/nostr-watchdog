@@ -44,6 +44,7 @@ impl Server {
             store: store.clone(),
             vars,
             http: ReqwestClient,
+            public_status: Default::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -149,6 +150,8 @@ async fn operator_routes_require_the_operator_token() {
         "/v1/incidents",
         "/v1/monitors/sfs-web/history",
         "/v1/monitors/sfs-web/uptime",
+        "/v1/monitors",
+        "/v1/monitors?days=90",
         "/metrics",
     ];
     for path in reads {
@@ -307,6 +310,129 @@ async fn history_uptime_incidents_and_metrics_are_served_over_http() {
     assert!(text.contains(
         "watchdog_monitor_status{project=\"smartflowsocial\",monitor=\"sfs-web\",status=\"down\"} 1\n"
     ));
+}
+
+/// Commits one check of `sfs-web` that ended in `status`.
+fn commit(server: &Server, status: MonitorStatus, now: i64) {
+    let mut loaded = server.store.load_memory("sfs-web").unwrap();
+    loaded.memory.status = status;
+    let check = check_result(status, None, "summary", Some(50), None);
+    let committed = server
+        .store
+        .commit_check(&CheckCommit {
+            monitor_id: "sfs-web",
+            project_id: "smartflowsocial",
+            previous_generation: loaded.generation,
+            memory: &loaded.memory,
+            check: &check,
+            now,
+            notices: &[],
+            alerts: &[],
+            record_history: true,
+        })
+        .unwrap()
+        .committed;
+    assert!(committed);
+}
+
+#[tokio::test]
+async fn the_dashboard_is_served_with_a_policy_and_the_overview_behind_a_token() {
+    let server = Server::start(&[("ENABLE_SFS_WEB", "true")]).await;
+    commit(&server, MonitorStatus::Healthy, watchdog_native::now_ms());
+
+    // The page itself holds no data, so it needs no token.
+    let page = server.get("/dashboard", None).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+    let policy = page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(policy.starts_with("default-src 'none'; script-src 'sha256-"));
+    assert!(policy.contains("connect-src 'self'"));
+    assert_eq!(page.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(page.headers()["x-frame-options"], "DENY");
+    assert_eq!(page.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(page.headers()["cache-control"], "no-cache");
+    let html = page.text().await.unwrap();
+    assert!(html.starts_with("<!doctype html>"));
+    assert!(html.contains("<body data-view=\"operator\">"));
+    assert!(!html.contains(OPERATOR));
+
+    let overview = server.get("/v1/monitors?days=90", Some(OPERATOR)).await;
+    assert_eq!(overview.status(), StatusCode::OK);
+    assert_eq!(overview.headers()["content-type"], "application/json");
+    assert_eq!(overview.headers()["cache-control"], "no-store");
+    let overview = body(overview).await;
+    assert_eq!(overview["operator"], true);
+    let web = &overview["monitors"][0];
+    assert_eq!(web["id"], "sfs-web");
+    assert_eq!(web["status"], "healthy");
+    assert_eq!(web["dailyUptime"].as_array().unwrap().len(), 90);
+    assert_eq!(web["dailyUptime"][89], json!(1.0));
+    // Every other bundled monitor is listed and is off.
+    let monitors = overview["monitors"].as_array().unwrap();
+    assert!(monitors.len() > 1);
+    assert!(monitors[1..]
+        .iter()
+        .all(|monitor| monitor["status"] == "disabled"));
+
+    let refused = server.get("/v1/monitors?days=7", Some(OPERATOR)).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+
+    let off = Server::start(&[("DASHBOARD_ENABLED", "false")]).await;
+    assert_eq!(
+        off.get("/dashboard", None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_public_status_is_off_by_default_and_reused_for_a_short_time_when_on() {
+    let closed = Server::start(&[]).await;
+    for path in ["/status", "/v1/public/status"] {
+        assert_eq!(
+            closed.get(path, None).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+        // The operator token does not open what the deployment left off.
+        assert_eq!(
+            closed.get(path, Some(OPERATOR)).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+
+    let server = Server::start(&[
+        ("PUBLIC_STATUS_PAGE", "true"),
+        ("PUBLIC_STATUS_TITLE", "Shop status"),
+        ("ENABLE_SFS_WEB", "true"),
+    ])
+    .await;
+    let page = server.get("/status", None).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.headers().contains_key("content-security-policy"));
+    let html = page.text().await.unwrap();
+    assert!(html.contains("<title>Shop status</title>"));
+    assert!(html.contains("<body data-view=\"public\">"));
+
+    let first = server.get("/v1/public/status", None).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()["content-type"], "application/json");
+    assert_eq!(first.headers()["cache-control"], "public, max-age=30");
+    let first = first.text().await.unwrap();
+    let parsed: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(parsed["title"], "Shop status");
+    // The bundled catalog publishes no monitor.
+    assert_eq!(parsed["groups"], json!([]));
+
+    // A second request inside the reuse time is answered from memory: it is
+    // the same bytes, with the same generation time.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let second = server.get("/v1/public/status", None).await;
+    assert_eq!(second.headers()["cache-control"], "public, max-age=30");
+    assert_eq!(second.text().await.unwrap(), first);
 }
 
 #[tokio::test]

@@ -354,6 +354,7 @@ fn idle_state() -> Arc<AppState> {
         store: SqliteStore::memory().unwrap(),
         vars: HashMap::new(),
         http: ReqwestClient,
+        public_status: Default::default(),
     })
 }
 
@@ -550,6 +551,7 @@ async fn the_telegram_loop_delivers_a_queued_page_and_records_it() {
         store: store.clone(),
         vars: configured(&endpoint, &chats),
         http: ReqwestClient,
+        public_status: Default::default(),
     });
     let stop = Arc::new(AtomicBool::new(false));
 
