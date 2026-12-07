@@ -74,8 +74,8 @@ After the first successful physical test, request separate authorization for the
 
 Keep a private JSON Lines file for one 100-send run under normal connectivity. Include every send, including misses. Use the same time reference for both timestamps (Unix milliseconds). Each line records a distinct alert ID, project, phone state, send time, first phone observation time, and number of unexplained extra notifications. Record `observedAtMs: null` for a miss. For each observed `post-restart` send, open the message on the phone and record whether it decrypted in the original conversation.
 
-```json
+```text
 {"alertId":"example-id","project":"smartflowsocial","state":"post-restart","sentAtMs":1800000000000,"observedAtMs":1800000002100,"unexplainedDuplicates":0,"decryptedInOriginalConversation":true}
 ```
 
-Run `node scripts/score-whitenoise.mjs /path/to/observations.jsonl`. The report lists the projects covered, sends, misses, observed median and nearest-rank p95 latency, unexplained duplicates, missing phone states and the restart result. Use `foreground`, `background`, `locked` and `post-restart` across the run. Each included project needs a verified post-restart decryption. Exit codes are 0 for a pass, 1 for an incomplete run or missed target, and 2 for invalid input. The scorer works offline and sends no notifications.
+Run `node scripts/score-whitenoise.mjs /path/to/observations.jsonl`. The report lists the projects covered, sends, misses, observed median and nearest-rank p95 latency, unexplained duplicates, sends and observations by phone state, and the restart result. A pass requires at least one observed delivery in each of the four states. Use `foreground`, `background`, `locked` and `post-restart` across the run. Each included project needs a verified post-restart decryption. Exit codes are 0 for a pass, 1 for an incomplete run or missed target, and 2 for invalid input. The scorer works offline and sends no notifications.

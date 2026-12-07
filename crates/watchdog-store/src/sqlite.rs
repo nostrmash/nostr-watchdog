@@ -885,11 +885,15 @@ impl SqliteStore {
         Ok(changed > 0)
     }
 
-    pub fn open_incident_status(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
+    pub fn open_incident_control(
+        &self,
+        id: &str,
+        silence_until: Option<i64>,
+    ) -> Result<Option<(String, bool)>, StoreError> {
         self.lock()?
             .query_row(
-                "SELECT monitor_id, status FROM incidents WHERE id = ?1",
-                params![id],
+                crate::INCIDENT_CONTROL_SQL,
+                params![id, silence_until],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
@@ -1036,11 +1040,7 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut errors_by_monitor = Vec::new();
-        let mut stmt = conn.prepare(
-            "SELECT monitor_id, last_error, COUNT(*) FROM alert_outbox
-             WHERE state IN ('retrying', 'failed') AND last_error IS NOT NULL
-             GROUP BY monitor_id, last_error",
-        )?;
+        let mut stmt = conn.prepare(crate::DELIVERY_ERRORS_SQL)?;
         for row in stmt.query_map([], |row| {
             Ok(ErrorCount {
                 monitor_id: row.get(0)?,
@@ -1083,7 +1083,7 @@ impl SqliteStore {
             "SELECT monitor_id, vendor, attempted_at, succeeded_at, partial_succeeded_at, releases_checked_at,
                     advisories_checked_at, releases_stale, advisories_stale, releases_state, advisories_state,
                     coverage, error_code, consecutive_failures, releases_failures, advisories_failures
-             FROM vendor_checks",
+             FROM vendor_checks ORDER BY monitor_id",
         )?;
         for row in stmt.query_map([], |row| {
             Ok(VendorView {
@@ -2158,6 +2158,15 @@ impl OperationalStore for SqliteStore {
             success_at,
         )
     }
+    async fn last_check_success(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .lock()?
+            .query_row(crate::CHECK_SUCCESS_SQL, [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten())
+    }
     async fn last_checks(&self) -> Result<Vec<(String, Option<i64>)>, StoreError> {
         SqliteStore::last_checks(self)
     }
@@ -2348,8 +2357,12 @@ impl OperationalStore for SqliteStore {
     async fn silence_incident(&self, id: &str, until: i64, now: i64) -> Result<bool, StoreError> {
         SqliteStore::silence_incident(self, id, until, now)
     }
-    async fn open_incident_status(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
-        SqliteStore::open_incident_status(self, id)
+    async fn open_incident_control(
+        &self,
+        id: &str,
+        silence_until: Option<i64>,
+    ) -> Result<Option<(String, bool)>, StoreError> {
+        SqliteStore::open_incident_control(self, id, silence_until)
     }
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
         SqliteStore::list_failed(self)

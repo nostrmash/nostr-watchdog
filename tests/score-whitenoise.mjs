@@ -55,3 +55,18 @@ test("rejects incomplete runs, unexplained duplicates and missing restart eviden
   rows[0].alertId = rows[1].alertId;
   assert.throws(() => scoreObservations(rows), /repeated alertId/);
 });
+
+test("a missed sole locked-screen send leaves the run unqualified", () => {
+  const rows = observations();
+  for (const row of rows) if (row.state === "locked") row.state = "foreground";
+  rows[0].state = "locked";
+  rows[0].observedAtMs = null;
+  const report = scoreObservations(rows);
+  assert.equal(report.observed, 99);
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.missingStates, []);
+  assert.deepEqual(report.unobservedStates, ["locked"]);
+  assert.deepEqual(report.byState.locked, { sends: 1, observed: 0 });
+  rows[0].observedAtMs = 2000;
+  assert.equal(scoreObservations(rows).passed, true);
+});

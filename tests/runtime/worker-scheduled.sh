@@ -180,6 +180,19 @@ d1() {
   npx --yes wrangler@4.166.0 d1 execute "$db" --local --persist-to "$persist" --config "$config" --json --command "$1"
 }
 
+status_auth_header=$(sed -n 's/^STATUS_READ_TOKEN = "\(.*\)"$/authorization: Bearer \1/p' "$config")
+
+echo "signed vendor and delivery evidence"
+npx --yes wrangler@4.166.0 d1 execute "$db" --local --persist-to "$persist" --config "$config" --file "$root/tests/fixtures/status-observations.sql" >/dev/null
+curl -sS -H "$status_auth_header" "http://127.0.0.1:$worker_port/v1/status" -o "$persist/observations.json"
+python3 - "$persist/observations.json" "$root/tests/fixtures/status-observations.json" <<'EVIDENCE'
+import json, sys
+response, expected = (json.load(open(path)) for path in sys.argv[1:])
+assert response["securityChecks"] == expected["securityChecks"], response
+assert response["delivery"]["recentErrors"] == expected["recentErrors"], response
+EVIDENCE
+d1 "DELETE FROM vendor_checks WHERE monitor_id IN ('sfs-alby-hub', 'sfs-btcpay'); DELETE FROM alert_outbox WHERE id IN ('s1', 's2', 's3', 's4')" >/dev/null
+
 # The catalog interval is 60s. Rewinding the stored check time makes the next
 # scheduled invocation probe again without waiting out the production interval.
 echo "opening an incident"
@@ -345,7 +358,7 @@ PY
 echo "status signature and critical page age"
 d1 "INSERT INTO alert_outbox (id, dedupe_key, monitor_id, project_id, severity, alert_class, state, created_at, updated_at, next_attempt_at, destination, payload_text)
     VALUES ('status-age-fixture', 'status-age-fixture', 'sfs-web', 'smartflowsocial', 'critical', 'outage', 'queued', 1, 1, 9999999999999, 'telegram', 'fixture')" >/dev/null
-status_code=$(curl -sS -D "$persist/status.headers" -o "$persist/status.json" -w "%{http_code}" -H "authorization: Bearer runtime-status-token" "http://127.0.0.1:${worker_port}/v1/status")
+status_code=$(curl -sS -D "$persist/status.headers" -o "$persist/status.json" -w "%{http_code}" -H "$status_auth_header" "http://127.0.0.1:${worker_port}/v1/status")
 # Both primary routes are off. Fallback-only Telegram has no new incident to deliver.
 test "$status_code" = "503"
 python3 - "$persist/status.json" "$persist/status.headers" <<'PY'
