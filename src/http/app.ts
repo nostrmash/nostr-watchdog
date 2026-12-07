@@ -19,6 +19,7 @@ import {
   countRecent,
   insertAlert,
   readIncidentControl,
+  readOutboxState,
   listFailedAlerts,
   operationalSnapshot,
   relayCache,
@@ -203,7 +204,7 @@ async function testAlert(request: Request, env: Env, deps: Dependencies): Promis
     text: formatTestMessage({ projectName: PROJECTS[projectId].displayName, occurredAt: now }),
   };
   await insertAlert(env.DB, alert, now);
-  const state = await deliver(env, deps, settings, {
+  await deliver(env, deps, settings, {
     id: alert.id,
     alert_class: alert.alertClass,
     incident_id: null,
@@ -224,8 +225,13 @@ async function testAlert(request: Request, env: Env, deps: Dependencies): Promis
     last_error: null,
     created_at: now,
     updated_at: now,
+  }).catch(() => log("error", "test_alert_dispatch_failed", { alert: alert.id }));
+  const state = await readOutboxState(env.DB, alert.id).catch(() => null);
+  return json({
+    alertId: alert.id,
+    delivery: state ?? "unknown",
+    queued: state === null ? null : state === "queued" || state === "retrying",
   });
-  return json({ queued: true, delivery: state });
 }
 
 async function relayDiagnostic(

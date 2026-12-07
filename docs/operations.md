@@ -51,6 +51,8 @@ curl -sS -X POST https://watchdog.example/v1/diagnostics/test-alert \
   -d '{"projectId":"PROJECT_ID"}'
 ```
 
+After a test alert is accepted, the response includes its `alertId` and the observed outbox state in `delivery`. If the row is missing or its state cannot be read, the response reports `delivery: "unknown"` and `queued: null`. Keep the alert ID when investigating. Repeating the POST creates a new test alert.
+
 `delivery: "relay_accepted"` means at least one inbox relay returned `OK`. Repeat for each project. The sends use different keys and should appear as different chats. Then lock the phone and see whether that client actually pushes. Relay acceptance is not that test.
 
 The Rust status response lists enabled projects with critical monitors and no configured critical route in `delivery.projectsWithoutCriticalRoute`. With alerts enabled, a nonempty list makes status `misconfigured` and readiness returns 503. Telegram in fallback mode needs a selected primary route to create the incident notification that can trigger fallback.

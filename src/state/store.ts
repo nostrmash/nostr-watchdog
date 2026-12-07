@@ -1,6 +1,7 @@
 import type {
   AlertDraft,
   CheckResult,
+  DeliveryState,
   MonitorMemory,
   MonitorStatus,
   Notice,
@@ -709,6 +710,15 @@ export async function insertAlert(db: D1Database, alert: AlertDraft, now: number
       now,
     )
     .run();
+}
+
+export async function readOutboxState(db: D1Database, id: string): Promise<DeliveryState | null> {
+  return db
+    .prepare(
+      "SELECT state FROM alert_outbox WHERE id = ? AND state IN ('queued', 'retrying', 'relay_accepted', 'failed')",
+    )
+    .bind(id)
+    .first<DeliveryState>("state");
 }
 
 export async function countRecent(

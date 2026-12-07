@@ -352,6 +352,63 @@ async fn storage_read_failures_are_reported_without_manufacturing_observations()
 }
 
 #[tokio::test]
+async fn test_alert_reports_only_the_observed_outbox_state() {
+    let dir = std::env::temp_dir().join(format!("watchdog-{}", uuid::Uuid::new_v4()));
+    let file = dir.join("test.sqlite");
+    let store = SqliteStore::open(&file).unwrap();
+    let sql = Connection::open(&file).unwrap();
+    let send = || {
+        request(
+            &store,
+            &[("OPERATOR_TOKEN", "fixture")],
+            ApiRequest::TestAlert {
+                authorization: Some("Bearer fixture".into()),
+                body: serde_json::to_vec(&json!({
+                    "projectId": "nostrmash", "transport": "marmot", "dispatch": "scheduled"
+                }))
+                .unwrap(),
+                transport: None,
+            },
+            1_000,
+        )
+    };
+    let queued = send().await;
+    assert_eq!(queued.status, 202);
+    assert_eq!(queued.body["delivery"], "queued");
+    assert_eq!(queued.body["queued"], true);
+
+    // Both triggers let the insert succeed. The subsequent read yields either
+    // no row or a SQLite decoding error on the non-text state.
+    for action in [
+        "DELETE FROM alert_outbox WHERE id = NEW.id",
+        "UPDATE alert_outbox SET state = x'ff' WHERE id = NEW.id",
+    ] {
+        sql.execute_batch(&format!(
+            "CREATE TRIGGER alter_test_row AFTER INSERT ON alert_outbox BEGIN {action}; END;"
+        ))
+        .unwrap();
+        let response = send().await;
+        assert_eq!(response.status, 202);
+        assert!(response.body["alertId"]
+            .as_str()
+            .unwrap()
+            .starts_with("alt_"));
+        for field in ["queueStatus", "delivery", "deliveryState"] {
+            assert_eq!(response.body[field], "unknown");
+        }
+        assert_eq!(response.body.get("queued"), Some(&serde_json::Value::Null));
+        assert!(response.body["note"]
+            .as_str()
+            .unwrap()
+            .contains("could not be verified"));
+        sql.execute_batch("DROP TRIGGER alter_test_row").unwrap();
+    }
+    drop(sql);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn signed_status_detects_aged_critical_pages_and_recovers_on_settlement() {
     let dir = std::env::temp_dir().join(format!("watchdog-{}", uuid::Uuid::new_v4()));
     let file = dir.join("test.sqlite");
