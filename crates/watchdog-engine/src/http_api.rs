@@ -98,6 +98,21 @@ pub enum ApiRequest {
         authorization: Option<String>,
         query: String,
     },
+    /// The maintenance windows that have not ended.
+    MaintenanceList {
+        authorization: Option<String>,
+    },
+    /// Stops the checks of one monitor for a time.
+    MaintenanceStart {
+        authorization: Option<String>,
+        monitor_id: String,
+        body: Vec<u8>,
+    },
+    /// Ends one maintenance window now.
+    MaintenanceEnd {
+        authorization: Option<String>,
+        id: String,
+    },
     /// The public status. It takes no token.
     PublicStatus,
     /// The dashboard or the public status page.
@@ -297,7 +312,29 @@ where
             query,
         } => crate::history_api::incidents(store, get, authorization.as_deref(), &query).await,
         ApiRequest::Metrics { authorization } => {
-            crate::history_api::metrics_page(store, settings, get, authorization.as_deref()).await
+            crate::history_api::metrics_page(store, settings, get, authorization.as_deref(), now)
+                .await
+        }
+        ApiRequest::MaintenanceList { authorization } => {
+            crate::maintenance_api::list(store, get, authorization.as_deref(), now).await
+        }
+        ApiRequest::MaintenanceStart {
+            authorization,
+            monitor_id,
+            body,
+        } => {
+            crate::maintenance_api::start(
+                store,
+                get,
+                authorization.as_deref(),
+                &monitor_id,
+                &body,
+                now,
+            )
+            .await
+        }
+        ApiRequest::MaintenanceEnd { authorization, id } => {
+            crate::maintenance_api::end(store, get, authorization.as_deref(), &id, now).await
         }
         ApiRequest::MonitorsOverview {
             authorization,
@@ -356,9 +393,13 @@ async fn status<S: OperationalStore>(
     if let Some(response) = authorize(get, authorization, true) {
         return response;
     }
-    let Ok(snapshot) = store.snapshot().await else {
+    let (Ok(mut snapshot), Ok(in_maintenance)) = (
+        store.snapshot().await,
+        store.monitors_in_maintenance(now).await,
+    ) else {
         return json_response(503, json!({"error": "status_unavailable"}));
     };
+    snapshot.in_maintenance = in_maintenance;
     let enabled = watchdog_core::catalog::enabled_monitors(get);
     let destinations = destination_flags(settings, get, &enabled, marmot_supported);
     let derived = derive_operational_status(settings, now, &snapshot, &enabled, destinations);

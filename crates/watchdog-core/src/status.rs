@@ -37,6 +37,10 @@ pub struct StatusSnapshot {
     pub outbox_by_monitor: Vec<OutboxCount>,
     pub open_incident_monitor_ids: Vec<String>,
     pub errors_by_monitor: Vec<ErrorCount>,
+    /// The monitors inside a maintenance window. They are not checked, so an
+    /// old result or heartbeat of theirs is not a fault of the watchdog. The
+    /// store's snapshot leaves this empty; the caller fills it.
+    pub in_maintenance: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +142,7 @@ pub fn derive_operational_status(
     let mut stale_heartbeats = 0;
     let mut missing_heartbeats = 0;
     let mut stale_monitor_results = 0;
+    let mut in_maintenance = 0;
     for monitor in enabled {
         let state = snapshot
             .states
@@ -146,6 +151,10 @@ pub fn derive_operational_status(
         let status = state.and_then(|item| MonitorStatus::parse(&item.status));
         let key = status.map(MonitorStatus::as_str).unwrap_or("unknown");
         *counts.entry(key).or_insert(0) += 1;
+        if snapshot.in_maintenance.iter().any(|id| id == monitor.id) {
+            in_maintenance += 1;
+            continue;
+        }
         let result_limit = settings
             .scheduler_stale_seconds
             .max(monitor.interval_seconds.saturating_mul(3));
@@ -272,6 +281,7 @@ pub fn derive_operational_status(
             "down": counts["down"],
             "unknown": counts["unknown"],
             "misconfigured": counts["misconfigured"],
+            "inMaintenance": in_maintenance,
         },
         "lastSuccessfulCheckAt": checks.success_at.map(crate::format::format_unix_ms),
         "lastSuccessfulUpdateAt": updates.success_at.map(crate::format::format_unix_ms),

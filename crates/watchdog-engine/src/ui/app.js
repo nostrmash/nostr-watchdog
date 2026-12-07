@@ -148,6 +148,7 @@
     operational: ["ok", "Operational"],
     degraded: ["warn", "Degraded"],
     outage: ["bad", "Outage"],
+    maintenance: ["info", "Maintenance"],
     unknown: ["", "No data"],
   };
 
@@ -155,6 +156,7 @@
     operational: "All services are operational",
     degraded: "Some services are degraded",
     outage: "Some services are down",
+    maintenance: "Some services are under maintenance",
     unknown: "Current status is not known",
   };
 
@@ -276,6 +278,13 @@
     [10080, "7 days"],
   ];
 
+  const MAINTENANCE_CHOICES = [
+    [30, "30 minutes"],
+    [60, "1 hour"],
+    [240, "4 hours"],
+    [1440, "24 hours"],
+  ];
+
   const TRANSPORTS = [
     ["nip17", "Nostr direct message (NIP-17)"],
     ["marmot", "Marmot group"],
@@ -333,6 +342,7 @@
     expanded: {},
     detail: {},
     silence: {},
+    maintenance: {},
     message: null,
     loadError: "",
     busy: false,
@@ -630,6 +640,8 @@
       tile("bad", count("down"), "Down"),
       tile("", count("unknown"), "Unknown"),
     ];
+    const paused = monitors.filter((monitor) => monitor.maintenance).length;
+    if (paused > 0) tiles.push(tile("info", paused, "In maintenance"));
     if (state.operator) {
       tiles.push(tile("bad", state.openIncidents.length, "Open incidents"));
       tiles.push(tile("warn", state.failed.length, "Failed alerts"));
@@ -637,7 +649,90 @@
     return el("div", { class: "tiles" }, tiles);
   }
 
-  function detailView(id) {
+  /* The windows of one monitor, and the control that starts one. */
+  function maintenanceView(monitor) {
+    const id = encodeURIComponent(monitor.id);
+    const windows = (state.overview.maintenanceWindows || []).filter(
+      (item) => item.monitorId === monitor.id,
+    );
+    const lines = windows.map((item) =>
+      el(
+        "div",
+        { class: "row" },
+        el("span", {
+          class: "grow",
+          text:
+            (item.active
+              ? "In maintenance until " + clock(item.endsAt)
+              : "Maintenance planned from " +
+                clock(item.startsAt) +
+                " until " +
+                clock(item.endsAt)) +
+            (item.note ? ". " + item.note : "") +
+            ". The monitor is not checked during a window.",
+        }),
+        state.operator
+          ? el("button", {
+              type: "button",
+              "data-key": "maintenance-end:" + item.id,
+              text: item.active ? "End now" : "Cancel",
+              onclick: () =>
+                act(
+                  "Ending the window",
+                  item.active
+                    ? "Maintenance ended. The monitor is checked again from the next cycle."
+                    : "Planned maintenance cancelled.",
+                  "/v1/maintenance/" + encodeURIComponent(item.id) + "/end",
+                ),
+            })
+          : null,
+      ),
+    );
+    if (!state.operator)
+      return lines.length > 0 ? el("div", { class: "maintenance" }, lines) : null;
+    const minutes = state.maintenance[monitor.id] || MAINTENANCE_CHOICES[1][0];
+    return el(
+      "div",
+      { class: "maintenance" },
+      lines,
+      el(
+        "div",
+        { class: "row" },
+        el(
+          "select",
+          {
+            "aria-label": "Maintenance for",
+            "data-key": "maintenance-for:" + monitor.id,
+            onchange: (event) => {
+              state.maintenance[monitor.id] = Number(event.target.value);
+            },
+          },
+          MAINTENANCE_CHOICES.map(([value, label]) =>
+            el("option", { value, selected: value === minutes, text: label }),
+          ),
+        ),
+        el("button", {
+          type: "button",
+          "data-key": "maintenance-start:" + monitor.id,
+          text: "Start maintenance",
+          onclick: () =>
+            act(
+              "Starting maintenance",
+              "Maintenance started. The monitor is not checked until it ends.",
+              "/v1/monitors/" + id + "/maintenance",
+              { minutes: state.maintenance[monitor.id] || MAINTENANCE_CHOICES[1][0] },
+            ),
+        }),
+      ),
+    );
+  }
+
+  function detailView(monitor) {
+    const id = monitor.id;
+    return el("div", {}, maintenanceView(monitor), historyView(id));
+  }
+
+  function historyView(id) {
     const detail = state.detail[id] || { loading: true };
     if (detail.loading) return el("p", { class: "muted", text: "Loading\u2026" });
     if (detail.error) return el("p", { class: "muted", text: detail.error });
@@ -679,7 +774,9 @@
   }
 
   function monitorRows(monitor, now) {
-    const [kind, label] = STATUS[monitor.status] || STATUS.unknown;
+    const [kind, label] = monitor.maintenance
+      ? ["info", "Maintenance"]
+      : STATUS[monitor.status] || STATUS.unknown;
     const daily = state.daily[monitor.id] || {};
     const uptime = daily.uptime || {};
     const open = Boolean(state.expanded[monitor.id]);
@@ -688,6 +785,12 @@
         [
           el("span", { class: "pill " + kind, text: label }),
           monitor.stale ? el("div", { class: "small muted", text: "stale" }) : null,
+          monitor.maintenance
+            ? el("div", {
+                class: "small muted",
+                text: "until " + clock(monitor.maintenance.endsAt),
+              })
+            : null,
         ],
         [
           el("button", {
@@ -715,7 +818,7 @@
         el(
           "tr",
           { class: "detail" },
-          el("td", { colspan: MONITOR_COLUMNS.length }, detailView(monitor.id)),
+          el("td", { colspan: MONITOR_COLUMNS.length }, detailView(monitor)),
         ),
       );
     }

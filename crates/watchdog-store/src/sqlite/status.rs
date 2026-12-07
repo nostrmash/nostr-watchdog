@@ -122,6 +122,7 @@ impl SqliteStore {
             outbox_by_monitor,
             open_incident_monitor_ids,
             errors_by_monitor,
+            in_maintenance: Vec::new(),
         })
     }
 }

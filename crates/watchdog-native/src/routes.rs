@@ -40,6 +40,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/incidents", get(incidents))
         .route("/v1/monitors/{monitor_id}/history", get(monitor_history))
         .route("/v1/monitors/{monitor_id}/uptime", get(monitor_uptime))
+        .route(
+            "/v1/monitors/{monitor_id}/maintenance",
+            post(start_maintenance),
+        )
+        .route("/v1/maintenance", get(maintenance))
+        .route("/v1/maintenance/{id}/end", post(end_maintenance))
         .route("/metrics", get(metrics))
         .route("/v1/monitors", get(monitors_overview))
         .route("/v1/public/status", get(public_status))
@@ -519,6 +525,42 @@ async fn monitor_uptime(
     let request = ApiRequest::MonitorUptime {
         authorization: header(&headers, "authorization"),
         monitor_id,
+    };
+    signed(dispatch(&state, request, None).await)
+}
+
+async fn maintenance(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let request = ApiRequest::MaintenanceList {
+        authorization: header(&headers, "authorization"),
+    };
+    signed(dispatch(&state, request, None).await)
+}
+
+async fn start_maintenance(
+    State(state): State<Arc<AppState>>,
+    Path(monitor_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let request = ApiRequest::MaintenanceStart {
+        authorization: header(&headers, "authorization"),
+        monitor_id,
+        body: body.to_vec(),
+    };
+    signed(dispatch(&state, request, None).await)
+}
+
+async fn end_maintenance(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let request = ApiRequest::MaintenanceEnd {
+        authorization: header(&headers, "authorization"),
+        id,
     };
     signed(dispatch(&state, request, None).await)
 }

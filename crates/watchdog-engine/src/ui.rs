@@ -15,6 +15,7 @@ use watchdog_store::{CheckTotals, DayTotals, MonitorGauge, OperationalStore};
 
 use crate::history_api::{query_number, rounded_uptime, DAY_MS};
 use crate::http_api::{authorize, json_response, ApiResponse};
+use crate::maintenance_api::{window_json, MAX_LIVE_WINDOWS};
 
 const STYLE: &str = include_str!("ui/app.css");
 const SCRIPT: &str = include_str!("ui/app.js");
@@ -209,8 +210,20 @@ pub(crate) async fn overview<S: OperationalStore>(
         Ok(Some(DAILY_DAYS)) => true,
         _ => return json_response(400, json!({"error": "invalid_query"})),
     };
-    let Ok(gauges) = store.monitor_gauges().await else {
+    let (Ok(gauges), Ok(windows)) = (
+        store.monitor_gauges().await,
+        store.list_maintenance(now, MAX_LIVE_WINDOWS).await,
+    ) else {
         return json_response(503, json!({"error": "monitors_unavailable"}));
+    };
+    // The window a monitor is inside now. Of two, the one that ends last.
+    let active = |monitor_id: &str| {
+        windows
+            .iter()
+            .filter(|window| {
+                window.monitor_id == monitor_id && window.starts_at <= now && now < window.ends_at
+            })
+            .max_by_key(|window| window.ends_at)
     };
     let daily = if with_days {
         let first_day = day_of(now) - (DAILY_DAYS - 1) * DAY_MS;
@@ -243,7 +256,10 @@ pub(crate) async fn overview<S: OperationalStore>(
                 "enabled": enabled,
                 "public": monitor.public,
                 "status": status,
-                "stale": enabled && stale(settings, monitor, gauge, now),
+                "maintenance": active(monitor.id).map(|window| window_json(window, now)),
+                "stale": enabled
+                    && active(monitor.id).is_none()
+                    && stale(settings, monitor, gauge, now),
                 "lastCheckAt": gauge.and_then(|gauge| gauge.last_check_at),
                 "lastSuccessAt": gauge.and_then(|gauge| gauge.last_success_at),
                 "latencyMs": gauge.and_then(|gauge| gauge.last_latency_ms),
@@ -270,6 +286,10 @@ pub(crate) async fn overview<S: OperationalStore>(
         "recording": settings.check_history,
         "projects": projects,
         "monitors": monitors,
+        "maintenanceWindows": windows
+            .iter()
+            .map(|window| window_json(window, now))
+            .collect::<Vec<_>>(),
     });
     if let Some(daily) = &daily {
         body["firstDay"] = json!(daily.first_day);
@@ -286,9 +306,16 @@ fn public_state(
     settings: &Settings,
     monitor: &MonitorDefinition,
     gauge: Option<&MonitorGauge>,
+    in_maintenance: bool,
     now: i64,
 ) -> &'static str {
-    if !settings.enabled || stale(settings, monitor, gauge, now) {
+    if !settings.enabled {
+        return "unknown";
+    }
+    if in_maintenance {
+        return "maintenance";
+    }
+    if stale(settings, monitor, gauge, now) {
         return "unknown";
     }
     match gauge.and_then(|gauge| MonitorStatus::parse(&gauge.status)) {
@@ -316,16 +343,17 @@ pub(crate) async fn public_status<S: OperationalStore>(
         .filter(|monitor| monitor.public && get(monitor.enable_var) == "true")
         .collect();
     let first_day = day_of(now) - (DAILY_DAYS - 1) * DAY_MS;
-    let (gauges, daily) = if published.is_empty() {
-        (Vec::new(), Daily::new(now, Vec::new()))
+    let (gauges, daily, paused) = if published.is_empty() {
+        (Vec::new(), Daily::new(now, Vec::new()), Vec::new())
     } else {
-        let (Ok(gauges), Ok(rows)) = (
+        let (Ok(gauges), Ok(rows), Ok(paused)) = (
             store.monitor_gauges().await,
             store.all_daily_totals(first_day).await,
+            store.monitors_in_maintenance(now).await,
         ) else {
             return json_response(503, json!({"error": "status_unavailable"}));
         };
-        (gauges, Daily::new(now, rows))
+        (gauges, Daily::new(now, rows), paused)
     };
     let mut worst = if published.is_empty() {
         "unknown"
@@ -333,9 +361,10 @@ pub(crate) async fn public_status<S: OperationalStore>(
         "operational"
     };
     let rank = |state: &str| match state {
-        "outage" => 3,
-        "degraded" => 2,
-        "unknown" => 1,
+        "outage" => 4,
+        "degraded" => 3,
+        "unknown" => 2,
+        "maintenance" => 1,
         _ => 0,
     };
     let mut groups = Vec::new();
@@ -345,7 +374,8 @@ pub(crate) async fn public_status<S: OperationalStore>(
             .filter(|monitor| monitor.project_id == project.id)
             .map(|monitor| {
                 let gauge = gauges.iter().find(|gauge| gauge.monitor_id == monitor.id);
-                let state = public_state(settings, monitor, gauge, now);
+                let in_maintenance = paused.iter().any(|id| id == monitor.id);
+                let state = public_state(settings, monitor, gauge, in_maintenance, now);
                 if rank(state) > rank(worst) {
                     worst = state;
                 }

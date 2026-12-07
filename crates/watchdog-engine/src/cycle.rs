@@ -1,6 +1,6 @@
 //! The check cycle: probe what is due, decide, and commit the result with its alerts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use futures_util::future::join_all;
 use uuid::Uuid;
@@ -185,8 +185,16 @@ async fn due_monitors<S: OperationalStore>(
     now: i64,
 ) -> Result<Vec<MonitorDefinition>, watchdog_store::StoreError> {
     let last: HashMap<_, _> = store.last_checks().await?.into_iter().collect();
+    // A monitor inside a maintenance window is not checked at all, so nothing
+    // is recorded for it and no incident opens or reminds.
+    let paused: HashSet<String> = store
+        .monitors_in_maintenance(now)
+        .await?
+        .into_iter()
+        .collect();
     Ok(watchdog_core::catalog::enabled_monitors(get)
         .into_iter()
+        .filter(|monitor| !paused.contains(monitor.id))
         .filter(|monitor| match last.get(monitor.id) {
             None | Some(None) => true,
             Some(Some(at)) => now - at >= due_after_ms(monitor.interval_seconds),

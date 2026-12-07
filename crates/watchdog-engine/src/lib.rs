@@ -4,6 +4,7 @@ mod cycle;
 mod delivery;
 mod history_api;
 mod http_api;
+mod maintenance_api;
 mod metrics;
 mod net_probes;
 mod nip17;
