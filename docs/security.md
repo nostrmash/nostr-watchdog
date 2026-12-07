@@ -13,6 +13,9 @@ Nostr Watchdog sends operational alerts. Treat the sender keys, operator token, 
 - GitHub requests are limited to `https` hosts `api.github.com` or `*.github.com`. Other bases are treated as unavailable. Redirects are not followed.
 - Heartbeats use HMAC-SHA256. The current key and, on failure, the previous key are checked. Nonces are stored and a repeat is `401`. A valid older observation is `409` and does not replace newer progress. Equal timestamps keep the first committed row.
 - Operator and status tokens are compared by hashing both sides and comparing the digests. The status body can be signed with `STATUS_SIGNING_SECRET`.
+- The dashboard and the status page are each one HTML document with an inline style and script. A Content Security Policy allows only those two blocks, by hash, and requests to the same origin. It allows no other script, style, frame, form target or host. The pages may not be framed. The script builds the page from text nodes, so a monitor name, an incident reason or an error code from the API is never parsed as HTML.
+- The dashboard keeps the token in the tab's session storage and sends it only as an `Authorization` header. There is no cookie and no session on the server, so another site cannot make a signed-in browser act on the watchdog.
+- The public status routes are off by default. When they are on, they answer with the display name, state and daily uptime of the monitors the catalog marks `public`, and with nothing about any other monitor. A stale result is published as `unknown`.
 - Logs go through the existing redaction idea for token-like fields. Private keys, MLS secrets, and push tokens are not written by this code because it does not hold the latter two. Do not add debug prints of `nsec`, `TELEGRAM_BOT_TOKEN`, `GITHUB_TOKEN`, or authorization headers.
 - The SQLite file is created mode `0600` on Unix. That is filesystem permissions, not encryption. Anyone who can read the file can read alert text and the stored NIP-17 gift wrap.
 - The native helper configures its process-local SOCKS5 proxy before the MDK relay client and runtime start. The proxy bounds handshakes, DNS lookups, and connections separately from established forwarding.
@@ -23,9 +26,11 @@ Nostr Watchdog sends operational alerts. Treat the sender keys, operator token, 
 - D1 and SQLite are not application-level encrypted. A copy of the database is a copy of the alert history.
 - Memory zeroization of secrets is limited. `nsec` values are ordinary `String`s. WASM and a moving garbage-collected host would not honor zeroize anyway. The native process drops them when the request ends, which is not a guarantee against swapping or core dumps.
 - Relay `OK` is not evidence the operator's phone showed the alert.
+- A script running in the dashboard's origin could read the operator token from session storage. The Content Security Policy is the defence against that. Serve the dashboard over HTTPS and from an origin that hosts nothing else, and set `DASHBOARD_ENABLED=false` when you do not use it.
+- `GET /v1/public/status` is unauthenticated when the status page is on. Its answer is reused for 30 seconds, which bounds the database work but not the number of requests. Rate limit it at the proxy or at Cloudflare.
 - Native HTTP, Telegram, and relay sockets resolve once, reject private answers unless the monitor explicitly allows them, and connect to that address while TLS still checks the original name. DNS, TCP, TLS, and the body share one deadline. The Worker `fetch` API cannot pin DNS. Its URL policy rejects literal private hosts before the request, which is weaker than the native pin.
 - Discovery relays never receive a signed NIP-42 identity. Publication relays are signed only after they require authentication, and the original event is resent once with the same id.
-- Operator routes require the operator token. The status reader token can read status, a monitor's check history and uptime, and the metrics page. It cannot list incidents, acknowledge, silence, or onboard.
+- Operator routes require the operator token. The status reader token can read status, the monitor list, a monitor's check history and uptime, and the metrics page. It cannot list incidents, acknowledge, silence, or onboard.
 - Marmot device tokens are wake capabilities. The cryptographic authority handles them. The operational stores retain sanitized delivery evidence and keep the legacy encrypted-token column unused. External diagnostics expose readiness and relay evidence.
 
 ## Dependencies
