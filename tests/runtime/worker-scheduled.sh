@@ -37,12 +37,41 @@ print(sorted(set(usable), key=rank)[0] if usable else "127.0.0.1")
 PY
 )
 worker_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+# Prints a process and everything it started. `npx` starts wrangler, which
+# starts workerd; a signal to `npx` alone leaves both running.
+process_tree() {
+  echo "$1"
+  for child in $(pgrep -P "$1" 2>/dev/null); do
+    process_tree "$child"
+  done
+}
+stop_tree() {
+  tree=$(process_tree "$1")
+  # shellcheck disable=SC2086
+  kill $tree 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 30 ]; do
+    alive=0
+    for pid in $tree; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive=1
+      fi
+    done
+    if [ "$alive" = 0 ]; then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 0.1
+  done
+  # shellcheck disable=SC2086
+  kill -KILL $tree 2>/dev/null || true
+}
 cleanup() {
   if [ -f "${persist:-}/wrangler.log" ]; then
     cp "$persist/wrangler.log" /tmp/wd-last-wrangler.log 2>/dev/null || true
   fi
   if [ -n "${worker_pid:-}" ]; then
-    kill "$worker_pid" 2>/dev/null || true
+    stop_tree "$worker_pid"
     wait "$worker_pid" 2>/dev/null || true
   fi
   if [ -n "${fixture_pid:-}" ]; then
