@@ -17,6 +17,7 @@ pub mod group_auth;
 pub mod heartbeat;
 pub mod http_judge;
 pub mod json_pointer;
+pub mod locations;
 pub mod marmot_conversation;
 pub mod marmot_failure;
 pub mod marmot_recovery;

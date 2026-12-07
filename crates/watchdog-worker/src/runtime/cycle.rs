@@ -4,13 +4,14 @@ use serde_json::Value;
 use watchdog_core::clock::SystemClock;
 use watchdog_core::domain::Destination;
 use watchdog_core::settings::{marmot_enabled_for, Settings};
-use watchdog_engine::{dispatch_transport, run_check_cycle, Dispatch, DispatchKind, Engine};
+use watchdog_engine::{dispatch_transport, run_check_cycle_with, Dispatch, DispatchKind, Engine};
 use worker::console_log;
 
 use crate::d1_store::D1Store;
 use crate::transport_health;
 
 use super::http::WorkerHttp;
+use super::locations::HintedLocations;
 use super::marmot_client::{post_marmot, MarmotCall};
 use super::notifier::WorkerNotifier;
 use super::{now_ms, remaining_timeout};
@@ -47,6 +48,7 @@ pub(super) async fn observe_transport_health(
 pub(super) async fn run_operational_cycle(
     store: &D1Store<'_>,
     notifier: &WorkerNotifier,
+    locations: &HintedLocations,
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     started: i64,
@@ -66,7 +68,9 @@ pub(super) async fn run_operational_cycle(
         notifier,
         clock: &SystemClock,
     };
-    if let Err(error) = run_check_cycle(&engine, &http, started, health_deadline).await {
+    if let Err(error) =
+        run_check_cycle_with(&engine, &http, locations, started, health_deadline).await
+    {
         console_log!("monitoring cycle failed: {error}");
     }
     let message_deadline = health_deadline + 5_000;

@@ -45,6 +45,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(start_maintenance),
         )
         .route("/v1/maintenance", get(maintenance))
+        .route("/v1/probe/{monitor_id}", post(peer_probe))
         .route("/v1/maintenance/{id}/end", post(end_maintenance))
         .route("/metrics", get(metrics))
         .route("/v1/monitors", get(monitors_overview))
@@ -563,6 +564,27 @@ async fn end_maintenance(
         id,
     };
     signed(dispatch(&state, request, None).await)
+}
+
+/// A peer instance asks this one to repeat a check that failed there.
+async fn peer_probe(
+    State(state): State<Arc<AppState>>,
+    Path(monitor_id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+    let settings = load_settings(get);
+    signed(
+        watchdog_engine::peer_probe(
+            &settings,
+            &get,
+            &state.http,
+            header(&headers, "authorization").as_deref(),
+            &monitor_id,
+            now_ms(),
+        )
+        .await,
+    )
 }
 
 async fn metrics(

@@ -16,6 +16,7 @@ use watchdog_notify::marmot_blocker;
 use watchdog_store::{CheckCommit, LoadedMemory, OperationalStore};
 
 use crate::delivery::Notifier;
+use crate::locations::{confirmed, NoLocations, ProbeLocations};
 use crate::probes::{probe_monitor, HttpClient, ProbeBudget, ProbeContext};
 
 /// What one engine pass borrows from its runtime. `get` reads one
@@ -36,6 +37,7 @@ impl<S, N, C, G> Clone for Engine<'_, S, N, C, G> {
 
 impl<S, N, C, G> Copy for Engine<'_, S, N, C, G> {}
 
+/// One check cycle from this location alone.
 pub async fn run_check_cycle<S, H, N, C, G>(
     engine: &Engine<'_, S, N, C, G>,
     http: &H,
@@ -45,6 +47,26 @@ pub async fn run_check_cycle<S, H, N, C, G>(
 where
     S: OperationalStore,
     H: HttpClient,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    run_check_cycle_with(engine, http, &NoLocations, now, deadline_ms).await
+}
+
+/// One check cycle. A check that fails here is repeated from `locations`
+/// before it counts, when there are any.
+pub async fn run_check_cycle_with<S, H, L, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
+    http: &H,
+    locations: &L,
+    now: i64,
+    deadline_ms: i64,
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    H: HttpClient,
+    L: ProbeLocations,
     N: Notifier,
     C: Clock,
     G: Fn(&str) -> String,
@@ -133,6 +155,14 @@ where
                         dns_resolver: &settings.dns_resolver,
                     },
                     http,
+                )
+                .await;
+                let result = confirmed(
+                    locations,
+                    settings,
+                    monitor,
+                    result,
+                    deadline_ms.saturating_sub(clock.unix_ms()),
                 )
                 .await;
                 Ok::<_, &'static str>((monitor, before, result))

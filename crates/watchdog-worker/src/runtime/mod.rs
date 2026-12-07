@@ -17,6 +17,7 @@ use crate::transport_health;
 mod api;
 mod cycle;
 mod http;
+mod locations;
 mod marmot_client;
 mod marmot_routes;
 mod notifier;
@@ -25,6 +26,7 @@ mod relay;
 use api::{api_request, exact_response, operator_authorized, runtime_fence, schema_error};
 use cycle::{drive_marmot_lifecycle, observe_transport_health, run_operational_cycle};
 use http::{encode_body, WorkerHttp};
+use locations::HintedLocations;
 use marmot_routes::{cloudflare_migrate, cloudflare_onboard, inspect_marmot_operation};
 use notifier::WorkerNotifier;
 
@@ -63,6 +65,26 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             }
             _ => {}
         }
+    }
+    // Another instance asks this one to repeat a check. Nothing is stored.
+    if let (Method::Post, Some(monitor_id)) = (req.method(), path.strip_prefix("/v1/probe/")) {
+        let Ok(vars) = read_config(&env) else {
+            return Response::error("catalog_configuration_invalid", 503);
+        };
+        let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+        let settings = load_settings(get);
+        let authorization = req.headers().get("authorization").ok().flatten();
+        return exact_response(
+            watchdog_engine::peer_probe(
+                &settings,
+                &get,
+                &WorkerHttp,
+                authorization.as_deref(),
+                monitor_id,
+                now_ms(),
+            )
+            .await,
+        );
     }
     let Ok(db) = env.d1("DB") else {
         if req.method() == Method::Get && path == "/readyz" {
@@ -285,8 +307,9 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
         }
         return Ok(());
     }
+    let locations = HintedLocations::from_env(&env, &get);
     futures_util::join!(
-        run_operational_cycle(&store, &notifier, &settings, &get, started),
+        run_operational_cycle(&store, &notifier, &locations, &settings, &get, started),
         drive_marmot_lifecycle(&store, &notifier, &settings, &get, started),
         observe_transport_health(&store, &notifier, &settings, &get, started),
     );

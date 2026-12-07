@@ -7,7 +7,7 @@ use tracing::info;
 use watchdog_core::clock::SystemClock;
 use watchdog_core::domain::Destination;
 use watchdog_core::settings::load_settings;
-use watchdog_engine::{run_update_cycle, Dispatch, DispatchKind, Engine};
+use watchdog_engine::{run_update_cycle, Dispatch, DispatchKind, Engine, PeerLocations};
 
 use crate::notifier::native_notifier;
 use crate::{marmot, now_ms, AppState};
@@ -74,7 +74,8 @@ pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atomi
         let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
         let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
         let notifier = native_notifier(&state, settings.timeout_ms);
-        if let Err(error) = watchdog_engine::run_check_cycle(
+        let peers = PeerLocations::from_config(&state.http, &settings, &get);
+        if let Err(error) = watchdog_engine::run_check_cycle_with(
             &Engine {
                 store: &state.store,
                 settings: &settings,
@@ -83,6 +84,7 @@ pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atomi
                 clock: &SystemClock,
             },
             &state.http,
+            &peers,
             now_ms(),
             now_ms() + 55_000,
         )

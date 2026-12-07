@@ -24,6 +24,9 @@ pub struct Settings {
     /// Seconds a critical incident may stay unacknowledged before the
     /// project's secondary webhook is paged. Zero never pages it.
     pub secondary_page_seconds: i64,
+    /// How many locations must fail before a failure counts. Zero asks for a
+    /// majority of this location and the others.
+    pub probe_quorum: i64,
     pub unknown_threshold: i64,
     pub delivery_claim_ms: i64,
     pub scheduler_stale_seconds: i64,
@@ -104,6 +107,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
         ),
         reminder_seconds: clamp_i64(read_int(&get, "CRITICAL_REMINDER_SECONDS", 0), 0, 604_800),
         secondary_page_seconds: secondary_page_seconds(read_int(&get, "SECONDARY_PAGE_SECONDS", 0)),
+        probe_quorum: clamp_i64(read_int(&get, "PROBE_QUORUM", 0), 0, 5),
         unknown_threshold: clamp_i64(read_int(&get, "UNKNOWN_THRESHOLD", 5), 2, 100),
         delivery_claim_ms: clamp_i64(
             read_int(&get, "DELIVERY_CLAIM_MS", 120_000),
@@ -272,6 +276,10 @@ pub const CONFIG_KEYS: &[&str] = &[
     "WEBHOOKS",
     "SECONDARY_WEBHOOKS",
     "SECONDARY_PAGE_SECONDS",
+    "PROBE_LOCATIONS",
+    "PROBE_QUORUM",
+    "PROBE_PEERS",
+    "PROBE_PEER_TOKEN",
     "WEBHOOK_SIGNING_SECRET",
     "OPERATOR_TOKEN",
     "MARMOT_OPERATOR_TOKEN",
@@ -710,6 +718,36 @@ mod tests {
             Destination::Webhook,
             Critical
         ));
+    }
+
+    #[test]
+    fn the_quorum_defaults_to_a_majority_and_the_location_settings_are_read() {
+        let quorum = |value: &'static str| {
+            load_settings(move |key| {
+                if key == "PROBE_QUORUM" {
+                    value.to_string()
+                } else {
+                    String::new()
+                }
+            })
+            .probe_quorum
+        };
+        // Zero asks for a majority of the locations there are.
+        assert_eq!(quorum(""), 0);
+        assert_eq!(quorum("-2"), 0);
+        assert_eq!(quorum("many"), 0);
+        assert_eq!(quorum("2"), 2);
+        assert_eq!(quorum("40"), 5);
+        // Both runtimes read only the settings named here, and a catalog may
+        // not use one of them as a probe credential or a check target.
+        for name in [
+            "PROBE_QUORUM",
+            "PROBE_LOCATIONS",
+            "PROBE_PEERS",
+            "PROBE_PEER_TOKEN",
+        ] {
+            assert!(CONFIG_KEYS.contains(&name), "{name}");
+        }
     }
 
     #[test]
