@@ -17,6 +17,7 @@ use watchdog_store::{
 use worker::{D1Database, D1PreparedStatement};
 
 mod heartbeat;
+mod history;
 mod incident;
 mod lease;
 mod marmot;
@@ -438,5 +439,41 @@ impl OperationalStore for D1Store<'_> {
 
     async fn count_delivery_pressure(&self, now: i64) -> Result<(i64, i64), StoreError> {
         D1Store::count_delivery_pressure(self, now).await
+    }
+
+    async fn recent_checks(
+        &self,
+        monitor_id: &str,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<watchdog_store::CheckSample>, StoreError> {
+        D1Store::recent_checks(self, monitor_id, before, limit).await
+    }
+
+    async fn check_totals_since(
+        &self,
+        monitor_id: &str,
+        since: i64,
+    ) -> Result<watchdog_store::CheckTotals, StoreError> {
+        D1Store::check_totals_since(self, monitor_id, since).await
+    }
+
+    async fn daily_totals(
+        &self,
+        monitor_id: &str,
+        from_day: i64,
+    ) -> Result<Vec<watchdog_store::DayTotals>, StoreError> {
+        D1Store::daily_totals(self, monitor_id, from_day).await
+    }
+
+    async fn list_incidents(
+        &self,
+        filter: &watchdog_store::IncidentFilter<'_>,
+    ) -> Result<Vec<watchdog_store::IncidentRecord>, StoreError> {
+        D1Store::list_incidents(self, filter).await
+    }
+
+    async fn metrics(&self) -> Result<watchdog_store::MetricsSnapshot, StoreError> {
+        D1Store::metrics(self).await
     }
 }

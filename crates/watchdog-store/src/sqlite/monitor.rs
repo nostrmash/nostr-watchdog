@@ -104,6 +104,7 @@ impl SqliteStore {
             now,
             notices,
             alerts,
+            record_history,
         } = *commit;
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
@@ -143,6 +144,33 @@ impl SqliteStore {
         if changed == 0 {
             tx.rollback()?;
             return Ok(CommitOutcome { committed: false });
+        }
+        if record_history {
+            let status = check.status.as_str();
+            tx.execute(
+                sql::history::RECORD_ROLLUP,
+                params![
+                    monitor_id,
+                    sql::history::day_of(now),
+                    status,
+                    check.latency_ms,
+                    next_generation,
+                    commit_token,
+                    now,
+                ],
+            )?;
+            tx.execute(
+                sql::history::RECORD_CHECK,
+                params![
+                    monitor_id,
+                    now,
+                    status,
+                    check.latency_ms,
+                    check.error_class,
+                    next_generation,
+                    commit_token,
+                ],
+            )?;
         }
         for item in notices {
             match item.event {

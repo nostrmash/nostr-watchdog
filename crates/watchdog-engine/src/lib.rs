@@ -2,7 +2,9 @@
 
 mod cycle;
 mod delivery;
+mod history_api;
 mod http_api;
+mod metrics;
 mod net_probes;
 mod nip17;
 mod probes;
@@ -15,7 +17,7 @@ pub use delivery::{
 };
 pub use http_api::{
     handle, monitor_diagnostics, ApiError, ApiRequest, ApiResponse, MarmotControl,
-    UnconnectedMarmot,
+    UnconnectedMarmot, JSON_CONTENT_TYPE,
 };
 pub use nip17::{deliver_nip17, InboxFrames, RelayIo};
 pub use probes::{ConnectRequest, HttpClient, ProbeRequest, ProbeResponse, UNSUPPORTED};

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
@@ -37,6 +37,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/outbox/{id}/retry", post(retry_outbox))
         .route("/v1/diagnostics/marmot/onboard", post(onboard))
         .route("/v1/incidents/{id}/{action}", post(incident))
+        .route("/v1/incidents", get(incidents))
+        .route("/v1/monitors/{monitor_id}/history", get(monitor_history))
+        .route("/v1/monitors/{monitor_id}/uptime", get(monitor_uptime))
+        .route("/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn(request_deadline))
         .with_state(state)
@@ -477,11 +481,61 @@ async fn dispatch(state: &AppState, request: ApiRequest, _body: Option<Bytes>) -
     .await
 }
 
+async fn incidents(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let request = ApiRequest::Incidents {
+        authorization: header(&headers, "authorization"),
+        query: query.unwrap_or_default(),
+    };
+    signed(dispatch(&state, request, None).await)
+}
+
+async fn monitor_history(
+    State(state): State<Arc<AppState>>,
+    Path(monitor_id): Path<String>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let request = ApiRequest::MonitorHistory {
+        authorization: header(&headers, "authorization"),
+        monitor_id,
+        query: query.unwrap_or_default(),
+    };
+    signed(dispatch(&state, request, None).await)
+}
+
+async fn monitor_uptime(
+    State(state): State<Arc<AppState>>,
+    Path(monitor_id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let request = ApiRequest::MonitorUptime {
+        authorization: header(&headers, "authorization"),
+        monitor_id,
+    };
+    signed(dispatch(&state, request, None).await)
+}
+
+async fn metrics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let request = ApiRequest::Metrics {
+        authorization: header(&headers, "authorization"),
+    };
+    signed(dispatch(&state, request, None).await)
+}
+
+/// The exact bytes and content type the shared API produced, with the status
+/// signature when there is one.
 fn signed(response: ApiResponse) -> (StatusCode, HeaderMap, Bytes) {
     let mut headers = HeaderMap::new();
     headers.insert(
         axum::http::header::CONTENT_TYPE,
-        "application/json".parse().expect("content type"),
+        axum::http::HeaderValue::from_static(response.content_type),
     );
     if let Some(signature) = response.signature {
         if let Ok(value) = signature.parse() {

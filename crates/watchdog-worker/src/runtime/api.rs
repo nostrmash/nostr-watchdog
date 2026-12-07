@@ -10,7 +10,7 @@ use super::http::read_limited;
 
 pub(super) fn exact_json(response: ApiResponse) -> Result<Response> {
     let headers = Headers::new();
-    headers.set("content-type", "application/json")?;
+    headers.set("content-type", response.content_type)?;
     if let Some(signature) = &response.signature {
         headers.set("x-watchdog-signature", signature)?;
     }
@@ -31,6 +31,13 @@ pub(super) fn operator_authorized(header: &Option<String>, operator: &str) -> bo
     watchdog_core::crypto::operator_authorized(header.as_deref().unwrap_or(""), operator)
 }
 
+fn raw_query(req: &Request) -> String {
+    req.url()
+        .ok()
+        .and_then(|url| url.query().map(str::to_string))
+        .unwrap_or_default()
+}
+
 pub(super) async fn api_request(
     req: &mut Request,
     operator: &str,
@@ -45,6 +52,24 @@ pub(super) async fn api_request(
             authorization,
             marmot_supported,
         }),
+        (Method::Get, ["metrics"]) => Some(ApiRequest::Metrics { authorization }),
+        (Method::Get, ["v1", "incidents"]) => Some(ApiRequest::Incidents {
+            authorization,
+            query: raw_query(req),
+        }),
+        (Method::Get, ["v1", "monitors", monitor_id, "history"]) => {
+            Some(ApiRequest::MonitorHistory {
+                authorization,
+                monitor_id: (*monitor_id).to_string(),
+                query: raw_query(req),
+            })
+        }
+        (Method::Get, ["v1", "monitors", monitor_id, "uptime"]) => {
+            Some(ApiRequest::MonitorUptime {
+                authorization,
+                monitor_id: (*monitor_id).to_string(),
+            })
+        }
         (Method::Get, ["v1", "outbox", "failed"]) => {
             Some(ApiRequest::FailedOutbox { authorization })
         }
@@ -191,6 +216,7 @@ pub(super) async fn runtime_fence(store: &D1Store<'_>, now: i64) -> Result<Respo
             now,
             notices: &[],
             alerts: &[],
+            record_history: false,
         })
         .await
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
@@ -204,6 +230,7 @@ pub(super) async fn runtime_fence(store: &D1Store<'_>, now: i64) -> Result<Respo
             now,
             notices: &[],
             alerts: &[],
+            record_history: false,
         })
         .await
         .map_err(|error| worker::Error::RustError(error.to_string()))?;

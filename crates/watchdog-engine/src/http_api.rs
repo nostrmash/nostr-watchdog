@@ -73,6 +73,25 @@ pub enum ApiRequest {
         marmot_supported: bool,
         startup_grace: bool,
     },
+    /// The recent checks of one monitor. `query` is the raw query string.
+    MonitorHistory {
+        authorization: Option<String>,
+        monitor_id: String,
+        query: String,
+    },
+    MonitorUptime {
+        authorization: Option<String>,
+        monitor_id: String,
+    },
+    /// Open and closed incidents. `query` is the raw query string.
+    Incidents {
+        authorization: Option<String>,
+        query: String,
+    },
+    /// The Prometheus text page.
+    Metrics {
+        authorization: Option<String>,
+    },
     Rejected {
         status: u16,
         error: &'static str,
@@ -87,7 +106,13 @@ pub struct ApiResponse {
     /// Exact JSON bytes the caller must send. The status HMAC covers these bytes.
     pub body_bytes: Vec<u8>,
     pub signature: Option<String>,
+    /// The `content-type` of `body_bytes`. Every route but the metrics page
+    /// answers JSON.
+    pub content_type: &'static str,
 }
+
+/// The `content-type` of a JSON answer.
+pub const JSON_CONTENT_TYPE: &str = "application/json";
 
 pub struct ApiError;
 
@@ -225,6 +250,43 @@ where
             startup_grace,
         } => ready(store, settings, get, marmot_supported, startup_grace, now).await,
         ApiRequest::Rejected { status, error } => json_response(status, json!({"error": error})),
+        ApiRequest::MonitorHistory {
+            authorization,
+            monitor_id,
+            query,
+        } => {
+            crate::history_api::history(
+                store,
+                settings,
+                get,
+                authorization.as_deref(),
+                &monitor_id,
+                &query,
+                now,
+            )
+            .await
+        }
+        ApiRequest::MonitorUptime {
+            authorization,
+            monitor_id,
+        } => {
+            crate::history_api::uptime(
+                store,
+                settings,
+                get,
+                authorization.as_deref(),
+                &monitor_id,
+                now,
+            )
+            .await
+        }
+        ApiRequest::Incidents {
+            authorization,
+            query,
+        } => crate::history_api::incidents(store, get, authorization.as_deref(), &query).await,
+        ApiRequest::Metrics { authorization } => {
+            crate::history_api::metrics_page(store, settings, get, authorization.as_deref()).await
+        }
         ApiRequest::NotFound => json_response(404, json!({"error": "not_found"})),
     }
 }
@@ -960,7 +1022,7 @@ fn destination_flags(
     flags
 }
 
-fn authorize(
+pub(crate) fn authorize(
     get: &impl Fn(&str) -> String,
     authorization: Option<&str>,
     status_scope: bool,
@@ -1086,12 +1148,13 @@ async fn relays<S: OperationalStore>(
     }
 }
 
-fn json_response(status: u16, body: Value) -> ApiResponse {
+pub(crate) fn json_response(status: u16, body: Value) -> ApiResponse {
     let body_bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
     ApiResponse {
         status,
         body,
         body_bytes,
         signature: None,
+        content_type: JSON_CONTENT_TYPE,
     }
 }

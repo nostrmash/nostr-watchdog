@@ -41,6 +41,8 @@ pub struct Settings {
     pub emergency_disable_marmot: bool,
     pub emergency_disable_telegram: bool,
     pub emergency_disable_webhook: bool,
+    /// Whether each check is added to its monitor's history and daily totals.
+    pub check_history: bool,
 }
 
 /// Answers the JSON form of DNS over HTTPS.
@@ -139,6 +141,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
         emergency_disable_marmot: truthy(&get("EMERGENCY_DISABLE_MARMOT")),
         emergency_disable_telegram: truthy(&get("EMERGENCY_DISABLE_TELEGRAM")),
         emergency_disable_webhook: truthy(&get("EMERGENCY_DISABLE_WEBHOOK")),
+        check_history: get("CHECK_HISTORY") != "false",
     }
 }
 
@@ -222,6 +225,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "GITHUB_TOKEN",
     "PRIVATE_NETWORK_PROFILE",
     "DNS_RESOLVER_URL",
+    "CHECK_HISTORY",
     "RUNBOOK_BASE_URL",
     "ENVIRONMENT",
     "MARMOT_SYNC_SECONDS",

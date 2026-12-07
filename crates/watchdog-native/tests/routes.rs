@@ -10,9 +10,10 @@ use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use watchdog_core::crypto::{canonical_heartbeat, hmac_sha256_hex, verify_hmac_sha256};
+use watchdog_core::domain::{check_result, MonitorStatus};
 use watchdog_native::http_client::ReqwestClient;
 use watchdog_native::{routes, AppState};
-use watchdog_store::SqliteStore;
+use watchdog_store::{CheckCommit, SqliteStore};
 
 const OPERATOR: &str = "operator-token-for-route-tests";
 const HEARTBEAT_KEY: &str = "heartbeat-key-for-route-tests-0001";
@@ -145,6 +146,10 @@ async fn operator_routes_require_the_operator_token() {
         "/v1/outbox/alt_missing",
         "/v1/diagnostics/relays?project=smartflowsocial",
         "/v1/diagnostics/marmot?project=smartflowsocial",
+        "/v1/incidents",
+        "/v1/monitors/sfs-web/history",
+        "/v1/monitors/sfs-web/uptime",
+        "/metrics",
     ];
     for path in reads {
         for token in [None, Some("wrong-token")] {
@@ -225,6 +230,83 @@ async fn an_operator_can_read_diagnostics_and_the_outbox() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn history_uptime_incidents_and_metrics_are_served_over_http() {
+    let server = Server::start(&[("ENABLE_SFS_WEB", "true")]).await;
+    let now = watchdog_native::now_ms();
+    for (age_ms, status, latency_ms) in [
+        (120_000, MonitorStatus::Healthy, Some(80)),
+        (60_000, MonitorStatus::Down, None),
+    ] {
+        let mut loaded = server.store.load_memory("sfs-web").unwrap();
+        loaded.memory.status = status;
+        let check = check_result(status, None, "summary", latency_ms, None);
+        let committed = server
+            .store
+            .commit_check(&CheckCommit {
+                monitor_id: "sfs-web",
+                project_id: "smartflowsocial",
+                previous_generation: loaded.generation,
+                memory: &loaded.memory,
+                check: &check,
+                now: now - age_ms,
+                notices: &[],
+                alerts: &[],
+                record_history: true,
+            })
+            .unwrap()
+            .committed;
+        assert!(committed);
+    }
+
+    let history = server
+        .get("/v1/monitors/sfs-web/history?limit=1", Some(OPERATOR))
+        .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    assert_eq!(history.headers()["content-type"], "application/json");
+    let history = body(history).await;
+    assert_eq!(history["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(history["checks"][0]["status"], "down");
+    assert_eq!(history["nextBefore"], json!(now - 60_000));
+
+    let refused = server
+        .get("/v1/monitors/sfs-web/history?limit=0", Some(OPERATOR))
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let unknown = server
+        .get("/v1/monitors/no-such-monitor/uptime", Some(OPERATOR))
+        .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    let uptime = body(
+        server
+            .get("/v1/monitors/sfs-web/uptime", Some(OPERATOR))
+            .await,
+    )
+    .await;
+    assert_eq!(uptime["windows"]["24h"]["checks"], 2);
+    assert_eq!(uptime["windows"]["24h"]["uptime"], json!(0.5));
+    assert_eq!(uptime["windows"]["90d"]["averageLatencyMs"], 80);
+
+    let incidents = server
+        .get("/v1/incidents?status=open", Some(OPERATOR))
+        .await;
+    assert_eq!(incidents.status(), StatusCode::OK);
+    assert_eq!(body(incidents).await["incidents"], json!([]));
+
+    let metrics = server.get("/metrics", Some(OPERATOR)).await;
+    assert_eq!(metrics.status(), StatusCode::OK);
+    assert_eq!(
+        metrics.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let text = metrics.text().await.unwrap();
+    assert!(text.starts_with("# HELP watchdog_build_info "));
+    assert!(text.contains(
+        "watchdog_monitor_status{project=\"smartflowsocial\",monitor=\"sfs-web\",status=\"down\"} 1\n"
+    ));
 }
 
 #[tokio::test]

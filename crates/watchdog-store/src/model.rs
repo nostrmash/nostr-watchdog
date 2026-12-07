@@ -2,6 +2,7 @@
 
 use thiserror::Error;
 use watchdog_core::domain::{AlertClass, DeliveryState, Destination, MonitorMemory, Severity};
+use watchdog_core::status::RunView;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -236,4 +237,112 @@ pub struct MarmotDiagnostics {
     pub recipient_token_ready: Option<bool>,
     pub pending_messages: i64,
     pub pending_pushes: i64,
+}
+
+/// One recorded check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckSample {
+    pub checked_at: i64,
+    pub status: String,
+    pub latency_ms: Option<i64>,
+    pub error_class: Option<String>,
+}
+
+/// Check counts and latency over a period.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckTotals {
+    pub checks: i64,
+    pub healthy: i64,
+    pub degraded: i64,
+    pub down: i64,
+    /// Checks that could not judge the service: unknown or misconfigured.
+    pub inconclusive: i64,
+    pub latency_sum_ms: i64,
+    pub latency_count: i64,
+    pub latency_max_ms: Option<i64>,
+}
+
+impl CheckTotals {
+    pub fn add(&mut self, other: &Self) {
+        self.checks += other.checks;
+        self.healthy += other.healthy;
+        self.degraded += other.degraded;
+        self.down += other.down;
+        self.inconclusive += other.inconclusive;
+        self.latency_sum_ms += other.latency_sum_ms;
+        self.latency_count += other.latency_count;
+        self.latency_max_ms = match (self.latency_max_ms, other.latency_max_ms) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (left, right) => left.or(right),
+        };
+    }
+
+    /// The share of conclusive checks that found the service answering. A
+    /// degraded check counts as answering. An inconclusive check counts on
+    /// neither side. `None` when no check was conclusive.
+    pub fn uptime(&self) -> Option<f64> {
+        let up = self.healthy + self.degraded;
+        let conclusive = up + self.down;
+        (conclusive > 0).then(|| up as f64 / conclusive as f64)
+    }
+
+    pub fn average_latency_ms(&self) -> Option<i64> {
+        (self.latency_count > 0).then(|| self.latency_sum_ms / self.latency_count)
+    }
+}
+
+/// The check totals of one UTC day. `day` is its first millisecond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DayTotals {
+    pub day: i64,
+    pub totals: CheckTotals,
+}
+
+/// One incident, open or closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncidentRecord {
+    pub id: String,
+    pub monitor_id: String,
+    pub project_id: String,
+    pub status: String,
+    pub kind: String,
+    pub severity: String,
+    pub opened_at: i64,
+    pub closed_at: Option<i64>,
+    pub open_reason: String,
+    pub close_reason: Option<String>,
+    pub reminder_count: i64,
+    pub acked_at: Option<i64>,
+    pub silenced_until: Option<i64>,
+}
+
+/// The stored state of one monitor, as the metrics page reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorGauge {
+    pub monitor_id: String,
+    pub project_id: String,
+    pub status: String,
+    pub last_check_at: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub last_latency_ms: Option<i64>,
+    pub consecutive_failures: i64,
+}
+
+/// A count under two labels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelledCount {
+    pub first: String,
+    pub second: String,
+    pub count: i64,
+}
+
+/// Everything the metrics page reads from the store.
+#[derive(Clone, Debug, Default)]
+pub struct MetricsSnapshot {
+    pub monitors: Vec<MonitorGauge>,
+    /// Open incidents per `(project, severity)`.
+    pub open_incidents: Vec<LabelledCount>,
+    /// Outbox rows per `(destination, state)`.
+    pub outbox: Vec<LabelledCount>,
+    pub runs: Vec<RunView>,
 }

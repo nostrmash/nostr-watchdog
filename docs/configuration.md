@@ -95,25 +95,25 @@ The tree ships sample monitors with every enable flag set to `false`. Their URLs
 
 ## Secrets
 
-| Name                           | When you need it               | Purpose                                                                                  |
-| ------------------------------ | ------------------------------ | ---------------------------------------------------------------------------------------- |
-| `OPERATOR_TOKEN`               | operator routes                | Bearer token for diagnostics, status, silence, and ack                                   |
-| `MARMOT_OPERATOR_TOKEN`        | Cloudflare Marmot              | Separate bearer token for the internal Marmot Durable Object binding                     |
-| `MARMOT_STORAGE_KEY`           | Cloudflare Marmot              | 32-byte key encoded as 64 hex characters. Keep it with the original Marmot namespace     |
-| `STATUS_READ_TOKEN`            | `GET /v1/status` only          | Optional bearer for an external uptime check. It cannot ack, retry, or send a test alert |
-| `READ_GATEWAY_HEALTH_TOKEN`    | deep read-gateway probe        | Sent only to that monitor's URL. Leave empty while the deep monitor is disabled          |
-| `PUBLISH_GATEWAY_HEALTH_TOKEN` | deep publish-gateway probe     | Separate from the read token and from the gateway's publish API token                    |
-| `STATUS_SIGNING_SECRET`        | a signed status body           | HMAC key for `X-Watchdog-Signature` on `GET /v1/status`                                  |
-| sender `nsec` bindings         | sending for that project       | Project sender for Marmot and optional NIP-17 delivery                                   |
-| `HEARTBEAT_KEYS`               | a heartbeat monitor is enabled | JSON object of monitor id to a secret of at least 32 characters                          |
-| `HEARTBEAT_KEYS_PREVIOUS`      | key rotation                   | Same shape. Use `{}` when nothing is rotating                                            |
-| `ALBY_AUTH_TOKEN`              | an `alby_hub` monitor          | Read-only Hub JWT. Empty until then                                                      |
-| `BTCPAY_API_KEY`               | version and processor detail   | Separate read-only Greenfield key. Empty skips server info                               |
-| `TELEGRAM_BOT_TOKEN`           | Telegram                       | Bot token. Empty disables Telegram                                                       |
-| `TELEGRAM_CHAT_IDS`            | Telegram                       | JSON object of project id to a numeric chat id                                           |
-| `WEBHOOKS`                     | a webhook                      | JSON object of project id to a webhook target                                            |
-| `WEBHOOK_SIGNING_SECRET`       | a signed JSON webhook          | HMAC key of at least 32 characters for `X-Watchdog-Signature` on webhook requests        |
-| `GITHUB_TOKEN`                 | optional                       | Raises the GitHub API rate limit. Empty uses the anonymous limit                         |
+| Name                           | When you need it               | Purpose                                                                                                                                          |
+| ------------------------------ | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `OPERATOR_TOKEN`               | operator routes                | Bearer token for diagnostics, status, silence, and ack                                                                                           |
+| `MARMOT_OPERATOR_TOKEN`        | Cloudflare Marmot              | Separate bearer token for the internal Marmot Durable Object binding                                                                             |
+| `MARMOT_STORAGE_KEY`           | Cloudflare Marmot              | 32-byte key encoded as 64 hex characters. Keep it with the original Marmot namespace                                                             |
+| `STATUS_READ_TOKEN`            | read-only routes               | Optional bearer for `GET /v1/status`, monitor history and uptime, and `GET /metrics`. It cannot list incidents, ack, retry, or send a test alert |
+| `READ_GATEWAY_HEALTH_TOKEN`    | deep read-gateway probe        | Sent only to that monitor's URL. Leave empty while the deep monitor is disabled                                                                  |
+| `PUBLISH_GATEWAY_HEALTH_TOKEN` | deep publish-gateway probe     | Separate from the read token and from the gateway's publish API token                                                                            |
+| `STATUS_SIGNING_SECRET`        | a signed status body           | HMAC key for `X-Watchdog-Signature` on `GET /v1/status`                                                                                          |
+| sender `nsec` bindings         | sending for that project       | Project sender for Marmot and optional NIP-17 delivery                                                                                           |
+| `HEARTBEAT_KEYS`               | a heartbeat monitor is enabled | JSON object of monitor id to a secret of at least 32 characters                                                                                  |
+| `HEARTBEAT_KEYS_PREVIOUS`      | key rotation                   | Same shape. Use `{}` when nothing is rotating                                                                                                    |
+| `ALBY_AUTH_TOKEN`              | an `alby_hub` monitor          | Read-only Hub JWT. Empty until then                                                                                                              |
+| `BTCPAY_API_KEY`               | version and processor detail   | Separate read-only Greenfield key. Empty skips server info                                                                                       |
+| `TELEGRAM_BOT_TOKEN`           | Telegram                       | Bot token. Empty disables Telegram                                                                                                               |
+| `TELEGRAM_CHAT_IDS`            | Telegram                       | JSON object of project id to a numeric chat id                                                                                                   |
+| `WEBHOOKS`                     | a webhook                      | JSON object of project id to a webhook target                                                                                                    |
+| `WEBHOOK_SIGNING_SECRET`       | a signed JSON webhook          | HMAC key of at least 32 characters for `X-Watchdog-Signature` on webhook requests                                                                |
+| `GITHUB_TOKEN`                 | optional                       | Raises the GitHub API rate limit. Empty uses the anonymous limit                                                                                 |
 
 `secrets.required` makes Wrangler refuse to start when a name is missing. An empty value is still present. Heartbeats fail closed when `HEARTBEAT_KEYS` is empty. Vendor calls that need a token report `misconfigured` instead of healthy.
 
@@ -146,6 +146,7 @@ Rotation: copy the current JSON to `HEARTBEAT_KEYS_PREVIOUS`, put the new JSON i
 | `TELEGRAM_CRITICAL_MODE`     | `dual`                                 | `dual` or `nostr_fallback`                                                                                                                                                                                                  |
 | `PRIVATE_NETWORK_PROFILE`    | `false`                                | `true` allows HTTP and private addresses. Leave this false for public probes                                                                                                                                                |
 | `DNS_RESOLVER_URL`           | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS endpoint that answers `dns` checks in JSON (`application/dns-json`). Google's `https://dns.google/resolve` also works                                                                                        |
+| `CHECK_HISTORY`              | `true`                                 | `false` stops recording each check in the monitor's history and daily totals. See [check history](operations.md#check-history-uptime-and-metrics)                                                                           |
 | `RUNBOOK_BASE_URL`           | empty                                  | HTTPS origin prepended to each monitor's runbook path                                                                                                                                                                       |
 | `GITHUB_API_BASE`            | `https://api.github.com`               | Only `api.github.com` or a `*.github.com` HTTPS host is accepted                                                                                                                                                            |
 

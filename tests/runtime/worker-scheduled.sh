@@ -249,6 +249,52 @@ print("incident", open_rows[0]["id"])
 open(persist + "/incident", "w").write(open_rows[0]["id"])
 PY
 
+echo "check history, uptime, incidents and metrics on D1"
+d1 "SELECT (SELECT COUNT(*) FROM check_history WHERE monitor_id = 'sfs-web') AS checks,
+           (SELECT COUNT(*) FROM check_history WHERE monitor_id = 'sfs-web' AND status = 'down') AS down,
+           (SELECT COUNT(*) FROM check_rollups WHERE monitor_id = 'sfs-web') AS days,
+           (SELECT SUM(checks) FROM check_rollups WHERE monitor_id = 'sfs-web') AS counted,
+           (SELECT SUM(down) FROM check_rollups WHERE monitor_id = 'sfs-web') AS counted_down" >"$persist/history-rows.json"
+base="http://127.0.0.1:${worker_port}"
+curl -sS -H "$status_auth_header" "$base/v1/monitors/sfs-web/history?limit=1" -o "$persist/history.json"
+curl -sS -H "$status_auth_header" "$base/v1/monitors/sfs-web/uptime" -o "$persist/uptime.json"
+curl -sS -H "authorization: Bearer runtime-operator-token" "$base/v1/incidents?status=open&monitor=sfs-web" -o "$persist/incidents.json"
+curl -sS -o /dev/null -w "%{http_code}" -H "$status_auth_header" "$base/v1/incidents" >"$persist/incidents-reader.code"
+curl -sS -o /dev/null -w "%{http_code}" "$base/metrics" >"$persist/metrics-anonymous.code"
+curl -sS -o /dev/null -w "%{http_code}" -H "$status_auth_header" "$base/v1/monitors/sfs-web/history?limit=0" >"$persist/history-bad.code"
+curl -sS -D "$persist/metrics.headers" -H "$status_auth_header" "$base/metrics" -o "$persist/metrics.txt"
+python3 - "$persist" <<'HISTORY'
+import json, sys
+from pathlib import Path
+persist = Path(sys.argv[1])
+rows = json.loads((persist / "history-rows.json").read_text())[0]["results"][0]
+# Both checks answered 500. Each is one history row and one count in the day.
+assert rows["checks"] == rows["down"] == rows["counted"] == rows["counted_down"] == 2, rows
+assert rows["days"] in (1, 2), rows
+history = json.loads((persist / "history.json").read_text())
+assert history["monitorId"] == "sfs-web" and history["recording"] is True, history
+assert len(history["checks"]) == 1 and history["checks"][0]["status"] == "down", history
+assert history["nextBefore"] == history["checks"][0]["at"], history
+uptime = json.loads((persist / "uptime.json").read_text())
+for window in ("24h", "7d", "30d", "90d"):
+    totals = uptime["windows"][window]
+    assert totals["checks"] == 2 and totals["down"] == 2 and totals["uptime"] == 0, (window, totals)
+assert sum(day["checks"] for day in uptime["days"]) == 2, uptime
+incidents = json.loads((persist / "incidents.json").read_text())["incidents"]
+assert len(incidents) == 1, incidents
+assert incidents[0]["monitorId"] == "sfs-web" and incidents[0]["status"] == "open", incidents
+assert incidents[0]["closedAt"] is None and incidents[0]["durationMs"] is None, incidents
+assert (persist / "incidents-reader.code").read_text() == "401"
+assert (persist / "metrics-anonymous.code").read_text() == "401"
+assert (persist / "history-bad.code").read_text() == "400"
+headers = (persist / "metrics.headers").read_text().lower()
+assert "content-type: text/plain; version=0.0.4; charset=utf-8" in headers, headers
+metrics = (persist / "metrics.txt").read_text()
+assert 'watchdog_monitor_status{project="smartflowsocial",monitor="sfs-web",status="down"} 1\n' in metrics, metrics
+assert 'watchdog_incidents_open{project="smartflowsocial",severity="critical"} 1\n' in metrics, metrics
+assert 'watchdog_job_last_run_failed{job="checks"} 0\n' in metrics, metrics
+HISTORY
+
 echo "acknowledging an incident while a scheduled reminder is in flight"
 incident=$(cat "$persist/incident")
 d1 "UPDATE incidents SET opened_at = opened_at - 60000 WHERE id = '${incident}'; UPDATE monitor_state SET last_check_at = 0 WHERE monitor_id = 'sfs-web';" >/dev/null

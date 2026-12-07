@@ -71,6 +71,18 @@ WHERE id = ?3 AND status = 'open' AND (silenced_until IS NULL OR silenced_until 
     /// Monitors that have an open incident.
     OPEN_MONITORS = "SELECT DISTINCT monitor_id FROM incidents WHERE status = 'open'";
 
+    /// Incidents, newest first. An empty `?1` matches every status and an empty `?2` every
+    /// monitor.
+    LIST = "SELECT id, monitor_id, project_id, status, kind, severity, opened_at, closed_at,
+       open_reason, close_reason, reminder_count, acked_at, silenced_until
+FROM incidents
+WHERE (?1 = '' OR status = ?1) AND (?2 = '' OR monitor_id = ?2)
+ORDER BY opened_at DESC, id LIMIT ?3";
+
+    /// Open incidents counted per project and severity.
+    OPEN_COUNTS = "SELECT project_id, severity, COUNT(*) AS count FROM incidents
+WHERE status = 'open' GROUP BY project_id, severity";
+
     /// Removes incidents that closed before `?1`. An incident closed by an older release has no
     /// close time, so its last update counts instead.
     PRUNE_CLOSED = "DELETE FROM incidents WHERE status = 'closed' AND COALESCE(closed_at, updated_at) < ?1";
