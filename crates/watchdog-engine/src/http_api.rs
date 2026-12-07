@@ -423,8 +423,9 @@ async fn test_alert<S: OperationalStore, N: Notifier, C: Clock>(
     let Some(project) = project_by_id(project_id) else {
         return json_response(400, json!({"error": "bad_request"}));
     };
+    let id = format!("alt_{}", Uuid::new_v4());
     let alert = AlertDraft {
-        id: format!("alt_{}", Uuid::new_v4()),
+        id: id.clone(),
         alert_class: AlertClass::Test,
         incident_id: None,
         monitor_id: format!("test-{project_id}"),
@@ -432,7 +433,7 @@ async fn test_alert<S: OperationalStore, N: Notifier, C: Clock>(
         dedupe_key: format!("test:{project_id}:{}", Uuid::new_v4()),
         destination,
         severity: Severity::Info,
-        text: format_test_message(project.display_name, now),
+        text: format_test_message(project.display_name, now, &id),
     };
     let allowed = store
         .insert_alert_if_allowed(

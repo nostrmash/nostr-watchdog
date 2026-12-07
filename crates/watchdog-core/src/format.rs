@@ -26,11 +26,24 @@ pub fn format_unix_ms(ms: i64) -> String {
         .unwrap_or_else(|| "invalid-time".to_string())
 }
 
-pub fn alert_context(project: &str, ms: i64) -> String {
-    let time = DateTime::<Utc>::from_timestamp_millis(ms)
+pub fn format_minute(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
         .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| "time unavailable".into());
-    format!("{project} · {time}")
+        .unwrap_or_else(|| "time unavailable".into())
+}
+
+pub fn alert_context(project: &str, ms: i64) -> String {
+    format!("{project} · {}", format_minute(ms))
+}
+
+pub fn format_elapsed(opened_at: i64, now: i64) -> String {
+    let minutes = now.saturating_sub(opened_at) / 60_000;
+    match minutes {
+        ..=0 => "less than a minute".into(),
+        1 => "1 minute".into(),
+        2..60 => format!("{minutes} minutes"),
+        _ => format!("{}h {}m", minutes / 60, minutes % 60),
+    }
 }
 
 fn incident_label(event: NoticeEvent, kind: IncidentKind, severity: Severity) -> &'static str {
@@ -60,16 +73,6 @@ fn first_check(kind: IncidentKind, probe: CheckKind) -> &'static str {
     }
 }
 
-fn incident_age(opened_at: i64, now: i64) -> String {
-    let minutes = now.saturating_sub(opened_at) / 60_000;
-    match minutes {
-        ..=0 => "less than a minute".into(),
-        1 => "1 minute".into(),
-        2..60 => format!("{minutes} minutes"),
-        _ => format!("{}h {}m", minutes / 60, minutes % 60),
-    }
-}
-
 pub fn format_incident_message(input: IncidentMessage<'_>) -> String {
     let label = incident_label(input.event, input.kind, input.severity);
     let mut lines = vec![
@@ -84,7 +87,7 @@ pub fn format_incident_message(input: IncidentMessage<'_>) -> String {
         });
     }
     if input.event != NoticeEvent::Open && input.opened_at <= input.occurred_at {
-        let age = incident_age(input.opened_at, input.occurred_at);
+        let age = format_elapsed(input.opened_at, input.occurred_at);
         lines.push(if input.event == NoticeEvent::Close {
             format!("Incident was open for {age}.")
         } else {
@@ -92,7 +95,7 @@ pub fn format_incident_message(input: IncidentMessage<'_>) -> String {
         });
     }
     if let Some(version) = safe_version(input.observed_version) {
-        lines.push(format!("Observed version {version}"));
+        lines.push(format!("Observed version {version}."));
     }
     if input.event != NoticeEvent::Close {
         lines.push(String::new());
@@ -125,6 +128,13 @@ pub fn format_telegram_fallback(
     full: &str,
 ) -> String {
     let first = full.lines().next().unwrap_or_default();
+    if let Some(headline) = preserved_headline(first) {
+        let reference = incident_id.map_or_else(
+            || format!("Alert · {alert_id}"),
+            |id| format!("Incident · {id}"),
+        );
+        return format!("{headline}\n{project}\n{reference}");
+    }
     let label = match (class, incident_id) {
         (AlertClass::Recovery, _) if first == format!("✅ Recovered · {display}") => {
             "✅ Recovered"
@@ -166,6 +176,46 @@ pub fn format_telegram_fallback(
     format!("{label} · {display}\n{project}\n{reference}")
 }
 
+pub struct NoticeMessage<'a> {
+    pub label: &'a str,
+    pub subject: &'a str,
+    pub project: &'a str,
+    pub occurred_at: i64,
+    pub reason: &'a str,
+    pub facts: &'a [String],
+    pub action: Option<&'a str>,
+    pub link_label: Option<&'a str>,
+    pub link: Option<&'a str>,
+    pub alert_id: &'a str,
+}
+
+pub fn format_notice(input: &NoticeMessage<'_>) -> String {
+    let mut lines = vec![
+        format!("{} · {}", input.label, input.subject),
+        alert_context(input.project, input.occurred_at),
+        sanitize_text(input.reason, 300),
+    ];
+    for fact in input.facts {
+        let clean = sanitize_text(fact, 180);
+        if !clean.is_empty() {
+            lines.push(clean);
+        }
+    }
+    if let Some(action) = input.action.filter(|action| !action.is_empty()) {
+        lines.push(String::new());
+        lines.push((*action).to_string());
+    }
+    if let Some(link) = labeled_link(input.link_label, input.link) {
+        lines.push(link);
+    }
+    lines.push(format!("Alert · {}", input.alert_id));
+    lines.join("\n")
+}
+
+pub fn format_compact_notice(label: &str, subject: &str, project: &str, alert_id: &str) -> String {
+    format!("{label} · {subject}\n{project}\nAlert · {alert_id}")
+}
+
 pub fn format_version_message(
     project_name: &str,
     display_name: &str,
@@ -173,8 +223,31 @@ pub fn format_version_message(
     latest: &str,
     url: &str,
     occurred_at: i64,
+    alert_id: &str,
 ) -> String {
-    format!("ℹ️ Update available · {display_name}\n{}\n{installed} → {latest}\nReview the release notes · {url}", alert_context(project_name, occurred_at))
+    let installed = safe_version(Some(installed)).unwrap_or_else(|| "unknown".into());
+    let latest = safe_version(Some(latest)).unwrap_or_else(|| "unknown".into());
+    format_notice(&NoticeMessage {
+        label: "ℹ️ Update available",
+        subject: display_name,
+        project: project_name,
+        occurred_at,
+        reason: &format!("{installed} → {latest}"),
+        facts: &[],
+        action: Some("Review the release notes."),
+        link_label: Some("Release"),
+        link: Some(url),
+        alert_id,
+    })
+}
+
+pub fn security_label(status: SecurityStatus, reminder: bool) -> &'static str {
+    match status {
+        SecurityStatus::Affected if reminder => "🔴 Version still affected",
+        SecurityStatus::Affected => "🔴 Installed version affected",
+        SecurityStatus::VersionUnavailable => "⚠️ Installed version unknown",
+        _ => "⚠️ Version needs review",
+    }
 }
 
 pub fn format_security_message(
@@ -186,42 +259,146 @@ pub fn format_security_message(
     url: Option<&str>,
     occurred_at: i64,
     reminder: bool,
+    alert_id: &str,
 ) -> String {
-    let (label, action) = match status {
-        SecurityStatus::Affected if reminder => (
-            "🔴 Version still affected",
-            "Review the mitigation in the advisory.",
-        ),
-        SecurityStatus::Affected => (
-            "🔴 Installed version affected",
-            "Review the mitigation in the advisory.",
-        ),
-        SecurityStatus::VersionUnavailable => (
-            "⚠️ Installed version unknown",
-            "Confirm the installed version and compare it with the advisory.",
-        ),
-        _ => (
-            "⚠️ Version needs review",
-            "Compare the installed version with the published advisory.",
-        ),
+    let action = match status {
+        SecurityStatus::Affected => "Review the mitigation in the advisory.",
+        SecurityStatus::VersionUnavailable => {
+            "Confirm the installed version and compare it with the advisory."
+        }
+        _ => "Compare the installed version with the published advisory.",
     };
-    let mut lines = vec![
-        format!("{label} · {display_name}"),
-        alert_context(project_name, occurred_at),
-        sanitize_text(summary, 300),
-    ];
+    let mut facts = Vec::new();
     if let Some(version) = safe_version(installed) {
-        lines.push(format!("Installed version {version}"));
+        facts.push(format!("Installed version {version}."));
     }
-    lines.push(action.into());
-    if let Some(url) = url {
-        lines.push(url.into());
-    }
-    lines.join("\n")
+    format_notice(&NoticeMessage {
+        label: security_label(status, reminder),
+        subject: display_name,
+        project: project_name,
+        occurred_at,
+        reason: summary,
+        facts: &facts,
+        action: Some(action),
+        link_label: url.map(|_| "Advisory"),
+        link: url,
+        alert_id,
+    })
 }
 
-pub fn format_test_message(project_name: &str, occurred_at: i64) -> String {
-    format!("🧪 Delivery test\n{}\nConfirm that this message appeared on your device. Relay acceptance alone cannot verify phone delivery.", alert_context(project_name, occurred_at))
+pub fn format_integrity_message(
+    project_name: &str,
+    display_name: &str,
+    failed_checks: i64,
+    error_code: &str,
+    occurred_at: i64,
+    alert_id: &str,
+) -> String {
+    let count = failed_checks.max(0);
+    let checks = if count == 1 {
+        "1 check failed".to_string()
+    } else {
+        format!("{count} checks failed")
+    };
+    format_notice(&NoticeMessage {
+        label: "⚠️ Advisory checks failing",
+        subject: display_name,
+        project: project_name,
+        occurred_at,
+        reason: &format!("{checks} ({error_code}). Cached advisories were kept."),
+        facts: &[],
+        action: Some("Check the upstream feed."),
+        link_label: None,
+        link: None,
+        alert_id,
+    })
+}
+
+pub fn format_test_message(project_name: &str, occurred_at: i64, alert_id: &str) -> String {
+    format_notice(&NoticeMessage {
+        label: "🧪 Delivery test",
+        subject: project_name,
+        project: project_name,
+        occurred_at,
+        reason: "Relay acceptance alone cannot verify phone delivery.",
+        facts: &[],
+        action: Some("Confirm that this message appeared on your device."),
+        link_label: None,
+        link: None,
+        alert_id,
+    })
+}
+
+pub fn capacity_reading(name: &str, used: u64, limit: u64) -> String {
+    let (label, plural) = match name {
+        "sealedSnapshotBytes" => ("Sealed snapshot", false),
+        "plainSnapshotBytes" => ("Plain snapshot", false),
+        "activeJournal" => ("Active journal", false),
+        "unresolvedJournal" => ("Unresolved journal", false),
+        "messagesPerGroup" => ("Messages per group", true),
+        "mlsEntries" => ("MLS entries", true),
+        "snapshotsPerGroup" => ("Snapshots per group", true),
+        "checkpointsPerGroup" => ("Checkpoints per group", true),
+        "historyRecordsPerBucket" => ("History records per bucket", true),
+        "groups" => ("Groups", true),
+        _ => ("Storage", false),
+    };
+    let percent = if limit == 0 {
+        0.0
+    } else {
+        used as f64 * 100.0 / limit as f64
+    };
+    let verb = if plural { "are" } else { "is" };
+    format!("{label} {verb} {percent:.1}% full ({used} of {limit}).")
+}
+
+fn labeled_link(label: Option<&str>, url: Option<&str>) -> Option<String> {
+    let label = label?;
+    let url = url?.trim();
+    if url.starts_with("https://") && !url.chars().any(char::is_whitespace) && url.len() <= 300 {
+        Some(format!("{label} · {url}"))
+    } else {
+        None
+    }
+}
+
+fn preserved_headline(first: &str) -> Option<&str> {
+    const PREFIXES: &[&str] = &[
+        "🔴 Escalated to critical",
+        "🔴 Installed version affected",
+        "🔴 Version still affected",
+        "🔴 Delivery degraded",
+        "🔴 Delivery failing",
+        "⚠️ Delivery degraded",
+        "🔴 Critical outage",
+        "🔴 Still failing",
+        "🔴 Storage critical",
+        "🔴 Critical",
+        "⚠️ Checks inconclusive",
+        "⚠️ Monitor misconfigured",
+        "⚠️ Advisory checks failing",
+        "⚠️ Installed version unknown",
+        "⚠️ Version needs review",
+        "⚠️ Capacity warning",
+        "⚠️ Storage warning",
+        "⚠️ Check alert delivery",
+        "⚠️ Degraded",
+        "⚠️ Outage",
+        "⚠️ Alert",
+        "✅ Recovered",
+        "ℹ️ Monitoring resumed",
+        "ℹ️ Update available",
+        "ℹ️ Incident closed",
+        "🧪 Delivery test",
+    ];
+    PREFIXES.iter().find_map(|prefix| {
+        let rest = first.strip_prefix(prefix)?;
+        if rest.starts_with(" · ") && rest.len() > " · ".len() {
+            Some(first)
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]
@@ -309,5 +486,178 @@ mod tests {
             ),
             "🔴 Version still affected · Service\nProject\nAlert · alt_old"
         );
+        assert_eq!(
+            format_telegram_fallback(
+                "SmartFlowSocial",
+                "BTCPay Server",
+                AlertClass::Security,
+                Severity::Critical,
+                None,
+                "alt_failed",
+                "🔴 Version still affected · BTCPay Server\nprivate evidence"
+            ),
+            "🔴 Version still affected · BTCPay Server\nSmartFlowSocial\nAlert · alt_failed"
+        );
+        assert_eq!(
+            format_telegram_fallback(
+                "SmartFlowSocial",
+                "Marmot",
+                AlertClass::TransportHealth,
+                Severity::Critical,
+                None,
+                "alt_failed",
+                "🔴 Delivery degraded · Marmot\nprivate evidence"
+            ),
+            "🔴 Delivery degraded · Marmot\nSmartFlowSocial\nAlert · alt_failed"
+        );
+        assert_eq!(
+            format_telegram_fallback(
+                "Project",
+                "Service",
+                AlertClass::Test,
+                Severity::Info,
+                None,
+                "alt_old",
+                "🧪 Delivery test\nConfirm that this message appeared."
+            ),
+            "🧪 Delivery test · Service\nProject\nAlert · alt_old"
+        );
+    }
+
+    #[test]
+    fn every_notice_uses_the_incident_frame() {
+        let at = 1_796_567_520_000;
+        assert_eq!(
+            format_version_message(
+                "SmartFlowSocial",
+                "Alby Hub",
+                "v1.24.9",
+                "v1.25.0",
+                "https://github.com/getAlby/hub/releases/tag/v1.25.0",
+                at,
+                "alt_update"
+            ),
+            [
+                "ℹ️ Update available · Alby Hub",
+                "SmartFlowSocial · 2026-12-06 14:32 UTC",
+                "v1.24.9 → v1.25.0",
+                "",
+                "Review the release notes.",
+                "Release · https://github.com/getAlby/hub/releases/tag/v1.25.0",
+                "Alert · alt_update",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            format_compact_notice(
+                "ℹ️ Update available",
+                "Alby Hub",
+                "SmartFlowSocial",
+                "alt_update"
+            ),
+            "ℹ️ Update available · Alby Hub\nSmartFlowSocial\nAlert · alt_update"
+        );
+        assert_eq!(
+            format_security_message(
+                "SmartFlowSocial",
+                "BTCPay Server",
+                SecurityStatus::Affected,
+                Some("2.4.1"),
+                "Installed version 2.4.1 matches a confirmed affected range for btcpay-2026-11.",
+                Some("https://github.com/btcpayserver/btcpayserver/security/advisories/example"),
+                at,
+                false,
+                "alt_security"
+            ),
+            [
+                "🔴 Installed version affected · BTCPay Server",
+                "SmartFlowSocial · 2026-12-06 14:32 UTC",
+                "Installed version 2.4.1 matches a confirmed affected range for btcpay-2026-11.",
+                "Installed version 2.4.1.",
+                "",
+                "Review the mitigation in the advisory.",
+                "Advisory · https://github.com/btcpayserver/btcpayserver/security/advisories/example",
+                "Alert · alt_security",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            format_integrity_message(
+                "SmartFlowSocial",
+                "Alby Hub",
+                3,
+                "rate_limited",
+                at,
+                "alt_integrity"
+            ),
+            [
+                "⚠️ Advisory checks failing · Alby Hub",
+                "SmartFlowSocial · 2026-12-06 14:32 UTC",
+                "3 checks failed (rate_limited). Cached advisories were kept.",
+                "",
+                "Check the upstream feed.",
+                "Alert · alt_integrity",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            format_test_message("SmartFlowSocial", at, "alt_test"),
+            [
+                "🧪 Delivery test · SmartFlowSocial",
+                "SmartFlowSocial · 2026-12-06 14:32 UTC",
+                "Relay acceptance alone cannot verify phone delivery.",
+                "",
+                "Confirm that this message appeared on your device.",
+                "Alert · alt_test",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            capacity_reading("sealedSnapshotBytes", 80, 100),
+            "Sealed snapshot is 80.0% full (80 of 100)."
+        );
+        assert_eq!(
+            capacity_reading("mlsEntries", 8, 10),
+            "MLS entries are 80.0% full (8 of 10)."
+        );
+        let transport = format_notice(&NoticeMessage {
+            label: "🔴 Delivery failing",
+            subject: "Marmot",
+            project: "SmartFlowSocial",
+            occurred_at: at,
+            reason: "3 consecutive unsuccessful or uncertain deliveries.",
+            facts: &[
+                "Last confirmed delivery was 2026-12-06 13:32 UTC.".into(),
+                "Sent via Telegram.".into(),
+            ],
+            action: Some("Check transport diagnostics for this project."),
+            link_label: None,
+            link: None,
+            alert_id: "alt_transport",
+        });
+        assert_eq!(
+            transport,
+            [
+                "🔴 Delivery failing · Marmot",
+                "SmartFlowSocial · 2026-12-06 14:32 UTC",
+                "3 consecutive unsuccessful or uncertain deliveries.",
+                "Last confirmed delivery was 2026-12-06 13:32 UTC.",
+                "Sent via Telegram.",
+                "",
+                "Check transport diagnostics for this project.",
+                "Alert · alt_transport",
+            ]
+            .join("\n")
+        );
+        assert!(format_version_message(
+            "SmartFlowSocial",
+            "Alby Hub",
+            "v1",
+            "v2",
+            "http://example.invalid/release",
+            at,
+            "alt_update"
+        )
+        .contains("Review the release notes.\nAlert · alt_update"));
     }
 }

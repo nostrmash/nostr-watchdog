@@ -1,5 +1,8 @@
 use serde_json::{json, Map, Value};
 use watchdog_core::catalog::{projects, telegram_chat};
+use watchdog_core::format::{
+    capacity_reading, format_elapsed, format_minute, format_notice, NoticeMessage,
+};
 use watchdog_core::settings::{route_for, Settings};
 use watchdog_core::transport_health::{
     Capacity, CapacityLevel, Episode, Health, Notice, Observation,
@@ -383,65 +386,42 @@ pub(crate) async fn sample(
                 && settings.alerts_enabled
                 && !pending_notices.is_some_and(|ids| ids.iter().any(|id| id == &monitor))
             {
-                let (phase, description) = match notice {
-                    Notice::Degraded if severity == Severity::Critical => {
-                        ("open", "🔴 Delivery degraded")
-                    }
-                    Notice::Degraded => ("open", "⚠️ Capacity warning"),
-                    Notice::Critical => ("critical", "🔴 Critical"),
-                    Notice::Recovered => ("recovery", "✅ Recovered"),
+                let phase = match notice {
+                    Notice::Critical => "critical",
+                    Notice::Recovered => "recovery",
+                    Notice::Degraded => "open",
                 };
-                let condition = if key == "capacity" {
-                    "Marmot storage capacity"
+                let label = match notice {
+                    Notice::Degraded if key == "capacity" => "⚠️ Storage warning",
+                    Notice::Degraded => "🔴 Delivery failing",
+                    Notice::Critical => "🔴 Storage critical",
+                    Notice::Recovered => "✅ Recovered",
+                };
+                let subject = if key == "capacity" {
+                    "Marmot storage"
                 } else {
                     display(excluded.unwrap())
                 };
-                let reason = if notice == Notice::Recovered {
-                    "Two consecutive healthy observations.".to_owned()
-                } else if key == "capacity" {
-                    capacity_alert(&capacity)
-                } else {
-                    let reason = match reading["reason"].as_str() {
-                        Some("consecutive_unsuccessful_operations") => format!(
-                            "{} consecutive unsuccessful or uncertain deliveries",
-                            reading["consecutiveUnsuccessfulOperations"]
-                                .as_u64()
-                                .unwrap_or_default()
-                        ),
-                        Some("reconciliation_backlog") => {
-                            "A pending operation exceeded the age threshold".into()
-                        }
-                        Some("recipient_token_unavailable") => {
-                            "The recipient has no active notification token".into()
-                        }
-                        Some("conversation_incomplete") => {
-                            "The authorized conversation is awaiting readiness".into()
-                        }
-                        Some("storage_integrity_unverified") => {
-                            "The authority could not verify storage integrity".into()
-                        }
-                        Some("authority_unavailable") => {
-                            "The authority did not return authenticated readiness".into()
-                        }
-                        Some("synchronization_stale") => {
-                            "The last successful synchronization is stale".into()
-                        }
-                        _ => "The transport configuration requires attention".into(),
-                    };
-                    format!(
-                        "{reason}.\nLast confirmed delivery: {}\nCheck the project’s transport diagnostics.",
-                        reading["lastConfirmedAt"]
-                            .as_i64()
-                            .map_or_else(|| "none".into(), watchdog_core::format::format_unix_ms)
-                    )
-                };
+                let id = format!("alt_{}", uuid::Uuid::new_v4());
+                let text = transport_notice(
+                    notice,
+                    key == "capacity",
+                    label,
+                    subject,
+                    project.display_name,
+                    now,
+                    &id,
+                    display(destination),
+                    reading,
+                    &capacity,
+                    &episode,
+                );
                 notices.push(json!({
-                    "id": format!("alt_{}", uuid::Uuid::new_v4()),
+                    "id": id,
                     "monitorId": monitor, "projectId": project.id,
                     "dedupeKey": format!("transport-health:{}:{key}:{}:{phase}", project.id, episode.started_at.unwrap_or(now)),
                     "destination": destination.as_str(), "severity": severity.as_str(),
-                    "text": format!("{description} · {condition}\n{}\n{reason}\nSent via {}",
-                        watchdog_core::format::alert_context(project.display_name, now), display(destination)),
+                    "text": text,
                 }));
                 episode.record_notice(notice);
             }
@@ -467,21 +447,109 @@ pub(crate) async fn sample(
         .await
 }
 
-fn capacity_alert(capacity: &Value) -> String {
-    let readings = capacity["warnings"]
+fn transport_notice(
+    notice: Notice,
+    capacity_subject: bool,
+    label: &str,
+    subject: &str,
+    project: &str,
+    now: i64,
+    alert_id: &str,
+    via: &str,
+    reading: &Value,
+    capacity: &Value,
+    episode: &Episode,
+) -> String {
+    let sent_via = format!("Sent via {via}.");
+    let (reason, facts, action) = if notice == Notice::Recovered {
+        let mut facts = vec![match episode.healthy_samples {
+            1 => "1 healthy check.".to_string(),
+            count => format!("{count} consecutive healthy checks."),
+        }];
+        if let Some(started) = episode.started_at.filter(|started| *started <= now) {
+            facts.push(format!("Open for {}.", format_elapsed(started, now)));
+        }
+        facts.push(sent_via);
+        let reason = if capacity_subject {
+            "Storage checks passed."
+        } else {
+            "Transport checks passed."
+        };
+        (reason.to_string(), facts, None)
+    } else if capacity_subject {
+        let reason = if notice == Notice::Critical {
+            "Marmot storage is above the critical threshold."
+        } else {
+            "Marmot storage is above the warning threshold."
+        };
+        let mut facts = capacity_facts(capacity);
+        facts.push(sent_via);
+        (
+            reason.to_string(),
+            facts,
+            Some("Check pending operation reconciliation and follow the storage capacity runbook."),
+        )
+    } else {
+        let reason = match reading["reason"].as_str() {
+            Some("consecutive_unsuccessful_operations") => format!(
+                "{} consecutive unsuccessful or uncertain deliveries.",
+                reading["consecutiveUnsuccessfulOperations"]
+                    .as_u64()
+                    .unwrap_or_default()
+            ),
+            Some("reconciliation_backlog") => {
+                "A pending operation exceeded the age threshold.".into()
+            }
+            Some("recipient_token_unavailable") => {
+                "The recipient has no active notification token.".into()
+            }
+            Some("conversation_incomplete") => {
+                "The authorized conversation is awaiting readiness.".into()
+            }
+            Some("storage_integrity_unverified") => {
+                "The authority could not verify storage integrity.".into()
+            }
+            Some("authority_unavailable") => {
+                "The authority did not return authenticated readiness.".into()
+            }
+            Some("synchronization_stale") => "The last successful synchronization is stale.".into(),
+            _ => "The transport configuration requires attention.".into(),
+        };
+        let confirmed = reading["lastConfirmedAt"]
+            .as_i64()
+            .map(|at| format!("Last confirmed delivery was {}.", format_minute(at)))
+            .unwrap_or_else(|| "No confirmed delivery yet.".into());
+        (
+            reason,
+            vec![confirmed, sent_via],
+            Some("Check transport diagnostics for this project."),
+        )
+    };
+    format_notice(&NoticeMessage {
+        label,
+        subject,
+        project,
+        occurred_at: now,
+        reason: &reason,
+        facts: &facts,
+        action,
+        link_label: None,
+        link: None,
+        alert_id,
+    })
+}
+
+fn capacity_facts(capacity: &Value) -> Vec<String> {
+    capacity["warnings"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|warning| {
-            format!(
-                "{}: {} / {} ({:.1}%)",
-                warning["type"].as_str().unwrap_or("unknown"),
-                warning["used"],
-                warning["limit"],
-                warning["percentage"].as_f64().unwrap_or_default()
-            )
+        .filter_map(|warning| {
+            Some(capacity_reading(
+                warning["type"].as_str()?,
+                warning["used"].as_u64()?,
+                warning["limit"].as_u64()?,
+            ))
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{readings}\nCheck pending operation reconciliation and follow the storage capacity runbook if growth persists.")
+        .collect()
 }

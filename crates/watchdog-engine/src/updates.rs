@@ -13,7 +13,10 @@ use watchdog_core::clock::Clock;
 use watchdog_core::domain::{
     AlertClass, AlertDraft, Destination, MonitorDefinition, Severity, VendorId,
 };
-use watchdog_core::format::{alert_context, format_security_message, format_version_message};
+use watchdog_core::format::{
+    format_compact_notice, format_integrity_message, format_security_message,
+    format_version_message, security_label,
+};
 use watchdog_core::security_feed::{
     assess_security, official_github_url, AdvisoryRef, SecurityStatus,
 };
@@ -335,7 +338,6 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
         ));
     } else if remind {
         reminded = Some(now);
-        let reason = format!("This confirmed finding is still open. {summary}");
         alerts.extend(security_alerts(
             settings,
             get,
@@ -343,7 +345,7 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
             status,
             &fingerprint,
             installed.as_deref(),
-            &reason,
+            &summary,
             advisory_url.as_deref(),
             now,
             &format!("remind:{now}:"),
@@ -854,7 +856,6 @@ fn version_alerts(
     let project = project_by_id(monitor.project_id)
         .map(|item| item.display_name)
         .unwrap_or(monitor.project_id);
-    let text = format_version_message(project, monitor.display_name, installed, latest, url, now);
     routed_drafts(
         settings,
         get,
@@ -862,7 +863,21 @@ fn version_alerts(
         Severity::Info,
         AlertClass::Update,
         &format!("update:{}:{latest}", monitor.id),
-        &text,
+        |destination, id| {
+            if destination == Destination::Telegram {
+                format_compact_notice("ℹ️ Update available", monitor.display_name, project, id)
+            } else {
+                format_version_message(
+                    project,
+                    monitor.display_name,
+                    installed,
+                    latest,
+                    url,
+                    now,
+                    id,
+                )
+            }
+        },
     )
 }
 
@@ -877,12 +892,7 @@ fn integrity_alerts(
     let project = project_by_id(monitor.project_id)
         .map(|item| item.display_name)
         .unwrap_or(monitor.project_id);
-    let text = format!(
-        "⚠️ Advisory checks failing · {}\n{}\n{consecutive} checks failed ({}). Cached advisories were kept. Check the upstream feed.",
-        monitor.display_name,
-        alert_context(project, outcome.checked_at),
-        outcome.error_code.unwrap_or("unavailable")
-    );
+    let code = outcome.error_code.unwrap_or("unavailable");
     routed_drafts(
         settings,
         get,
@@ -890,7 +900,25 @@ fn integrity_alerts(
         Severity::Warning,
         AlertClass::Integrity,
         &format!("integrity:{}:vendor:{previous_success}", monitor.id),
-        &text,
+        |destination, id| {
+            if destination == Destination::Telegram {
+                format_compact_notice(
+                    "⚠️ Advisory checks failing",
+                    monitor.display_name,
+                    project,
+                    id,
+                )
+            } else {
+                format_integrity_message(
+                    project,
+                    monitor.display_name,
+                    consecutive,
+                    code,
+                    outcome.checked_at,
+                    id,
+                )
+            }
+        },
     )
 }
 
@@ -901,65 +929,37 @@ fn routed_drafts(
     severity: Severity,
     class: AlertClass,
     logical_key: &str,
-    text: &str,
+    text_for: impl Fn(Destination, &str) -> String,
 ) -> Vec<AlertDraft> {
     let route = route_for(settings, get, monitor.project_id, severity);
     let mut drafts = Vec::new();
-    if route.nip17 {
-        drafts.push(routed(
-            monitor,
+    let mut push = |destination: Destination| {
+        let id = format!("alt_{}", Uuid::new_v4());
+        drafts.push(AlertDraft {
+            id: id.clone(),
+            alert_class: class,
+            incident_id: None,
+            monitor_id: monitor.id.to_string(),
+            project_id: monitor.project_id.to_string(),
+            dedupe_key: format!("{logical_key}:{}", destination.as_str()),
+            destination,
             severity,
-            class,
-            logical_key,
-            Destination::Nostr,
-            text,
-        ));
+            text: text_for(destination, &id),
+        });
+    };
+    if route.nip17 {
+        push(Destination::Nostr);
     }
     if route.marmot {
-        drafts.push(routed(
-            monitor,
-            severity,
-            class,
-            logical_key,
-            Destination::Marmot,
-            text,
-        ));
+        push(Destination::Marmot);
     }
     if route.telegram
         && settings.telegram_mode == TelegramMode::Dual
         && telegram_chat(&get("TELEGRAM_CHAT_IDS"), monitor.project_id).is_some()
     {
-        drafts.push(routed(
-            monitor,
-            severity,
-            class,
-            logical_key,
-            Destination::Telegram,
-            text,
-        ));
+        push(Destination::Telegram);
     }
     drafts
-}
-
-fn routed(
-    monitor: &MonitorDefinition,
-    severity: Severity,
-    class: AlertClass,
-    logical_key: &str,
-    destination: Destination,
-    text: &str,
-) -> AlertDraft {
-    AlertDraft {
-        id: format!("alt_{}", Uuid::new_v4()),
-        alert_class: class,
-        incident_id: None,
-        monitor_id: monitor.id.to_string(),
-        project_id: monitor.project_id.to_string(),
-        dedupe_key: format!("{logical_key}:{}", destination.as_str()),
-        destination,
-        severity,
-        text: text.to_string(),
-    }
 }
 
 fn security_alerts(
@@ -983,81 +983,56 @@ fn security_alerts(
     } else {
         Severity::Warning
     };
-    let text = format_security_message(
-        project,
-        monitor.display_name,
-        status,
-        installed,
-        summary,
-        url,
-        now,
-        class == AlertClass::Reminder,
-    );
+    let reminder = class == AlertClass::Reminder;
+    let label = security_label(status, reminder);
     let route = route_for(settings, get, monitor.project_id, severity);
     let mut drafts = Vec::new();
-    if route.nip17 {
-        drafts.push(security_draft(
-            monitor,
+    let mut push = |destination: Destination| {
+        let id = format!("alt_{}", Uuid::new_v4());
+        let text = if destination == Destination::Telegram {
+            format_compact_notice(label, monitor.display_name, project, &id)
+        } else {
+            format_security_message(
+                project,
+                monitor.display_name,
+                status,
+                installed,
+                summary,
+                url,
+                now,
+                reminder,
+                &id,
+            )
+        };
+        drafts.push(AlertDraft {
+            id,
+            alert_class: class,
+            incident_id: None,
+            monitor_id: monitor.id.to_string(),
+            project_id: monitor.project_id.to_string(),
+            dedupe_key: format!(
+                "security:{}:{fingerprint}:{suffix}{}",
+                monitor.id,
+                destination.as_str()
+            ),
+            destination,
             severity,
-            fingerprint,
-            Destination::Nostr,
-            &text,
-            suffix,
-            class,
-        ));
+            text,
+        });
+    };
+    if route.nip17 {
+        push(Destination::Nostr);
     }
     if route.marmot {
-        drafts.push(security_draft(
-            monitor,
-            severity,
-            fingerprint,
-            Destination::Marmot,
-            &text,
-            suffix,
-            class,
-        ));
+        push(Destination::Marmot);
     }
     if route.telegram
         && settings.telegram_mode == TelegramMode::Dual
         && telegram_chat(&get("TELEGRAM_CHAT_IDS"), monitor.project_id).is_some()
     {
-        drafts.push(security_draft(
-            monitor,
-            severity,
-            fingerprint,
-            Destination::Telegram,
-            &text,
-            suffix,
-            class,
-        ));
+        push(Destination::Telegram);
     }
     drafts
-}
-
-fn security_draft(
-    monitor: &MonitorDefinition,
-    severity: Severity,
-    fingerprint: &str,
-    destination: Destination,
-    text: &str,
-    suffix: &str,
-    class: AlertClass,
-) -> AlertDraft {
-    AlertDraft {
-        id: format!("alt_{}", Uuid::new_v4()),
-        alert_class: class,
-        incident_id: None,
-        monitor_id: monitor.id.to_string(),
-        project_id: monitor.project_id.to_string(),
-        dedupe_key: format!(
-            "security:{}:{fingerprint}:{suffix}{}",
-            monitor.id,
-            destination.as_str()
-        ),
-        destination,
-        severity,
-        text: text.to_string(),
-    }
 }
 
 #[cfg(test)]
