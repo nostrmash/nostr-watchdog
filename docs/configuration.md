@@ -19,6 +19,7 @@ Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient,
 - **Optional NIP-17 direct messages.** Set `ENABLE_NIP17 = "true"` and configure the recipient’s inbox relays to deliver a separate encrypted copy to a NIP-17 client. If the flags are omitted, the runtime enables NIP-17 and disables Marmot for compatibility. Set both explicitly when choosing Marmot.
 - **Optional Telegram pages.** Configure `TELEGRAM_BOT_TOKEN` and the project’s entry in `TELEGRAM_CHAT_IDS`. The default `TELEGRAM_CRITICAL_MODE = "dual"` sends a critical page alongside Marmot. Use `"nostr_fallback"` to send a critical page when an eligible Marmot or NIP-17 delivery fails or Marmot push delivery is uncertain. Diagnostic test alerts never trigger Telegram fallback.
 - **Optional webhook.** Add the project to `WEBHOOKS` to post each alert to an HTTPS endpoint. A webhook receives warnings and critical alerts unless `NOTIFY_<PROJECT>_WEBHOOK` says otherwise. It is an additional copy, not a fallback. [Webhooks](#webhooks)
+- **Optional secondary route.** Add the project to `SECONDARY_WEBHOOKS` and set `SECONDARY_PAGE_SECONDS` to page a second webhook when a critical incident stays unacknowledged. [Secondary route](#secondary-route)
 - **Per-project routing.** `NOTIFY_<PROJECT>_<TRANSPORT>` overrides the global routing choice. Use `MARMOT`, `NIP17`, `TELEGRAM`, or `WEBHOOK` for the transport. An empty value inherits the default, `false` disables the route, `true` selects all severities, and `warning,critical` selects those two.
 
 ## Webhooks
@@ -33,13 +34,64 @@ Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient,
 }
 ```
 
-- **Signed JSON.** A URL string, or an object with `"format": "json"`, receives the watchdog's own payload: `version`, `id`, `event` (`outage`, `escalation`, `recovery`, `reminder`, `update`, `security`, `integrity` or `test`), `severity`, `project`, `monitor`, `incidentId`, `dedupeKey`, `text` and `createdAt`. Set `WEBHOOK_SIGNING_SECRET` to at least 32 characters. Without it this format is not sent. Each request carries `X-Watchdog-Timestamp` (Unix seconds) and `X-Watchdog-Signature`, which is `sha256=` followed by the hex HMAC-SHA256 of the timestamp, a full stop and the exact request body. Verify the signature, reject an old timestamp, and use `X-Watchdog-Delivery` (the alert id) to ignore a repeat.
+- **Signed JSON.** A URL string, or an object with `"format": "json"`, receives the watchdog's own payload: `version`, `id`, `event` (`outage`, `escalation`, `recovery`, `reminder`, `unacknowledged`, `update`, `security`, `integrity` or `test`), `severity`, `project`, `monitor`, `incidentId`, `dedupeKey`, `text` and `createdAt`. Set `WEBHOOK_SIGNING_SECRET` to at least 32 characters. Without it this format is not sent. Each request carries `X-Watchdog-Timestamp` (Unix seconds) and `X-Watchdog-Signature`, which is `sha256=` followed by the hex HMAC-SHA256 of the timestamp, a full stop and the exact request body. Verify the signature, reject an old timestamp, and use `X-Watchdog-Delivery` (the alert id) to ignore a repeat.
 - **Slack.** `"format": "slack"` posts `{"text": ...}` to an incoming webhook URL. Services that accept the same body, such as Mattermost, work too.
 - **PagerDuty.** `"format": "pagerduty"` sends an Events API v2 event with the integration's `routingKey`. An incident triggers an event keyed by the incident id, reminders and escalations update it, and the recovery resolves it. `url` defaults to `https://events.pagerduty.com/v2/enqueue`. Set it for the EU service region.
 - **Delivery.** Any 2xx answer is accepted. Anything else is retried with the same alert id within the alert's attempt budget. Redirects are not followed. The URL must be `https` on the default port and may not be a private address unless `PRIVATE_NETWORK_PROFILE=true`.
 - **Stopping it.** `EMERGENCY_DISABLE_WEBHOOK = "true"` stops webhook delivery for every project. `POST /v1/test-alert` with `"transport": "webhook"` sends a test.
 
 An entry that is not valid configures nothing for that project, and a `WEBHOOKS` value that is not a JSON object configures nothing at all. `/v1/status` reports `delivery.destinationsConfigured.webhook`. Transport health sampling on Cloudflare does not cover the webhook.
+
+## Secondary route
+
+A critical incident that nobody acknowledges can page a second webhook, for example the on-call manager's PagerDuty service. It is off until both settings are present:
+
+- `SECONDARY_WEBHOOKS` has the same shape as `WEBHOOKS` and is also a secret. It maps a project to the target that is paged second.
+- `SECONDARY_PAGE_SECONDS` is how long a critical incident may stay unacknowledged. `0` or empty never pages. Any other value is clamped to between 60 seconds and 7 days.
+
+The time counts from when the incident became critical: its opening, or the moment an open warning was raised to critical. When it has passed and the incident is still open, not acknowledged and not silenced, the next check of that monitor sends one alert with the event `unacknowledged` to the secondary target. It is sent once for an incident. Acknowledging the incident before then prevents it, and a silence postpones it until the silence ends. When a paged incident recovers, the secondary target also receives the recovery, so a PagerDuty event there resolves.
+
+- The secondary target receives nothing else: no warnings, no reminders and no first alert.
+- `NOTIFY_<PROJECT>_WEBHOOK` does not apply to it. `EMERGENCY_DISABLE_WEBHOOK = "true"` stops both webhooks.
+- A JSON target is signed with `WEBHOOK_SIGNING_SECRET`, as the first webhook is.
+- PagerDuty keys an event by the incident id. Give the secondary target a different service or routing key from `WEBHOOKS`, or PagerDuty will treat the page as an update to the event it already has.
+- `POST /v1/diagnostics/test-alert` with `"transport": "secondary_webhook"` sends a test to it.
+
+## More than one location
+
+A check that fails can be repeated from other locations before it counts, so a fault between one location and the service does not open an incident. It is off until other locations are configured.
+
+**Cloudflare.** Each other location is a Durable Object of the class `ProbeLocation`, created with a [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/#provide-a-location-hint). Bind the class and name the hints:
+
+```toml
+[vars]
+PROBE_LOCATIONS = "weur,enam,apac"
+
+[[durable_objects.bindings]]
+name = "PROBE_LOCATION"
+class_name = "ProbeLocation"
+
+[[migrations]]
+tag = "locations-v1"
+new_sqlite_classes = ["ProbeLocation"]
+```
+
+The hints are `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr` and `me`. Up to four are used, and a name that is not in the list is ignored. Cloudflare places an object near its hint when the object is first created. The hint is a preference, not a guarantee, and changing `PROBE_LOCATIONS` later does not move an object that already exists. The object keeps no data. It reads the same catalog and settings as the Worker and probes with the same outbound policy.
+
+**Native.** Each other location is another native instance or a Worker, named in `PROBE_PEERS` as a comma-separated list of base URLs, for example `https://watch-eu.example.com,https://watch-us.example.com`. Up to four are used. A peer URL must be `https` on the default port and may not be a private address unless `PRIVATE_NETWORK_PROFILE=true`. Set the same `PROBE_PEER_TOKEN`, of at least 32 characters, on this instance and on every peer. Without it no peer is asked. Each peer needs the same catalog, with the monitor enabled and its URL setting present: a peer is asked by monitor id and checks the target its own configuration names.
+
+**What counts.** Only a `down` result is repeated. The other locations are asked at the same time, and the failure counts when at least `PROBE_QUORUM` locations, this one included, did not see the service pass:
+
+- `PROBE_QUORUM` empty or `0` is a majority: 2 of 2, 2 of 3, 3 of 4, 3 of 5.
+- `PROBE_QUORUM = "1"` lets this location decide alone, which turns the feature off.
+- A location that does not answer in time, or cannot tell, counts toward the failure. Losing the other locations therefore never hides an outage. It only removes the protection against a local fault.
+- When too few locations fail, the check is recorded as `healthy` with the error class `location_disagreement`, and no latency. A run of these in a monitor's history means this location has a path problem to that service.
+- A confirmed failure says in its summary how many other locations failed, passed and gave no answer.
+- `signed_heartbeat` monitors are not repeated, because a heartbeat is judged from what this instance received.
+
+An open incident follows the same rule, so it closes when only this location still fails.
+
+**Cost.** A failing check waits for the other locations for up to one more check timeout, inside the same check cycle. On Cloudflare each repeat is one Durable Object request for each hint. Passing checks cost nothing extra. When many monitors fail at once near the end of the cycle budget, the later ones are not repeated and their failures count as they are.
 
 ## Service catalog
 
@@ -114,6 +166,8 @@ The tree ships sample monitors with every enable flag set to `false`. Their URLs
 | `TELEGRAM_CHAT_IDS`            | Telegram                       | JSON object of project id to a numeric chat id                                                                                                                       |
 | `WEBHOOKS`                     | a webhook                      | JSON object of project id to a webhook target                                                                                                                        |
 | `WEBHOOK_SIGNING_SECRET`       | a signed JSON webhook          | HMAC key of at least 32 characters for `X-Watchdog-Signature` on webhook requests                                                                                    |
+| `SECONDARY_WEBHOOKS`           | a secondary route              | JSON object of project id to the webhook target paged when a critical incident stays unacknowledged                                                                  |
+| `PROBE_PEER_TOKEN`             | peers repeat failed checks     | Shared bearer of at least 32 characters for `POST /v1/probe/<monitorId>`. Set the same value on every peer. Unset removes the route                                  |
 | `GITHUB_TOKEN`                 | optional                       | Raises the GitHub API rate limit. Empty uses the anonymous limit                                                                                                     |
 
 `secrets.required` makes Wrangler refuse to start when a name is missing. An empty value is still present. Heartbeats fail closed when `HEARTBEAT_KEYS` is empty. Vendor calls that need a token report `misconfigured` instead of healthy.
@@ -137,6 +191,10 @@ Rotation: copy the current JSON to `HEARTBEAT_KEYS_PREVIOUS`, put the new JSON i
 | `FAILURE_THRESHOLD`          | empty                                  | Empty uses each monitor's own threshold, which defaults to 2                                                                                                                                                                |
 | `RECOVERY_THRESHOLD`         | empty                                  | Empty uses 2                                                                                                                                                                                                                |
 | `CRITICAL_REMINDER_SECONDS`  | `0` in development                     | `0` disables reminders. Staging and production templates use `14400` (4 hours). Critical outages repeat until acknowledgement, recovery, or silence. A confirmed vulnerability repeats on the same interval until it clears |
+| `SECONDARY_PAGE_SECONDS`     | `0`                                    | Seconds a critical incident may stay unacknowledged before the [secondary route](#secondary-route) is paged. `0` never pages. Otherwise clamped to 60 seconds through 7 days                                                |
+| `PROBE_LOCATIONS`            | empty                                  | Cloudflare only. Location hints of the Durable Objects that repeat a failed check. See [more than one location](#more-than-one-location)                                                                                    |
+| `PROBE_PEERS`                | empty                                  | Native only. Base URLs of the instances that repeat a failed check                                                                                                                                                          |
+| `PROBE_QUORUM`               | empty                                  | Locations, this one included, that must fail before a failure counts. Empty or `0` is a majority. Clamped to at most 5                                                                                                      |
 | `UNKNOWN_THRESHOLD`          | `5`                                    | Consecutive `unknown` samples before one monitoring-integrity warning. Clamped to 2–100                                                                                                                                     |
 | `DELIVERY_CLAIM_MS`          | `120000`                               | Outbox claim lease. Clamped to 30–300 seconds. Extended again before publish                                                                                                                                                |
 | `SCHEDULER_STALE_SECONDS`    | `180`                                  | Age of the last check cycle before `/v1/status` becomes degraded. Three times that is unhealthy                                                                                                                             |

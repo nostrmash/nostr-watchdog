@@ -6,21 +6,22 @@ The Cloudflare Worker uses D1 for operational data and its SQLite-backed `Marmot
 
 Apply the files in order. Track the applied versions in each environment. Take an operational database backup before a migration or version rollback.
 
-| Migration                       | Purpose                                                                        |
-| ------------------------------- | ------------------------------------------------------------------------------ |
-| `0001_init.sql`                 | Operational tables for monitors, incidents, heartbeats, outbox, and scheduler. |
-| `0002_hardening.sql`            | Inconclusive monitor state and notification claim fields.                      |
-| `0003_vendor_checks.sql`        | Vendor observations and check history.                                         |
-| `0004_vendor_source_state.sql`  | Separate vendor source progress and cached evidence.                           |
-| `0005_source_failures.sql`      | Vendor source failure tracking.                                                |
-| `0006_marmot.sql`               | Marmot project metadata.                                                       |
-| `0007_marmot_push_identity.sql` | Push record identity fields and indexes.                                       |
-| `0008_commit_token.sql`         | Commit tokens for fenced monitor writes.                                       |
-| `0009_operations.sql`           | Stable delivery operation fields.                                              |
-| `0010_lifecycle.sql`            | Reconciliation and claim metadata.                                             |
-| `0011_delivery_fencing.sql`     | Authoritative counters and fallback fences.                                    |
-| `0012_transport_evidence.sql`   | Sanitized evidence and timestamps.                                             |
-| `0013_check_history.sql`        | Per-check history and daily totals for uptime.                                 |
+| Migration                             | Purpose                                                                                         |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `0001_init.sql`                       | Operational tables for monitors, incidents, heartbeats, outbox, and scheduler.                  |
+| `0002_hardening.sql`                  | Inconclusive monitor state and notification claim fields.                                       |
+| `0003_vendor_checks.sql`              | Vendor observations and check history.                                                          |
+| `0004_vendor_source_state.sql`        | Separate vendor source progress and cached evidence.                                            |
+| `0005_source_failures.sql`            | Vendor source failure tracking.                                                                 |
+| `0006_marmot.sql`                     | Marmot project metadata.                                                                        |
+| `0007_marmot_push_identity.sql`       | Push record identity fields and indexes.                                                        |
+| `0008_commit_token.sql`               | Commit tokens for fenced monitor writes.                                                        |
+| `0009_operations.sql`                 | Stable delivery operation fields.                                                               |
+| `0010_lifecycle.sql`                  | Reconciliation and claim metadata.                                                              |
+| `0011_delivery_fencing.sql`           | Authoritative counters and fallback fences.                                                     |
+| `0012_transport_evidence.sql`         | Sanitized evidence and timestamps.                                                              |
+| `0013_check_history.sql`              | Per-check history and daily totals for uptime.                                                  |
+| `0014_secondary_page_maintenance.sql` | Maintenance windows, and when an incident became critical and was paged to the secondary route. |
 
 A build refuses to run against a database that is missing one of its migrations: every route except `/healthz` answers `schema_not_ready` with HTTP 503 and the scheduled cycle does not start. On Cloudflare, apply pending migrations with `wrangler d1 migrations apply` before deploying a build that adds one. The native process applies them itself when it opens the database.
 
