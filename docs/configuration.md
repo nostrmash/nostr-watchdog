@@ -29,7 +29,7 @@ Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient,
 {
   "orders": "https://hooks.example.com/watchdog",
   "billing": { "url": "https://hooks.slack.com/services/T000/B000/XXXX", "format": "slack" },
-  "payments": { "format": "pagerduty", "routingKey": "R0UTINGKEY0123456789ABCDEFGHIJKL" }
+  "payments": { "format": "pagerduty", "routingKey": "00000000000000000000000000000000" }
 }
 ```
 
