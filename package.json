@@ -43,7 +43,8 @@
     "build:production": "sh scripts/build-production-workers.sh",
     "deploy:production": "sh scripts/deploy-production-workers.sh",
     "build": "wrangler deploy --config wrangler.toml --dry-run --outdir dist",
-    "check": "pnpm validate && pnpm test && pnpm build"
+    "check": "pnpm validate && pnpm test && pnpm build",
+    "check:all": "sh scripts/check-all.sh"
   },
   "lint-staged": {
     "*.ts": [
