@@ -10,6 +10,8 @@
 | [operations.md](operations.md)           | HTTP routes, test alerts, silence, and the rollout checklist.       |
 | [security.md](security.md)               | Probe policy, credentials, heartbeats, redaction, and licenses.     |
 | [integrations.md](integrations.md)       | Readiness endpoints and signed heartbeats for any application.      |
+| [delivery-states.md](delivery-states.md) | Canonical outbox, message, and push state names.                    |
+| [internal/](internal/README.md)          | Engineering records from the Rust rewrite. Not operator guidance.   |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Checks to run before a pull request.                                |
 | [../SECURITY.md](../SECURITY.md)         | Private vulnerability reports.                                      |
 

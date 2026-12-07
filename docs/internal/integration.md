@@ -59,7 +59,7 @@ Both actual deployment configurations passed Wrangler 4.166.0 dry runs using the
 | Operational Worker    |  3,986.58 KiB |   2,054.53 KiB |
 | Private Marmot Worker | 10,754.13 KiB |   4,126.85 KiB |
 
-The private binding, dedicated resources, authorization, migration order, rollback, and remote measurement steps are in [the staging runbook](deployment.md#isolated-cloudflare-staging). Native and Cloudflare locked-iPhone procedures are in [WhiteNoise acceptance](acceptance.md).
+The private binding, dedicated resources, authorization, migration order, rollback, and remote measurement steps are in [the staging runbook](../deployment.md#isolated-cloudflare-staging). Native and Cloudflare locked-iPhone procedures are in [WhiteNoise acceptance](../acceptance.md).
 
 ### Cloudflare account capacity
 
@@ -97,7 +97,7 @@ At the journal target, the sealed account had 504,332 bytes of room and the plai
 
 The storage-only regression exercised 4,100 historical identities and prevented re-encryption when the associated index was missing. Separately, hashing sequential synthetic IDs `alt_capacity_fixture_00001` and onward into the real 256 SHA-256 partitions produced a largest bucket of 29 at 4,100 entries, the first 80% warning at 43,127 entries, and a first rejected insertion at 55,314. In an in-memory SQLite model with the same bucket JSON shape, the readiness query's median was 0.17 ms at 4,100 identities and 2.18 ms at 55,313 identities. At the latter point the bucket JSON totaled 5.31 MB. The model uses synthetic IDs and digests and excludes authenticated operation rows, MLS processing, persistence and remote I/O. Actual bucket capacity depends on the ID distribution.
 
-MDK already prunes old replay anchors and state checkpoints within its canonical convergence policy. Its group message retention features do not authorize clearing raw transport replay state or retired application identities. The Worker retains its existing maintenance policy and authenticated history. Capacity warnings and the documented rotation procedure preserve original operation IDs and avoid re-encrypting old outbox rows. [Operator procedure](deployment.md#capacity-and-staging-measurements)
+MDK already prunes old replay anchors and state checkpoints within its canonical convergence policy. Its group message retention features do not authorize clearing raw transport replay state or retired application identities. The Worker retains its existing maintenance policy and authenticated history. Capacity warnings and the documented rotation procedure preserve original operation IDs and avoid re-encrypting old outbox rows. [Operator procedure](../deployment.md#capacity-and-staging-measurements)
 
 ### Current dependency review
 
@@ -137,18 +137,18 @@ Ubuntu completed the three optimized exchanges in 153.82, 154.44 and 154.69 seco
 | Q5 Integrated two-Worker incident             | Passed      | The final paired workerd job verified actual D1, independent recipient decryption, push, fallback and subsequent recovery.                                                                                                     |
 | Q6 Historical-operation integrity and restart | Passed      | Workerd CI verified transactional retirement, restart, original operation identity and rejection after history corruption.                                                                                                     |
 | Q7 Capacity and operational limits            | Passed      | Actual sends, token updates, retirements, epochs and local resource measurements are above. Remote capacity is a staging measurement.                                                                                          |
-| Q8 Native security limitations                | Constrained | Use a dedicated two-account conversation with stable membership while dispatch is enabled. Native push acceptance remains `unobservable`. [Operating constraints](deployment.md#native-process)                                |
+| Q8 Native security limitations                | Constrained | Use a dedicated two-account conversation with stable membership while dispatch is enabled. Native push acceptance remains `unobservable`. [Operating constraints](../deployment.md#native-process)                             |
 | Q9 Dependency and license checks              | Passed      | RustSec and dependency policy checks passed for all three exact lockfiles. Remaining warnings are classified above.                                                                                                            |
 | Q10 Docker conversation persistence           | Passed      | Final image CI recovered both runtimes on the same volume, kept the original application event, and independently decrypted the outage and recovery.                                                                           |
 | Q11 Six expanded jobs on one SHA              | Passed      | [Implementation workflow](https://github.com/nostrmash/nostr-watchdog/actions/runs/46008823008)                                                                                                                                |
 | Q12 Optimized staging artifacts               | Passed      | Both deployment manifests passed Wrangler dry-run bundling on the implementation.                                                                                                                                              |
-| Q13 Native phone procedure                    | Ready       | [Native acceptance](acceptance.md#native)                                                                                                                                                                                      |
-| Q14 Cloudflare phone procedure                | Ready       | [Cloudflare acceptance](acceptance.md#cloudflare)                                                                                                                                                                              |
+| Q13 Native phone procedure                    | Ready       | [Native acceptance](../acceptance.md#native)                                                                                                                                                                                   |
+| Q14 Cloudflare phone procedure                | Ready       | [Cloudflare acceptance](../acceptance.md#cloudflare)                                                                                                                                                                           |
 | Q15 Observed iPhone notification              | Pending     | Requires the owner's dedicated account and physical test iPhone.                                                                                                                                                               |
 
 ### Staging assessment
 
-The qualification used private fixtures and GitHub Actions. Use the [production runbook](deployment.md#cloudflare-production) for actual deployed resource measurements and the [acceptance procedure](acceptance.md#cloudflare) for phone delivery. Native operation requires a dedicated two-account group with stable membership and reports alert-specific push acknowledgement as `unobservable`.
+The qualification used private fixtures and GitHub Actions. Use the [production runbook](../deployment.md#cloudflare-production) for actual deployed resource measurements and the [acceptance procedure](../acceptance.md#cloudflare) for phone delivery. Native operation requires a dedicated two-account group with stable membership and reports alert-specific push acknowledgement as `unobservable`.
 
 ## Previous integration qualification
 
@@ -172,7 +172,7 @@ An operation is absent only when the sealed snapshot's commitment and the bounde
 
 The active journal retains unresolved operations. Compaction excludes the current mutation and the Welcome needed for onboarding evidence. Accepted operations with unresolved push work expire at the authority age limit, including when the caller stops polling. Version 2 snapshots use bounded compression before authenticated encryption, which allowed the runtime test to reach the journal retirement threshold. The history retains operation identities for as long as a replay can arrive. The per-bucket and snapshot limits are fail-closed capacity limits. Monitor long-lived account size before rollout.
 
-A legacy snapshot without authenticated history metadata requires recovery or deliberate re-onboarding. Preserve the full state and its history together. A complete point-in-time rollback can restore mutually consistent old records and snapshots. Treat a known restore as an operator recovery event and follow the fencing procedure in [deployment.md](deployment.md). The service has no independent witness for a complete rollback.
+A legacy snapshot without authenticated history metadata requires recovery or deliberate re-onboarding. Preserve the full state and its history together. A complete point-in-time rollback can restore mutually consistent old records and snapshots. Treat a known restore as an operator recovery event and follow the fencing procedure in [deployment.md](../deployment.md). The service has no independent witness for a complete rollback.
 
 ### Executed tests
 
@@ -214,7 +214,7 @@ Both staging manifests passed Wrangler dry-run bundling.
 | Operational Worker           |  3,986.43 KiB |   2,054.47 KiB |
 | Marmot Durable Object Worker | 10,757.03 KiB |   4,129.41 KiB |
 
-The sizes above are local bundle measurements. Staging resource setup, secret installation, deployment order, onboarding, activation, and rollback are in [deployment.md](deployment.md). Native and staging phone procedures are in [acceptance.md](acceptance.md).
+The sizes above are local bundle measurements. Staging resource setup, secret installation, deployment order, onboarding, activation, and rollback are in [deployment.md](../deployment.md). Native and staging phone procedures are in [acceptance.md](../acceptance.md).
 
 ### Migration manifest
 

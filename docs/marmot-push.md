@@ -39,7 +39,7 @@ Group creation uses the official runtime, which publishes the creator's key pack
 
 Welcome processing on native stays inside `marmot-app` catch-up. On Cloudflare the SQLite-backed sender restores its group and operation history from sealed state. An authorized retry keeps the original ciphertext and event identity. A revoked capability discovered during reconciliation is excluded before further publication.
 
-Operator diagnostics require `OPERATOR_TOKEN` and expose readiness without exposing token bytes. The control fixture checked relay retrieval, independent decryption, notification gift-wrap structure, and restart. A recorded observation on the test phone is the physical gate. [Integration evidence](integration.md) · [Acceptance procedure](acceptance.md)
+Operator diagnostics require `OPERATOR_TOKEN` and expose readiness without exposing token bytes. The control fixture checked relay retrieval, independent decryption, notification gift-wrap structure, and restart. A recorded observation on the test phone is the physical gate. [Integration evidence](internal/integration.md) · [Acceptance procedure](acceptance.md)
 
 ## Direct and named conversations
 
