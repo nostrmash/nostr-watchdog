@@ -15,9 +15,9 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use watchdog_core::domain::{AlertClass, AlertDraft, DeliveryState, Destination, Severity};
-use watchdog_engine::{HttpClient, ProbeRequest, ProbeResponse};
+use watchdog_engine::{HttpClient, ProbeRequest, ProbeResponse, WebhookRequest};
 use watchdog_native::http_client::ReqwestClient;
-use watchdog_native::notifier::deliver_telegram;
+use watchdog_native::notifier::{deliver_telegram, post_webhook};
 use watchdog_native::{loops, AppState};
 use watchdog_store::{ClaimKind, OperationalStore, OutboxClaim, OutboxRow, SqliteStore};
 
@@ -376,6 +376,109 @@ async fn the_check_loop_runs_a_cycle_at_startup_and_stops_at_the_next_tick() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn a_webhook_post_carries_the_body_and_headers_and_reports_the_status() {
+    type Received = Arc<Mutex<Vec<(HashMap<String, String>, String)>>>;
+    let received: Received = Arc::default();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let landed = hits.clone();
+    let base = serve(
+        Router::new()
+            .route(
+                "/hook",
+                post(
+                    |State(received): State<Received>,
+                     headers: axum::http::HeaderMap,
+                     body: String| async move {
+                        let headers = headers
+                            .iter()
+                            .map(|(name, value)| {
+                                (name.to_string(), value.to_str().unwrap().to_string())
+                            })
+                            .collect();
+                        received.lock().unwrap().push((headers, body));
+                        StatusCode::ACCEPTED
+                    },
+                ),
+            )
+            .route(
+                "/moved",
+                post(|| async { (StatusCode::FOUND, [(header::LOCATION, "/landed")]) }),
+            )
+            .route(
+                "/landed",
+                post(move || {
+                    landed.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }),
+            )
+            .route("/broken", post(|| async { StatusCode::BAD_GATEWAY }))
+            .with_state(received.clone()),
+    )
+    .await;
+    let request = |path: &str| WebhookRequest {
+        url: format!("{base}{path}"),
+        headers: vec![
+            ("content-type", "application/json".to_string()),
+            ("x-watchdog-signature", "sha256=abc".to_string()),
+        ],
+        body: r#"{"text":"Outage"}"#.to_string(),
+    };
+
+    let accepted = post_webhook(request("/hook"), true, 5_000).await;
+
+    assert_eq!(accepted, Ok(202));
+    let (headers, body) = received.lock().unwrap()[0].clone();
+    assert_eq!(body, r#"{"text":"Outage"}"#);
+    assert_eq!(headers["content-type"], "application/json");
+    assert_eq!(headers["x-watchdog-signature"], "sha256=abc");
+    assert_eq!(post_webhook(request("/broken"), true, 5_000).await, Ok(502));
+    // A redirect is reported, not followed.
+    assert_eq!(post_webhook(request("/moved"), true, 5_000).await, Ok(302));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    // A private address is refused before any request is sent.
+    assert_eq!(
+        post_webhook(request("/hook"), false, 5_000).await,
+        Err("destination_blocked".to_string())
+    );
+    assert_eq!(received.lock().unwrap().len(), 1);
+    let mut invalid = request("/hook");
+    invalid.url = "not a url".to_string();
+    assert_eq!(
+        post_webhook(invalid, true, 5_000).await,
+        Err("webhook_url_invalid".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_webhook_post_names_a_receiver_that_is_down_or_too_slow() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused = format!("http://{}/hook", closed.local_addr().unwrap());
+    drop(closed);
+    let base = serve(Router::new().route(
+        "/slow",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            StatusCode::OK
+        }),
+    ))
+    .await;
+    let request = |url: String| WebhookRequest {
+        url,
+        headers: Vec::new(),
+        body: "{}".to_string(),
+    };
+
+    assert_eq!(
+        post_webhook(request(refused), true, 5_000).await,
+        Err("webhook_failed".to_string())
+    );
+    assert_eq!(
+        post_webhook(request(format!("{base}/slow")), true, 200).await,
+        Err("webhook_timeout".to_string())
+    );
+}
+
 #[test]
 fn the_check_loop_wakes_more_often_only_for_a_sub_minute_monitor() {
     assert_eq!(loops::check_period([60, 300]), Duration::from_secs(60));
@@ -405,8 +508,8 @@ async fn every_background_loop_stops_within_one_of_its_own_ticks() {
     let stop = Arc::new(AtomicBool::new(false));
 
     let mut jobs = loops::spawn_all(&state, &stop, &Arc::new("test-runtime".to_string()));
-    // Checks, vendor updates, three transports, push and sync.
-    assert_eq!(jobs.len(), 7);
+    // Checks, vendor updates, four transports, push and sync.
+    assert_eq!(jobs.len(), 8);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(state.store.last_check_success().await.unwrap().is_some());
 

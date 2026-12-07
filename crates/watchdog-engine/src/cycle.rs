@@ -336,6 +336,15 @@ fn incident_alerts(
             &compact,
         ));
     }
+    if crate::webhook::webhook_wanted(settings, get, monitor.project_id, notice.severity) {
+        drafts.push(draft(
+            monitor,
+            notice,
+            Destination::Webhook,
+            &format!("{suffix}:webhook"),
+            &text,
+        ));
+    }
     let _ = marmot_blocker();
 
     drafts

@@ -30,5 +30,6 @@ pub mod status;
 pub mod transition;
 pub mod transport_health;
 pub mod url_policy;
+pub mod webhook;
 
 pub use domain::*;

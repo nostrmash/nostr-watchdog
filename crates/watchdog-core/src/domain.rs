@@ -96,6 +96,7 @@ pub enum Destination {
     Nostr,
     Telegram,
     Marmot,
+    Webhook,
 }
 
 impl Destination {
@@ -104,6 +105,7 @@ impl Destination {
             Self::Nostr => "nostr",
             Self::Telegram => "telegram",
             Self::Marmot => "marmot",
+            Self::Webhook => "webhook",
         }
     }
 
@@ -112,6 +114,7 @@ impl Destination {
             "nostr" => Self::Nostr,
             "telegram" => Self::Telegram,
             "marmot" => Self::Marmot,
+            "webhook" => Self::Webhook,
             _ => return None,
         })
     }

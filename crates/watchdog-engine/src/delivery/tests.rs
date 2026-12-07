@@ -365,19 +365,40 @@ fn telegram_is_not_configured_without_a_bot_token() {
     };
 
     assert_eq!(
-        availability_for(&none, Destination::Telegram),
+        availability_for(&none, Destination::Telegram, "orders"),
         TransportAvailability::NotConfigured
     );
     assert_eq!(
-        availability_for(&token, Destination::Telegram),
+        availability_for(&token, Destination::Telegram, "orders"),
         TransportAvailability::Ready
     );
     for destination in [Destination::Nostr, Destination::Marmot] {
         assert_eq!(
-            availability_for(&none, destination),
+            availability_for(&none, destination, "orders"),
             TransportAvailability::Ready
         );
     }
+}
+
+#[test]
+fn a_webhook_is_configured_per_project() {
+    let get = |key: &str| {
+        if key == "WEBHOOKS" {
+            r#"{"orders": {"url": "https://hooks.slack.com/services/T/B/x", "format": "slack"}}"#
+                .to_string()
+        } else {
+            String::new()
+        }
+    };
+
+    assert_eq!(
+        availability_for(&get, Destination::Webhook, "orders"),
+        TransportAvailability::Ready
+    );
+    assert_eq!(
+        availability_for(&get, Destination::Webhook, "billing"),
+        TransportAvailability::NotConfigured
+    );
 }
 
 /// Claims the one queued row and applies `policy` to it.

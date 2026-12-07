@@ -1,4 +1,4 @@
-//! Delivery of one outbox row over Marmot, NIP-17 or Telegram.
+//! Delivery of one outbox row over Marmot, NIP-17, Telegram or a webhook.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -8,7 +8,7 @@ use serde_json::Value;
 use watchdog_core::clock::SystemClock;
 use watchdog_core::marmot_conversation::{configured_recipient, ConversationConfig};
 use watchdog_core::marmot_failure::{Admission, Code, Failure, Stage};
-use watchdog_engine::{deliver_nip17, DeliveryOutcome, Notifier};
+use watchdog_engine::{deliver_nip17, DeliveryOutcome, Notifier, WebhookRequest};
 use watchdog_notify::MARMOT_ENGINE_STATUS;
 use watchdog_store::OutboxRow;
 use worker::{D1Database, ObjectNamespace};
@@ -223,6 +223,24 @@ impl Notifier for WorkerNotifier {
         } else {
             retry("telegram_failed")
         }
+    }
+
+    async fn post_webhook(&self, request: WebhookRequest) -> std::result::Result<u16, String> {
+        let headers = request
+            .headers
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect();
+        bounded_http(
+            "POST",
+            &request.url,
+            &headers,
+            Some(request.body),
+            Duration::from_millis(self.request_timeout_ms()),
+            65_536,
+        )
+        .await
+        .map(|response| response.status)
     }
 
     async fn deliver_marmot(&self, row: &OutboxRow, _claim: &str) -> DeliveryOutcome {

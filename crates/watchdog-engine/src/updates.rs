@@ -1000,6 +1000,9 @@ fn routed_drafts(
     {
         push(Destination::Telegram);
     }
+    if crate::webhook::webhook_wanted(settings, get, monitor.project_id, severity) {
+        push(Destination::Webhook);
+    }
     drafts
 }
 
@@ -1075,6 +1078,9 @@ fn security_alerts(
         && telegram_chat(&get("TELEGRAM_CHAT_IDS"), monitor.project_id).is_some()
     {
         push(Destination::Telegram);
+    }
+    if crate::webhook::webhook_wanted(settings, get, monitor.project_id, severity) {
+        push(Destination::Webhook);
     }
     drafts
 }

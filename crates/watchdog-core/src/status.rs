@@ -105,6 +105,7 @@ pub struct DestinationFlags {
     pub nostr_ready: bool,
     pub telegram_configured: bool,
     pub marmot_configured: bool,
+    pub webhook_configured: bool,
     pub missing_critical_routes: Vec<&'static str>,
 }
 
@@ -313,6 +314,7 @@ pub fn derive_operational_status(
                 "nostr": destinations.nostr_ready,
                 "telegram": destinations.telegram_configured,
                 "marmot": destinations.marmot_configured,
+                "webhook": destinations.webhook_configured,
             },
             "projectsWithoutCriticalRoute": destinations.missing_critical_routes,
             "recentErrors": errors,

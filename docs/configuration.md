@@ -18,7 +18,28 @@ Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient,
 
 - **Optional NIP-17 direct messages.** Set `ENABLE_NIP17 = "true"` and configure the recipient’s inbox relays to deliver a separate encrypted copy to a NIP-17 client. If the flags are omitted, the runtime enables NIP-17 and disables Marmot for compatibility. Set both explicitly when choosing Marmot.
 - **Optional Telegram pages.** Configure `TELEGRAM_BOT_TOKEN` and the project’s entry in `TELEGRAM_CHAT_IDS`. The default `TELEGRAM_CRITICAL_MODE = "dual"` sends a critical page alongside Marmot. Use `"nostr_fallback"` to send a critical page when an eligible Marmot or NIP-17 delivery fails or Marmot push delivery is uncertain. Diagnostic test alerts never trigger Telegram fallback.
-- **Per-project routing.** `NOTIFY_<PROJECT>_<TRANSPORT>` overrides the global routing choice. Use `MARMOT`, `NIP17`, or `TELEGRAM` for the transport. An empty value inherits the default, `false` disables the route, `true` selects all severities, and `warning,critical` selects those two.
+- **Optional webhook.** Add the project to `WEBHOOKS` to post each alert to an HTTPS endpoint. A webhook receives warnings and critical alerts unless `NOTIFY_<PROJECT>_WEBHOOK` says otherwise. It is an additional copy, not a fallback. [Webhooks](#webhooks)
+- **Per-project routing.** `NOTIFY_<PROJECT>_<TRANSPORT>` overrides the global routing choice. Use `MARMOT`, `NIP17`, `TELEGRAM`, or `WEBHOOK` for the transport. An empty value inherits the default, `false` disables the route, `true` selects all severities, and `warning,critical` selects those two.
+
+## Webhooks
+
+`WEBHOOKS` is a JSON object from project id to a target. Store it as a secret, because a Slack URL and a PagerDuty routing key are credentials.
+
+```json
+{
+  "orders": "https://hooks.example.com/watchdog",
+  "billing": { "url": "https://hooks.slack.com/services/T000/B000/XXXX", "format": "slack" },
+  "payments": { "format": "pagerduty", "routingKey": "R0UTINGKEY0123456789ABCDEFGHIJKL" }
+}
+```
+
+- **Signed JSON.** A URL string, or an object with `"format": "json"`, receives the watchdog's own payload: `version`, `id`, `event` (`outage`, `escalation`, `recovery`, `reminder`, `update`, `security`, `integrity` or `test`), `severity`, `project`, `monitor`, `incidentId`, `dedupeKey`, `text` and `createdAt`. Set `WEBHOOK_SIGNING_SECRET` to at least 32 characters. Without it this format is not sent. Each request carries `X-Watchdog-Timestamp` (Unix seconds) and `X-Watchdog-Signature`, which is `sha256=` followed by the hex HMAC-SHA256 of the timestamp, a full stop and the exact request body. Verify the signature, reject an old timestamp, and use `X-Watchdog-Delivery` (the alert id) to ignore a repeat.
+- **Slack.** `"format": "slack"` posts `{"text": ...}` to an incoming webhook URL. Services that accept the same body, such as Mattermost, work too.
+- **PagerDuty.** `"format": "pagerduty"` sends an Events API v2 event with the integration's `routingKey`. An incident triggers an event keyed by the incident id, reminders and escalations update it, and the recovery resolves it. `url` defaults to `https://events.pagerduty.com/v2/enqueue`. Set it for the EU service region.
+- **Delivery.** Any 2xx answer is accepted. Anything else is retried with the same alert id within the alert's attempt budget. Redirects are not followed. The URL must be `https` on the default port and may not be a private address unless `PRIVATE_NETWORK_PROFILE=true`.
+- **Stopping it.** `EMERGENCY_DISABLE_WEBHOOK = "true"` stops webhook delivery for every project. `POST /v1/test-alert` with `"transport": "webhook"` sends a test.
+
+An entry that is not valid configures nothing for that project, and a `WEBHOOKS` value that is not a JSON object configures nothing at all. `/v1/status` reports `delivery.destinationsConfigured.webhook`. Transport health sampling on Cloudflare does not cover the webhook.
 
 ## Service catalog
 
@@ -90,6 +111,8 @@ The tree ships sample monitors with every enable flag set to `false`. Their URLs
 | `BTCPAY_API_KEY`               | version and processor detail   | Separate read-only Greenfield key. Empty skips server info                               |
 | `TELEGRAM_BOT_TOKEN`           | Telegram                       | Bot token. Empty disables Telegram                                                       |
 | `TELEGRAM_CHAT_IDS`            | Telegram                       | JSON object of project id to a numeric chat id                                           |
+| `WEBHOOKS`                     | a webhook                      | JSON object of project id to a webhook target                                            |
+| `WEBHOOK_SIGNING_SECRET`       | a signed JSON webhook          | HMAC key of at least 32 characters for `X-Watchdog-Signature` on webhook requests        |
 | `GITHUB_TOKEN`                 | optional                       | Raises the GitHub API rate limit. Empty uses the anonymous limit                         |
 
 `secrets.required` makes Wrangler refuse to start when a name is missing. An empty value is still present. Heartbeats fail closed when `HEARTBEAT_KEYS` is empty. Vendor calls that need a token report `misconfigured` instead of healthy.

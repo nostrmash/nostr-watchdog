@@ -50,7 +50,7 @@ After a test alert is accepted, the response includes its `alertId` and the obse
 
 Use the operator token to read `GET /v1/outbox/<alertId>` after the next minute tick. On Cloudflare, check both message and push relay acceptance, then record whether the alert appeared on the locked phone. The native helper reports push publication as `unobservable`. [WhiteNoise acceptance](acceptance.md)
 
-To test an optional route, explicitly set `transport` to `nip17` or `telegram`. Omitting `transport` selects NIP-17 for compatibility. For NIP-17, `GET /v1/diagnostics/relays?project=<id>` lists the recipient’s discovered inbox relays, and `relay_accepted` means at least one inbox relay accepted the gift wrap.
+To test an optional route, explicitly set `transport` to `nip17`, `telegram` or `webhook`. Omitting `transport` selects NIP-17 for compatibility. For NIP-17, `GET /v1/diagnostics/relays?project=<id>` lists the recipient’s discovered inbox relays, and `relay_accepted` means at least one inbox relay accepted the gift wrap.
 
 The Rust status response lists enabled projects with critical monitors and no configured critical route in `delivery.projectsWithoutCriticalRoute`. With alerts enabled, a nonempty list makes status `misconfigured` and readiness returns 503. Telegram in fallback mode needs a selected primary route to create the incident notification that can trigger fallback.
 

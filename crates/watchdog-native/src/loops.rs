@@ -23,6 +23,7 @@ pub fn spawn_all(
     jobs.spawn(vendor_loop(state.clone(), stop.clone()));
     for (destination, critical) in [
         (Destination::Telegram, 2),
+        (Destination::Webhook, 2),
         (Destination::Nostr, 2),
         (Destination::Marmot, 1),
     ] {

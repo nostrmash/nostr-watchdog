@@ -1,4 +1,4 @@
-//! Delivery of one outbox row over Marmot, NIP-17 or Telegram.
+//! Delivery of one outbox row over Marmot, NIP-17, Telegram or a webhook.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use watchdog_core::catalog::telegram_chat;
 use watchdog_core::clock::SystemClock;
-use watchdog_engine::{DeliveryOutcome, Notifier};
+use watchdog_engine::{DeliveryOutcome, Notifier, WebhookRequest};
 use watchdog_store::{OutboxRow, SqliteStore};
 
 use crate::{marmot, net, now_ms, relay, AppState};
@@ -33,6 +33,14 @@ impl Notifier for NativeNotifier {
 
     async fn deliver_telegram(&self, row: &OutboxRow) -> DeliveryOutcome {
         deliver_telegram(&self.vars, row, self.remaining_ms()).await
+    }
+
+    async fn post_webhook(&self, request: WebhookRequest) -> Result<u16, String> {
+        let allow_private = self
+            .vars
+            .get("PRIVATE_NETWORK_PROFILE")
+            .is_some_and(|value| value == "true");
+        post_webhook(request, allow_private, self.remaining_ms()).await
     }
 
     async fn deliver_marmot(&self, row: &OutboxRow, claim: &str) -> DeliveryOutcome {
@@ -160,6 +168,50 @@ pub async fn deliver_telegram(
     } else {
         retry_error("telegram_failed")
     }
+}
+
+/// Posts one webhook request to an address that passed the destination
+/// policy, without following redirects, and returns the response status.
+pub async fn post_webhook(
+    request: WebhookRequest,
+    allow_private: bool,
+    timeout_ms: i64,
+) -> Result<u16, String> {
+    let url = reqwest::Url::parse(&request.url).map_err(|_| "webhook_url_invalid".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "webhook_url_invalid".to_string())?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "webhook_url_invalid".to_string())?;
+    let budget = Duration::from_millis(timeout_ms.max(1) as u64);
+    let started = std::time::Instant::now();
+    let address = net::resolve_pinned(&host, port, allow_private, budget).await?;
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err("webhook_timeout".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve(&host, address)
+        .timeout(remaining)
+        .build()
+        .map_err(|_| "webhook_failed".to_string())?;
+    let mut post = client.post(url).body(request.body);
+    for (name, value) in request.headers {
+        post = post.header(name, value);
+    }
+    let response = post.send().await.map_err(|error| {
+        if error.is_timeout() {
+            "webhook_timeout".to_string()
+        } else {
+            "webhook_failed".to_string()
+        }
+    })?;
+    Ok(response.status().as_u16())
 }
 
 pub fn terminal(error: &str) -> DeliveryOutcome {

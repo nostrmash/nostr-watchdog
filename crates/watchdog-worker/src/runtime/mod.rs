@@ -286,7 +286,7 @@ fn read_config(env: &Env) -> Result<HashMap<String, String>> {
         for p in watchdog_core::catalog::projects() {
             keys.insert(p.sender_secret.into());
             let project = p.id.to_ascii_uppercase().replace('-', "_");
-            for channel in ["MARMOT", "NIP17", "TELEGRAM"] {
+            for channel in ["MARMOT", "NIP17", "TELEGRAM", "WEBHOOK"] {
                 keys.insert(format!("NOTIFY_{project}_{channel}"));
             }
             keys.insert(format!("MARMOT_{project}_GROUP_NAME"));

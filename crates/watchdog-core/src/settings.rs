@@ -40,6 +40,7 @@ pub struct Settings {
     pub emergency_disable_nip17: bool,
     pub emergency_disable_marmot: bool,
     pub emergency_disable_telegram: bool,
+    pub emergency_disable_webhook: bool,
 }
 
 /// Answers the JSON form of DNS over HTTPS.
@@ -137,6 +138,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
         emergency_disable_nip17: truthy(&get("EMERGENCY_DISABLE_NIP17")),
         emergency_disable_marmot: truthy(&get("EMERGENCY_DISABLE_MARMOT")),
         emergency_disable_telegram: truthy(&get("EMERGENCY_DISABLE_TELEGRAM")),
+        emergency_disable_webhook: truthy(&get("EMERGENCY_DISABLE_WEBHOOK")),
     }
 }
 
@@ -171,6 +173,9 @@ pub struct TransportRoute {
     pub marmot: bool,
     pub nip17: bool,
     pub telegram: bool,
+    /// Whether the severity is routed to the project's webhook. The webhook
+    /// itself is configured in `WEBHOOKS`.
+    pub webhook: bool,
 }
 
 /// Severity routing. Global flags are defaults. `NOTIFY_<PROJECT>_<TRANSPORT>`
@@ -223,6 +228,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "EMERGENCY_DISABLE_NIP17",
     "EMERGENCY_DISABLE_MARMOT",
     "EMERGENCY_DISABLE_TELEGRAM",
+    "EMERGENCY_DISABLE_WEBHOOK",
     "PROJECT_RECIPIENTS",
     "ADMIN_NPUB",
     "SFS_BOT_NSEC",
@@ -230,6 +236,8 @@ pub const CONFIG_KEYS: &[&str] = &[
     "TELEGRAM_BOT_TOKEN",
     "WATCHDOG_TEST_TELEGRAM_ENDPOINT",
     "TELEGRAM_CHAT_IDS",
+    "WEBHOOKS",
+    "WEBHOOK_SIGNING_SECRET",
     "OPERATOR_TOKEN",
     "MARMOT_OPERATOR_TOKEN",
     "STATUS_READ_TOKEN",
@@ -269,9 +277,11 @@ pub const CONFIG_KEYS: &[&str] = &[
     "NOTIFY_SMARTFLOWSOCIAL_MARMOT",
     "NOTIFY_SMARTFLOWSOCIAL_NIP17",
     "NOTIFY_SMARTFLOWSOCIAL_TELEGRAM",
+    "NOTIFY_SMARTFLOWSOCIAL_WEBHOOK",
     "NOTIFY_NOSTRMASH_MARMOT",
     "NOTIFY_NOSTRMASH_NIP17",
     "NOTIFY_NOSTRMASH_TELEGRAM",
+    "NOTIFY_NOSTRMASH_WEBHOOK",
     "DATABASE_PATH",
     "LISTEN_ADDR",
     "MARMOT_SOCKET",
@@ -348,6 +358,14 @@ pub fn route_for(
             true,
             severity,
             TransportDefault::CriticalOnly,
+        ),
+        webhook: transport_choice(
+            get,
+            &project,
+            "WEBHOOK",
+            true,
+            severity,
+            TransportDefault::WarningOrCritical,
         ),
     }
 }
@@ -434,7 +452,9 @@ pub fn queued_transport(
         let configured = match destination {
             Destination::Nostr => settings.nip17_enabled,
             Destination::Marmot => marmot_enabled_for(settings, get, project_id),
-            Destination::Telegram => availability != TransportAvailability::NotConfigured,
+            Destination::Telegram | Destination::Webhook => {
+                availability != TransportAvailability::NotConfigured
+            }
         };
         if !configured || availability == TransportAvailability::NotConfigured {
             return QueuedTransport::Suppress;
@@ -463,6 +483,7 @@ pub fn queued_transport(
         Destination::Nostr => route.nip17,
         Destination::Marmot => route.marmot,
         Destination::Telegram => route.telegram,
+        Destination::Webhook => route.webhook,
     };
     if !allowed {
         return if fallback_wanted(
@@ -491,6 +512,7 @@ pub fn emergency_disabled(settings: &Settings, destination: Destination) -> bool
         Destination::Nostr => settings.emergency_disable_nip17,
         Destination::Marmot => settings.emergency_disable_marmot,
         Destination::Telegram => settings.emergency_disable_telegram,
+        Destination::Webhook => settings.emergency_disable_webhook,
     }
 }
 
@@ -500,6 +522,7 @@ fn route_key(destination: Destination) -> &'static str {
         Destination::Nostr => "NIP17",
         Destination::Marmot => "MARMOT",
         Destination::Telegram => "TELEGRAM",
+        Destination::Webhook => "WEBHOOK",
     }
 }
 
@@ -543,7 +566,9 @@ pub fn fallback_required(
     destination: Destination,
     severity: crate::domain::Severity,
 ) -> bool {
-    if destination == Destination::Telegram || severity != crate::domain::Severity::Critical {
+    if matches!(destination, Destination::Telegram | Destination::Webhook)
+        || severity != crate::domain::Severity::Critical
+    {
         return false;
     }
     let message = message_state.and_then(MessageState::parse);
@@ -593,6 +618,43 @@ mod tests {
             }
             _ => String::new(),
         })
+    }
+
+    #[test]
+    fn a_webhook_takes_warnings_and_critical_alerts_unless_the_project_says_otherwise() {
+        use crate::domain::Severity::{Critical, Info, Warning};
+        let settings = settings(true, true);
+        let routed = |value: &'static str| {
+            let get = move |key: &str| {
+                if key == "NOTIFY_ORDER_DESK_WEBHOOK" {
+                    value.to_string()
+                } else {
+                    String::new()
+                }
+            };
+            [Info, Warning, Critical]
+                .map(|severity| route_for(&settings, &get, "order-desk", severity).webhook)
+        };
+
+        assert_eq!(routed(""), [false, true, true]);
+        assert_eq!(routed("true"), [true, true, true]);
+        assert_eq!(routed("critical"), [false, false, true]);
+        assert_eq!(routed("off"), [false, false, false]);
+        assert!(!emergency_disabled(&settings, Destination::Webhook));
+        let stopped = load_settings(|key| match key {
+            "EMERGENCY_DISABLE_WEBHOOK" => "true".to_string(),
+            _ => String::new(),
+        });
+        assert!(emergency_disabled(&stopped, Destination::Webhook));
+        // A failed webhook never asks for the Telegram fallback.
+        assert!(!fallback_required(
+            false,
+            false,
+            None,
+            None,
+            Destination::Webhook,
+            Critical
+        ));
     }
 
     #[test]
