@@ -601,25 +601,13 @@ impl OperationalStore for D1Store<'_> {
             loop_at,
         } = *report;
         let statements = vec![
-            self.prepare(
-                sql::heartbeat::PRUNE_NONCES,
-                &[number(now)],
-            )?,
+            self.prepare(sql::heartbeat::PRUNE_NONCES, &[number(now)])?,
             self.prepare(
                 sql::heartbeat::INSERT_NONCE,
                 &[text(monitor_id), text(nonce), number(nonce_expires_at)],
             )?,
             self.prepare(
-                "INSERT INTO heartbeats (monitor_id, project_id, received_at, reported_at, progress_token, progress_changed_at, idle, loop_at, summary)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)
-                 ON CONFLICT(monitor_id) DO UPDATE SET received_at = excluded.received_at, reported_at = excluded.reported_at,
-                   progress_token = excluded.progress_token,
-                   progress_changed_at = CASE
-                     WHEN heartbeats.progress_token IS excluded.progress_token THEN heartbeats.progress_changed_at
-                     ELSE excluded.received_at
-                   END,
-                   idle = excluded.idle, loop_at = excluded.loop_at
-                 WHERE excluded.reported_at > heartbeats.reported_at",
+                sql::heartbeat::STORE,
                 &[
                     text(monitor_id),
                     text(project_id),
@@ -658,10 +646,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn insert_alert(&self, alert: &AlertDraft, now: i64) -> Result<(), StoreError> {
         self.run(
-            "INSERT OR IGNORE INTO alert_outbox (
-                id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-                state, payload_text, attempt_count, next_attempt_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10)",
+            sql::outbox::INSERT,
             &[
                 text(&alert.id),
                 text(alert.alert_class.as_str()),
@@ -673,6 +658,9 @@ impl OperationalStore for D1Store<'_> {
                 text(alert.severity.as_str()),
                 text(&alert.text),
                 number(now),
+                text(watchdog_core::settings::logical_notification_key(
+                    &alert.dedupe_key,
+                )),
             ],
         )
         .await?;
@@ -690,14 +678,7 @@ impl OperationalStore for D1Store<'_> {
         let pattern = format!("{prefix}%");
         let changed = self
             .run(
-                "INSERT INTO alert_outbox (
-                    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-                    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at
-                 )
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10
-                 WHERE (
-                    SELECT COUNT(*) FROM alert_outbox WHERE dedupe_key LIKE ?11 AND created_at >= ?12
-                 ) < ?13",
+                sql::outbox::INSERT_IF_ALLOWED,
                 &[
                     text(&alert.id),
                     text(alert.alert_class.as_str()),
@@ -712,6 +693,9 @@ impl OperationalStore for D1Store<'_> {
                     text(&pattern),
                     number(since),
                     number(limit),
+                    text(watchdog_core::settings::logical_notification_key(
+                        &alert.dedupe_key,
+                    )),
                 ],
             )
             .await?;
@@ -721,10 +705,7 @@ impl OperationalStore for D1Store<'_> {
     async fn count_recent(&self, prefix: &str, since: i64) -> Result<i64, StoreError> {
         let pattern = format!("{prefix}%");
         Ok(self
-            .first(
-                "SELECT COUNT(*) AS n FROM alert_outbox WHERE dedupe_key LIKE ?1 AND created_at >= ?2",
-                &[text(&pattern), number(since)],
-            )
+            .first(sql::outbox::COUNT_RECENT, &[text(&pattern), number(since)])
             .await?
             .map(|row| as_i64(&row["n"]))
             .unwrap_or(0))
@@ -865,22 +846,7 @@ impl OperationalStore for D1Store<'_> {
         } = *finish;
         Ok(self
             .run(
-                "UPDATE alert_outbox SET state = ?1, attempt_count = ?2, next_attempt_at = ?3, last_error = ?4,
-                    accepted_relays = ?5, failed_relays = ?6, claim_until = NULL, claim_token = NULL, claim_owner = NULL,
-                    message_phase = CASE
-                      WHEN ?7 IS NULL THEN message_phase
-                      WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'accepted', 'message_accepted', 'published')
-                        AND ?7 NOT IN ('relay_accepted', 'accepted', 'message_accepted', 'published') THEN message_phase
-                      ELSE ?7 END,
-                    push_phase = CASE
-                      WHEN ?8 IS NULL THEN push_phase
-                      WHEN COALESCE(push_state, '') = 'relay_accepted'
-                        AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_phase
-                      ELSE ?8 END,
-                    message_event_id = COALESCE(message_event_id, ?9),
-                    push_envelope_json = COALESCE(?10, push_envelope_json), updated_at = ?11
-                 WHERE id = ?12 AND claim_token = ?13 AND claim_until IS NOT NULL AND claim_until >= ?11
-                   AND (?9 IS NULL OR message_event_id IS NULL OR message_event_id = ?9)",
+                sql::outbox::FINISH_DELIVERY,
                 &[
                     text(state.as_str()),
                     number(attempt_count),
@@ -1007,20 +973,15 @@ impl OperationalStore for D1Store<'_> {
     }
 
     async fn prune(&self, now: i64) -> Result<(), StoreError> {
-        for (sql, cutoff) in [
-            (sql::outbox::PRUNE_ACCEPTED, now - 14 * 86_400_000),
-            (sql::outbox::PRUNE_FAILED, now - 30 * 86_400_000),
-            (
-                "DELETE FROM incidents WHERE status = 'closed' AND updated_at < ?1",
-                now - 90 * 86_400_000,
-            ),
-            (
-                "DELETE FROM upstream_cache WHERE fetched_at < ?1",
-                now - 7 * 86_400_000,
-            ),
-        ] {
-            self.run(sql, &[number(cutoff)]).await?;
+        let mut statements = Vec::new();
+        for (statement, binds) in sql::prune_plan(now) {
+            let binds: Vec<JsValue> = binds.into_iter().map(number).collect();
+            statements.push(self.prepare(statement, &binds)?);
         }
+        self.db
+            .batch(statements)
+            .await
+            .map_err(|error| StoreError::Database(error.to_string()))?;
         Ok(())
     }
 
@@ -1069,10 +1030,7 @@ impl OperationalStore for D1Store<'_> {
             })
             .collect();
         let open_incident_monitor_ids = self
-            .all(
-                "SELECT DISTINCT monitor_id FROM incidents WHERE status = 'open'",
-                &[],
-            )
+            .all(sql::incident::OPEN_MONITORS, &[])
             .await?
             .into_iter()
             .map(|row| as_text(&row["monitor_id"]))
@@ -1082,7 +1040,7 @@ impl OperationalStore for D1Store<'_> {
             heartbeats,
             runs,
             vendor_checks: self
-                .all("SELECT * FROM vendor_checks ORDER BY monitor_id", &[])
+                .all(sql::vendor::LIST_VENDORS, &[])
                 .await?
                 .into_iter()
                 .map(vendor_view)
@@ -1108,12 +1066,7 @@ impl OperationalStore for D1Store<'_> {
         now: i64,
     ) -> Result<(), StoreError> {
         self.run(
-            "INSERT INTO marmot_projects (project_id, pubkey, conversation_id, group_id_hex, peer_pubkey, last_sync_at, last_sync_error, key_package_published_at, engine_status, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(project_id) DO UPDATE SET pubkey = excluded.pubkey, conversation_id = excluded.conversation_id,
-               group_id_hex = excluded.group_id_hex, peer_pubkey = excluded.peer_pubkey, last_sync_at = excluded.last_sync_at,
-               last_sync_error = excluded.last_sync_error, key_package_published_at = excluded.key_package_published_at,
-               engine_status = excluded.engine_status, updated_at = excluded.updated_at",
+            sql::marmot::UPSERT_PROJECT,
             &[
                 text(&row.project_id),
                 optional_text(row.pubkey.as_deref()),
@@ -1136,10 +1089,7 @@ impl OperationalStore for D1Store<'_> {
         project_id: &str,
     ) -> Result<Option<MarmotProjectRow>, StoreError> {
         Ok(self
-            .first(
-                "SELECT * FROM marmot_projects WHERE project_id = ?1",
-                &[text(project_id)],
-            )
+            .first(sql::marmot::READ_PROJECT, &[text(project_id)])
             .await?
             .map(|row| MarmotProjectRow {
                 project_id: as_text(&row["project_id"]),
@@ -1156,20 +1106,14 @@ impl OperationalStore for D1Store<'_> {
 
     async fn installed_version(&self, monitor_id: &str) -> Result<Option<String>, StoreError> {
         Ok(self
-            .first(
-                "SELECT installed_version FROM observed_versions WHERE monitor_id = ?1",
-                &[text(monitor_id)],
-            )
+            .first(sql::monitor::INSTALLED_VERSION, &[text(monitor_id)])
             .await?
-            .and_then(|row| row["installed_version"].as_str().map(str::to_string)))
+            .and_then(|row| row["observed_version"].as_str().map(str::to_string)))
     }
 
     async fn read_version(&self, monitor_id: &str) -> Result<Option<VersionRow>, StoreError> {
         Ok(self
-            .first(
-                "SELECT * FROM observed_versions WHERE monitor_id = ?1",
-                &[text(monitor_id)],
-            )
+            .first(sql::vendor::READ_VERSION, &[text(monitor_id)])
             .await?
             .map(|row| VersionRow {
                 installed: row["installed_version"].as_str().map(str::to_string),
@@ -1190,11 +1134,7 @@ impl OperationalStore for D1Store<'_> {
         now: i64,
     ) -> Result<(), StoreError> {
         self.run(
-            "INSERT INTO observed_versions (monitor_id, installed_version, latest_version, latest_url, security_status, advisory_fingerprint, notice_fingerprint, updated_at, security_reminded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(monitor_id) DO UPDATE SET installed_version = excluded.installed_version, latest_version = excluded.latest_version,
-               latest_url = excluded.latest_url, security_status = excluded.security_status, advisory_fingerprint = excluded.advisory_fingerprint,
-               notice_fingerprint = excluded.notice_fingerprint, updated_at = excluded.updated_at, security_reminded_at = excluded.security_reminded_at",
+            sql::vendor::WRITE_VERSION,
             &[
                 text(monitor_id),
                 optional_text(row.installed.as_deref()),
@@ -1213,10 +1153,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn read_upstream(&self, key: &str) -> Result<Option<UpstreamRow>, StoreError> {
         Ok(self
-            .first(
-                "SELECT * FROM upstream_cache WHERE source_key = ?1",
-                &[text(key)],
-            )
+            .first(sql::vendor::READ_UPSTREAM, &[text(key)])
             .await?
             .map(|row| UpstreamRow {
                 etag: row["etag"].as_str().map(str::to_string),
@@ -1243,10 +1180,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn read_vendor(&self, monitor_id: &str) -> Result<Option<VendorView>, StoreError> {
         Ok(self
-            .first(
-                "SELECT * FROM vendor_checks WHERE monitor_id = ?1",
-                &[text(monitor_id)],
-            )
+            .first(sql::vendor::READ_VENDOR, &[text(monitor_id)])
             .await?
             .map(vendor_view))
     }
@@ -1337,107 +1271,7 @@ impl OperationalStore for D1Store<'_> {
             })
             .unwrap_or_default();
         let update = self.prepare(
-            "UPDATE alert_outbox
-             SET state = ?1, attempt_count = ?2, next_attempt_at = ?3, last_error = ?4,
-                 accepted_relays = ?5, failed_relays = ?6, claim_until = NULL, claim_token = NULL,
-                 message_phase = CASE
-                   WHEN ?7 IS NULL THEN message_phase
-                   WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'accepted', 'message_accepted', 'published')
-                     AND ?7 NOT IN ('relay_accepted', 'accepted', 'message_accepted', 'published') THEN message_phase
-                   ELSE ?7 END,
-                 push_phase = CASE
-                   WHEN ?8 IS NULL THEN push_phase
-                   WHEN COALESCE(push_state, '') = 'relay_accepted'
-                     AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_phase
-                   ELSE ?8 END,
-                 message_event_id = COALESCE(message_event_id, ?9),
-                 push_envelope_json = COALESCE(?10, push_envelope_json), updated_at = ?11,
-                 logical_id = COALESCE(logical_id, ?12),
-                 message_state = CASE
-                   WHEN ?7 IS NULL THEN message_state
-                   WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'message_accepted', 'accepted', 'published')
-                     OR ?7 IN ('relay_accepted', 'message_accepted', 'accepted', 'published') THEN 'relay_accepted'
-                   WHEN ?7 = 'accepted_pending' THEN 'accepted_pending'
-                   WHEN ?7 = 'completion_unknown' THEN 'completion_unknown'
-                   WHEN ?7 IN ('message_prepared', 'prepared') THEN 'prepared'
-                   WHEN ?7 = 'not_submitted' THEN 'not_submitted'
-                   WHEN ?7 IN ('rejected', 'failed') THEN 'rejected'
-                   ELSE message_state END,
-                 push_state = CASE
-                   WHEN ?8 IS NULL THEN push_state
-                   WHEN ?8 IN ('relay_accepted', 'push_trigger_accepted') THEN 'relay_accepted'
-                   WHEN ?8 = 'unknown' THEN 'unknown'
-                   WHEN ?8 = 'not_required' THEN 'not_required'
-                   WHEN COALESCE(push_state, '') = 'relay_accepted'
-                     AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_state
-                   WHEN ?8 = 'not_attempted' THEN 'not_attempted'
-                   WHEN ?8 IN ('token_unavailable', 'push_token_unavailable') THEN 'token_unavailable'
-                   WHEN ?8 IN ('prepared', 'push_trigger_prepared') THEN 'prepared'
-                   WHEN ?8 = 'pending' THEN 'pending'
-                   WHEN ?8 = 'publication_attempted' THEN 'publication_attempted'
-                   WHEN ?8 = 'rejected' THEN 'rejected'
-                   WHEN ?8 IN ('expired', 'push_expired') THEN 'expired'
-                   WHEN ?8 IN ('unobservable', 'push_unobservable') THEN 'unobservable'
-                   WHEN ?8 = 'terminal_failure' THEN 'terminal_failure'
-                   ELSE push_state END,
-                 claim_owner = NULL,
-                 completion_token = ?15,
-                 operation_started_at = COALESCE(operation_started_at, json_extract(?25, '$.startedAtMs'), created_at),
-                 started_at_ms = COALESCE(started_at_ms, created_at),
-                 push_event_id = COALESCE(push_event_id, json_extract(?25, '$.pushEventId')),
-                 evidence = COALESCE(json_extract(?25, '$.evidence'), evidence),
-                 transport_disposition = COALESCE(json_extract(?25, '$.disposition'), transport_disposition),
-                 transport_updated_at = CASE
-                   WHEN transport_updated_at IS NULL THEN json_extract(?25, '$.updatedAtMs')
-                   ELSE MAX(transport_updated_at, COALESCE(json_extract(?25, '$.updatedAtMs'), 0)) END,
-                 message_phase_started_at = CASE
-                   WHEN ?7 IS NOT NULL AND COALESCE(message_phase, '') != ?7 THEN ?11
-                   ELSE message_phase_started_at END,
-                 push_phase_started_at = CASE
-                   WHEN ?8 IS NOT NULL AND COALESCE(push_phase, '') != ?8 THEN ?11
-                   ELSE push_phase_started_at END,
-                 auth_message_submissions = CASE
-                   WHEN ?16 IS NULL THEN auth_message_submissions
-                   WHEN auth_message_submissions IS NULL OR ?16 > auth_message_submissions THEN ?16
-                   ELSE auth_message_submissions END,
-                 auth_message_publications = CASE
-                   WHEN ?17 IS NULL THEN auth_message_publications
-                   WHEN auth_message_publications IS NULL OR ?17 > auth_message_publications THEN ?17
-                   ELSE auth_message_publications END,
-                 auth_message_reconciles = CASE
-                   WHEN ?18 IS NULL THEN auth_message_reconciles
-                   WHEN auth_message_reconciles IS NULL OR ?18 > auth_message_reconciles THEN ?18
-                   ELSE auth_message_reconciles END,
-                 auth_ambiguous_reconciles = CASE
-                   WHEN ?19 IS NULL THEN auth_ambiguous_reconciles
-                   WHEN auth_ambiguous_reconciles IS NULL OR ?19 > auth_ambiguous_reconciles THEN ?19
-                   ELSE auth_ambiguous_reconciles END,
-                 auth_token_waits = CASE
-                   WHEN ?20 IS NULL THEN auth_token_waits
-                   WHEN auth_token_waits IS NULL OR ?20 > auth_token_waits THEN ?20
-                   ELSE auth_token_waits END,
-                 auth_push_publications = CASE
-                   WHEN ?21 IS NULL THEN auth_push_publications
-                   WHEN auth_push_publications IS NULL OR ?21 > auth_push_publications THEN ?21
-                   ELSE auth_push_publications END,
-                 auth_push_reconciles = CASE
-                   WHEN ?22 IS NULL THEN auth_push_reconciles
-                   WHEN auth_push_reconciles IS NULL OR ?22 > auth_push_reconciles THEN ?22
-                   ELSE auth_push_reconciles END,
-                 settled_at = CASE WHEN ?1 IN ('relay_accepted', 'failed') THEN ?11 ELSE NULL END,
-                 preserve_message = CASE
-                   WHEN ?7 IN ('relay_accepted', 'accepted_pending') THEN 1
-                   ELSE preserve_message END,
-                 operation_id = COALESCE(operation_id, CASE WHEN destination = 'marmot' THEN id ELSE NULL END),
-                 message_updated_at = CASE WHEN ?7 IS NOT NULL THEN ?11 ELSE message_updated_at END,
-                 push_updated_at = CASE WHEN ?8 IS NOT NULL THEN ?11 ELSE push_updated_at END,
-                 terminal_reason = COALESCE(?4, terminal_reason)
-             WHERE id = ?13 AND claim_token = ?14 AND claim_until IS NOT NULL AND claim_until >= ?11
-               AND (?9 IS NULL OR message_event_id IS NULL OR message_event_id = ?9)
-               AND (?23 = 0 OR EXISTS (
-                 SELECT 1 FROM alert_outbox AS fallback_row
-                 WHERE fallback_row.destination = 'telegram' AND fallback_row.logical_id = ?24
-               ))",
+            sql::outbox::FINISH,
             &[
                 text(state.as_str()),
                 number(attempt_count),
@@ -1556,61 +1390,32 @@ impl OperationalStore for D1Store<'_> {
         }
         let vendor_index = statements.len();
         statements.push(self.prepare(
-                "INSERT INTO vendor_checks (
-                    monitor_id, vendor, attempted_at, succeeded_at, partial_succeeded_at, releases_checked_at,
-                    advisories_checked_at, releases_stale, advisories_stale, releases_state, advisories_state,
-                    coverage, error_code, consecutive_failures, releases_failures, advisories_failures, updated_at,
-                    generation, commit_token
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-                 ON CONFLICT(monitor_id) DO UPDATE SET
-                    vendor = excluded.vendor,
-                    attempted_at = COALESCE(excluded.attempted_at, vendor_checks.attempted_at),
-                    succeeded_at = COALESCE(excluded.succeeded_at, vendor_checks.succeeded_at),
-                    partial_succeeded_at = COALESCE(excluded.partial_succeeded_at, vendor_checks.partial_succeeded_at),
-                    releases_checked_at = COALESCE(excluded.releases_checked_at, vendor_checks.releases_checked_at),
-                    advisories_checked_at = COALESCE(excluded.advisories_checked_at, vendor_checks.advisories_checked_at),
-                    releases_stale = excluded.releases_stale,
-                    advisories_stale = excluded.advisories_stale,
-                    releases_state = excluded.releases_state,
-                    advisories_state = excluded.advisories_state,
-                    coverage = excluded.coverage,
-                    error_code = excluded.error_code,
-                    consecutive_failures = excluded.consecutive_failures,
-                    releases_failures = excluded.releases_failures,
-                    advisories_failures = excluded.advisories_failures,
-                    updated_at = excluded.updated_at,
-                    generation = excluded.generation,
-                    commit_token = excluded.commit_token
-                 WHERE vendor_checks.generation = ?20
-                   AND (?21 = 0 OR EXISTS (
-                     SELECT 1 FROM observed_versions
-                     WHERE monitor_id = ?1 AND generation = ?22 AND commit_token = ?19
-                   ))",
-                &[
-                    text(&vendor.monitor_id),
-                    text(&vendor.vendor),
-                    optional_number(vendor.attempted_at),
-                    optional_number(vendor.succeeded_at),
-                    optional_number(vendor.partial_succeeded_at),
-                    optional_number(vendor.releases_checked_at),
-                    optional_number(vendor.advisories_checked_at),
-                    number(i64::from(vendor.releases_stale)),
-                    number(i64::from(vendor.advisories_stale)),
-                    text(&vendor.releases_state),
-                    text(&vendor.advisories_state),
-                    text(&vendor.coverage),
-                    optional_text(vendor.error_code.as_deref()),
-                    number(vendor.consecutive_failures),
-                    number(vendor.releases_failures),
-                    number(vendor.advisories_failures),
-                    number(now),
-                    number(vendor_generation + 1),
-                    text(&token),
-                    number(vendor_generation),
-                    number(i64::from(version_next.is_some())),
-                    number(version_next.unwrap_or(0)),
-                ],
-            )?);
+            sql::vendor::COMMIT_VENDOR,
+            &[
+                text(&vendor.monitor_id),
+                text(&vendor.vendor),
+                optional_number(vendor.attempted_at),
+                optional_number(vendor.succeeded_at),
+                optional_number(vendor.partial_succeeded_at),
+                optional_number(vendor.releases_checked_at),
+                optional_number(vendor.advisories_checked_at),
+                number(i64::from(vendor.releases_stale)),
+                number(i64::from(vendor.advisories_stale)),
+                text(&vendor.releases_state),
+                text(&vendor.advisories_state),
+                text(&vendor.coverage),
+                optional_text(vendor.error_code.as_deref()),
+                number(vendor.consecutive_failures),
+                number(vendor.releases_failures),
+                number(vendor.advisories_failures),
+                number(now),
+                number(vendor_generation + 1),
+                text(&token),
+                number(vendor_generation),
+                number(i64::from(version_next.is_some())),
+                number(version_next.unwrap_or(0)),
+            ],
+        )?);
         if version_next.is_some() {
             statements.push(self.prepare(
                 "INSERT INTO alert_outbox (
@@ -1867,16 +1672,13 @@ impl OperationalStore for D1Store<'_> {
 
     async fn count_delivery_pressure(&self, now: i64) -> Result<(i64, i64), StoreError> {
         let pending = self
-            .first(
-                "SELECT COUNT(*) AS n FROM alert_outbox WHERE state = 'retrying' AND next_attempt_at <= ?1",
-                &[number(now)],
-            )
+            .first(sql::outbox::COUNT_RETRY_DUE, &[number(now)])
             .await?
             .map(|row| as_i64(&row["n"]))
             .unwrap_or(0);
         let recent = self
             .first(
-                "SELECT COUNT(*) AS n FROM alert_outbox WHERE state = 'retrying' AND updated_at >= ?1",
+                sql::outbox::COUNT_RETRYING_SINCE,
                 &[number(now - 86_400_000)],
             )
             .await?
@@ -1975,7 +1777,7 @@ pub async fn schema_ready(db: &D1Database) -> Result<(), StoreError> {
 
 impl D1Store<'_> {
     async fn read_outbox(&self, id: &str) -> Result<Option<OutboxRow>, StoreError> {
-        self.first("SELECT * FROM alert_outbox WHERE id = ?1", &[text(id)])
+        self.first(sql::outbox::READ, &[text(id)])
             .await?
             .map(outbox_row)
             .transpose()

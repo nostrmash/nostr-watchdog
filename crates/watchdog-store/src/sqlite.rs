@@ -10,11 +10,6 @@ use watchdog_core::status::{
     ErrorCount, HeartbeatView, OutboxCount, RunView, StateView, StatusSnapshot, VendorView,
 };
 
-const ACCEPTED_RETENTION_MS: i64 = 14 * 86_400_000;
-const DEAD_LETTER_RETENTION_MS: i64 = 30 * 86_400_000;
-const CLOSED_INCIDENT_RETENTION_MS: i64 = 90 * 86_400_000;
-const UPSTREAM_RETENTION_MS: i64 = 7 * 86_400_000;
-
 use crate::model::{
     ClaimOwnership, CommitOutcome, FailedAlert, HeartbeatStored, HeartbeatWrite, LoadedMemory,
     MarmotProjectRow, OnboardReceipt, OutboxLabels, OutboxRow, RetryMode, StoreError, UpstreamRow,
@@ -483,20 +478,7 @@ impl SqliteStore {
             };
         }
         let changed = tx.execute(
-            "INSERT INTO heartbeats (
-                monitor_id, project_id, received_at, reported_at, progress_token, progress_changed_at, idle, loop_at, summary
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)
-            ON CONFLICT(monitor_id) DO UPDATE SET
-                received_at = excluded.received_at,
-                reported_at = excluded.reported_at,
-                progress_token = excluded.progress_token,
-                progress_changed_at = CASE
-                    WHEN heartbeats.progress_token IS excluded.progress_token THEN heartbeats.progress_changed_at
-                    ELSE excluded.received_at
-                END,
-                idle = excluded.idle,
-                loop_at = excluded.loop_at
-            WHERE excluded.reported_at > heartbeats.reported_at",
+            sql::heartbeat::STORE,
             params![
                 monitor_id,
                 project_id,
@@ -518,10 +500,7 @@ impl SqliteStore {
 
     pub fn insert_alert(&self, alert: &AlertDraft, now: i64) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "INSERT OR IGNORE INTO alert_outbox (
-                id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-                state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11)",
+            sql::outbox::INSERT,
             params![
                 alert.id,
                 alert.alert_class.as_str(),
@@ -550,14 +529,7 @@ impl SqliteStore {
         let pattern = format!("{prefix}%");
         let conn = self.lock()?;
         let changed = conn.execute(
-            "INSERT INTO alert_outbox (
-                id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-                state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
-            )
-            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?14
-            WHERE (
-                SELECT COUNT(*) FROM alert_outbox WHERE dedupe_key LIKE ?11 AND created_at >= ?12
-            ) < ?13",
+            sql::outbox::INSERT_IF_ALLOWED,
             params![
                 alert.id,
                 alert.alert_class.as_str(),
@@ -580,11 +552,11 @@ impl SqliteStore {
 
     pub fn count_recent(&self, prefix: &str, since: i64) -> Result<i64, StoreError> {
         let pattern = format!("{prefix}%");
-        let count = self.lock()?.query_row(
-            "SELECT COUNT(*) FROM alert_outbox WHERE dedupe_key LIKE ?1 AND created_at >= ?2",
-            params![pattern, since],
-            |row| row.get(0),
-        )?;
+        let count =
+            self.lock()?
+                .query_row(sql::outbox::COUNT_RECENT, params![pattern, since], |row| {
+                    row.get(0)
+                })?;
         Ok(count)
     }
 
@@ -728,48 +700,7 @@ impl SqliteStore {
                 },
         } = *finish;
         let changed = self.lock()?.execute(
-            "UPDATE alert_outbox
-             SET state = ?1, attempt_count = ?2, next_attempt_at = ?3, last_error = ?4,
-                 accepted_relays = ?5, failed_relays = ?6, claim_until = NULL, claim_token = NULL,
-                 message_phase = CASE
-                   WHEN ?7 IS NULL THEN message_phase
-                   WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'accepted', 'message_accepted', 'published')
-                     AND ?7 NOT IN ('relay_accepted', 'accepted', 'message_accepted', 'published') THEN message_phase
-                   ELSE ?7 END,
-                 push_phase = CASE
-                   WHEN ?8 IS NULL THEN push_phase
-                   WHEN COALESCE(push_state, '') = 'relay_accepted'
-                     AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_phase
-                   ELSE ?8 END,
-                 message_event_id = COALESCE(message_event_id, ?9),
-                 push_envelope_json = COALESCE(?10, push_envelope_json), updated_at = ?11,
-                 message_state = CASE
-                   WHEN ?7 IS NULL THEN message_state
-                   WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'message_accepted', 'accepted', 'published')
-                     OR ?7 IN ('relay_accepted', 'message_accepted', 'accepted', 'published') THEN 'relay_accepted'
-                   WHEN ?7 = 'accepted_pending' THEN 'accepted_pending'
-                   WHEN ?7 = 'completion_unknown' THEN 'completion_unknown'
-                   WHEN ?7 IN ('message_prepared', 'prepared') THEN 'prepared'
-                   WHEN ?7 = 'not_submitted' THEN 'not_submitted'
-                   WHEN ?7 IN ('rejected', 'failed') THEN 'rejected'
-                   ELSE message_state END,
-                 push_state = CASE
-                   WHEN ?8 IS NULL THEN push_state
-                   WHEN ?8 IN ('relay_accepted', 'push_trigger_accepted') THEN 'relay_accepted'
-                   WHEN ?8 IN ('token_unavailable', 'push_token_unavailable') THEN 'token_unavailable'
-                   WHEN ?8 IN ('unobservable', 'push_unobservable') THEN 'unobservable'
-                   WHEN ?8 IN ('prepared', 'push_trigger_prepared') THEN 'prepared'
-                   WHEN ?8 = 'pending' THEN 'pending'
-                   WHEN ?8 IN ('expired', 'push_expired') THEN 'expired'
-                   WHEN ?8 IN ('unknown', 'not_required', 'not_attempted', 'publication_attempted', 'rejected', 'terminal_failure') THEN ?8
-                   ELSE push_state END,
-                 claim_owner = NULL,
-                 operation_started_at = COALESCE(operation_started_at, created_at),
-                 message_updated_at = CASE WHEN ?7 IS NOT NULL THEN ?11 ELSE message_updated_at END,
-                 push_updated_at = CASE WHEN ?8 IS NOT NULL THEN ?11 ELSE push_updated_at END,
-                 terminal_reason = COALESCE(?4, terminal_reason)
-             WHERE id = ?12 AND claim_token = ?13 AND claim_until IS NOT NULL AND claim_until >= ?11
-                   AND (?9 IS NULL OR message_event_id IS NULL OR message_event_id = ?9)",
+            sql::outbox::FINISH_DELIVERY,
             params![
                 state.as_str(),
                 attempt_count,
@@ -894,27 +825,9 @@ impl SqliteStore {
 
     pub fn prune(&self, now: i64) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.execute(sql::heartbeat::PRUNE_NONCES, params![now])?;
-        conn.execute(
-            "DELETE FROM relay_list_cache WHERE negative = 1 AND expires_at < ?1",
-            params![now],
-        )?;
-        conn.execute(
-            sql::outbox::PRUNE_ACCEPTED,
-            params![now - ACCEPTED_RETENTION_MS],
-        )?;
-        conn.execute(
-            sql::outbox::PRUNE_FAILED,
-            params![now - DEAD_LETTER_RETENTION_MS],
-        )?;
-        conn.execute(
-            "DELETE FROM incidents WHERE status = 'closed' AND closed_at IS NOT NULL AND closed_at < ?1",
-            params![now - CLOSED_INCIDENT_RETENTION_MS],
-        )?;
-        conn.execute(
-            "DELETE FROM upstream_cache WHERE fetched_at < ?1 AND (rate_limited_until IS NULL OR rate_limited_until < ?2)",
-            params![now - UPSTREAM_RETENTION_MS, now],
-        )?;
+        for (statement, binds) in sql::prune_plan(now) {
+            conn.execute(statement, rusqlite::params_from_iter(binds))?;
+        }
         Ok(())
     }
 
@@ -933,7 +846,7 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut open_incident_monitor_ids = Vec::new();
-        let mut stmt = conn.prepare("SELECT monitor_id FROM incidents WHERE status = 'open'")?;
+        let mut stmt = conn.prepare(sql::incident::OPEN_MONITORS)?;
         for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
             open_incident_monitor_ids.push(row?);
         }
@@ -990,12 +903,7 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut vendor_checks = Vec::new();
-        let mut stmt = conn.prepare(
-            "SELECT monitor_id, vendor, attempted_at, succeeded_at, partial_succeeded_at, releases_checked_at,
-                    advisories_checked_at, releases_stale, advisories_stale, releases_state, advisories_state,
-                    coverage, error_code, consecutive_failures, releases_failures, advisories_failures
-             FROM vendor_checks ORDER BY monitor_id",
-        )?;
+        let mut stmt = conn.prepare(sql::vendor::LIST_VENDORS)?;
         for row in stmt.query_map([], |row| {
             Ok(VendorView {
                 monitor_id: row.get(0)?,
@@ -1014,7 +922,7 @@ impl SqliteStore {
                 consecutive_failures: row.get(13)?,
                 releases_failures: row.get(14)?,
                 advisories_failures: row.get(15)?,
-                generation: 0,
+                generation: row.get(16)?,
             })
         })? {
             vendor_checks.push(row?);
@@ -1036,20 +944,7 @@ impl SqliteStore {
         now: i64,
     ) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "INSERT INTO marmot_projects (
-                project_id, pubkey, conversation_id, group_id_hex, peer_pubkey, last_sync_at,
-                last_sync_error, key_package_published_at, engine_status, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            ON CONFLICT(project_id) DO UPDATE SET
-                pubkey = excluded.pubkey,
-                conversation_id = excluded.conversation_id,
-                group_id_hex = excluded.group_id_hex,
-                peer_pubkey = excluded.peer_pubkey,
-                last_sync_at = excluded.last_sync_at,
-                last_sync_error = excluded.last_sync_error,
-                key_package_published_at = excluded.key_package_published_at,
-                engine_status = excluded.engine_status,
-                updated_at = excluded.updated_at",
+            sql::marmot::UPSERT_PROJECT,
             params![
                 row.project_id,
                 row.pubkey,
@@ -1068,23 +963,19 @@ impl SqliteStore {
 
     pub fn marmot_project(&self, project_id: &str) -> Result<Option<MarmotProjectRow>, StoreError> {
         self.lock()?
-            .query_row(
-                "SELECT project_id, pubkey, conversation_id, group_id_hex, peer_pubkey, last_sync_at, last_sync_error, key_package_published_at, engine_status FROM marmot_projects WHERE project_id = ?1",
-                params![project_id],
-                |row| {
-                    Ok(MarmotProjectRow {
-                        project_id: row.get(0)?,
-                        pubkey: row.get(1)?,
-                        conversation_id: row.get(2)?,
-                        group_id_hex: row.get(3)?,
-                        peer_pubkey: row.get(4)?,
-                        last_sync_at: row.get(5)?,
-                        last_sync_error: row.get(6)?,
-                        key_package_published_at: row.get(7)?,
-                        engine_status: row.get(8)?,
-                    })
-                },
-            )
+            .query_row(sql::marmot::READ_PROJECT, params![project_id], |row| {
+                Ok(MarmotProjectRow {
+                    project_id: row.get(0)?,
+                    pubkey: row.get(1)?,
+                    conversation_id: row.get(2)?,
+                    group_id_hex: row.get(3)?,
+                    peer_pubkey: row.get(4)?,
+                    last_sync_at: row.get(5)?,
+                    last_sync_error: row.get(6)?,
+                    key_package_published_at: row.get(7)?,
+                    engine_status: row.get(8)?,
+                })
+            })
             .optional()
             .map_err(StoreError::from)
     }
@@ -1097,7 +988,7 @@ impl SqliteStore {
     pub fn installed_version(&self, monitor_id: &str) -> Result<Option<String>, StoreError> {
         self.lock()?
             .query_row(
-                "SELECT observed_version FROM monitor_state WHERE monitor_id = ?1",
+                sql::monitor::INSTALLED_VERSION,
                 params![monitor_id],
                 |row| row.get(0),
             )
@@ -1108,22 +999,18 @@ impl SqliteStore {
 
     pub fn read_version(&self, monitor_id: &str) -> Result<Option<VersionRow>, StoreError> {
         self.lock()?
-            .query_row(
-                "SELECT installed_version, latest_version, latest_url, security_status, advisory_fingerprint, notice_fingerprint, security_reminded_at, generation FROM observed_versions WHERE monitor_id = ?1",
-                params![monitor_id],
-                |row| {
-                    Ok(VersionRow {
-                        installed: row.get(0)?,
-                        latest: row.get(1)?,
-                        latest_url: row.get(2)?,
-                        security_status: row.get(3)?,
-                        advisory_fingerprint: row.get(4)?,
-                        notice_fingerprint: row.get(5)?,
-                        security_reminded_at: row.get(6)?,
-                        generation: row.get(7)?,
-                    })
-                },
-            )
+            .query_row(sql::vendor::READ_VERSION, params![monitor_id], |row| {
+                Ok(VersionRow {
+                    installed: row.get(0)?,
+                    latest: row.get(1)?,
+                    latest_url: row.get(2)?,
+                    security_status: row.get(3)?,
+                    advisory_fingerprint: row.get(4)?,
+                    notice_fingerprint: row.get(5)?,
+                    security_reminded_at: row.get(6)?,
+                    generation: row.get(7)?,
+                })
+            })
             .optional()
             .map_err(StoreError::from)
     }
@@ -1135,19 +1022,7 @@ impl SqliteStore {
         now: i64,
     ) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "INSERT INTO observed_versions (
-                monitor_id, installed_version, latest_version, latest_url, security_status,
-                advisory_fingerprint, notice_fingerprint, updated_at, security_reminded_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(monitor_id) DO UPDATE SET
-                installed_version = excluded.installed_version,
-                latest_version = excluded.latest_version,
-                latest_url = excluded.latest_url,
-                security_status = excluded.security_status,
-                advisory_fingerprint = excluded.advisory_fingerprint,
-                notice_fingerprint = excluded.notice_fingerprint,
-                updated_at = excluded.updated_at,
-                security_reminded_at = excluded.security_reminded_at",
+            sql::vendor::WRITE_VERSION,
             params![
                 monitor_id,
                 row.installed,
@@ -1165,18 +1040,14 @@ impl SqliteStore {
 
     pub fn read_upstream(&self, key: &str) -> Result<Option<UpstreamRow>, StoreError> {
         self.lock()?
-            .query_row(
-                "SELECT etag, payload_json, fetched_at, rate_limited_until FROM upstream_cache WHERE source_key = ?1",
-                params![key],
-                |row| {
-                    Ok(UpstreamRow {
-                        etag: row.get(0)?,
-                        payload_json: row.get(1)?,
-                        fetched_at: row.get(2)?,
-                        rate_limited_until: row.get(3)?,
-                    })
-                },
-            )
+            .query_row(sql::vendor::READ_UPSTREAM, params![key], |row| {
+                Ok(UpstreamRow {
+                    etag: row.get(0)?,
+                    payload_json: row.get(1)?,
+                    fetched_at: row.get(2)?,
+                    rate_limited_until: row.get(3)?,
+                })
+            })
             .optional()
             .map_err(StoreError::from)
     }
@@ -1197,34 +1068,27 @@ impl SqliteStore {
 
     pub fn read_vendor(&self, monitor_id: &str) -> Result<Option<VendorView>, StoreError> {
         self.lock()?
-            .query_row(
-                "SELECT monitor_id, vendor, attempted_at, succeeded_at, partial_succeeded_at, releases_checked_at,
-                        advisories_checked_at, releases_stale, advisories_stale, releases_state, advisories_state,
-                        coverage, error_code, consecutive_failures, releases_failures, advisories_failures, generation
-                 FROM vendor_checks WHERE monitor_id = ?1",
-                params![monitor_id],
-                |row| {
-                    Ok(VendorView {
-                        monitor_id: row.get(0)?,
-                        vendor: row.get(1)?,
-                        attempted_at: row.get(2)?,
-                        succeeded_at: row.get(3)?,
-                        partial_succeeded_at: row.get(4)?,
-                        releases_checked_at: row.get(5)?,
-                        advisories_checked_at: row.get(6)?,
-                        releases_stale: row.get::<_, i64>(7)? == 1,
-                        advisories_stale: row.get::<_, i64>(8)? == 1,
-                        releases_state: row.get(9)?,
-                        advisories_state: row.get(10)?,
-                        coverage: row.get(11)?,
-                        error_code: row.get(12)?,
-                        consecutive_failures: row.get(13)?,
-                        releases_failures: row.get(14)?,
-                        advisories_failures: row.get(15)?,
-                        generation: row.get(16)?,
-                    })
-                },
-            )
+            .query_row(sql::vendor::READ_VENDOR, params![monitor_id], |row| {
+                Ok(VendorView {
+                    monitor_id: row.get(0)?,
+                    vendor: row.get(1)?,
+                    attempted_at: row.get(2)?,
+                    succeeded_at: row.get(3)?,
+                    partial_succeeded_at: row.get(4)?,
+                    releases_checked_at: row.get(5)?,
+                    advisories_checked_at: row.get(6)?,
+                    releases_stale: row.get::<_, i64>(7)? == 1,
+                    advisories_stale: row.get::<_, i64>(8)? == 1,
+                    releases_state: row.get(9)?,
+                    advisories_state: row.get(10)?,
+                    coverage: row.get(11)?,
+                    error_code: row.get(12)?,
+                    consecutive_failures: row.get(13)?,
+                    releases_failures: row.get(14)?,
+                    advisories_failures: row.get(15)?,
+                    generation: row.get(16)?,
+                })
+            })
             .optional()
             .map_err(StoreError::from)
     }
@@ -1288,103 +1152,7 @@ impl SqliteStore {
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
         let changed = tx.execute(
-            "UPDATE alert_outbox
-             SET state = ?1, attempt_count = ?2, next_attempt_at = ?3, last_error = ?4,
-                 accepted_relays = ?5, failed_relays = ?6, claim_until = NULL, claim_token = NULL,
-                 message_phase = CASE
-                   WHEN ?7 IS NULL THEN message_phase
-                   WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'accepted', 'message_accepted', 'published')
-                     AND ?7 NOT IN ('relay_accepted', 'accepted', 'message_accepted', 'published') THEN message_phase
-                   ELSE ?7 END,
-                 push_phase = CASE
-                   WHEN ?8 IS NULL THEN push_phase
-                   WHEN COALESCE(push_state, '') = 'relay_accepted'
-                     AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_phase
-                   ELSE ?8 END,
-                 message_event_id = COALESCE(message_event_id, ?9),
-                 push_envelope_json = COALESCE(?10, push_envelope_json), updated_at = ?11,
-                 logical_id = COALESCE(logical_id, ?12),
-                 message_state = CASE
-                   WHEN ?7 IS NULL THEN message_state
-                   WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'message_accepted', 'accepted', 'published')
-                     OR ?7 IN ('relay_accepted', 'message_accepted', 'accepted', 'published') THEN 'relay_accepted'
-                   WHEN ?7 = 'accepted_pending' THEN 'accepted_pending'
-                   WHEN ?7 = 'completion_unknown' THEN 'completion_unknown'
-                   WHEN ?7 IN ('message_prepared', 'prepared') THEN 'prepared'
-                   WHEN ?7 = 'not_submitted' THEN 'not_submitted'
-                   WHEN ?7 IN ('rejected', 'failed') THEN 'rejected'
-                   ELSE message_state END,
-                 push_state = CASE
-                   WHEN ?8 IS NULL THEN push_state
-                   WHEN ?8 IN ('relay_accepted', 'push_trigger_accepted') THEN 'relay_accepted'
-                   WHEN ?8 = 'unknown' THEN 'unknown'
-                   WHEN ?8 = 'not_required' THEN 'not_required'
-                   WHEN COALESCE(push_state, '') = 'relay_accepted'
-                     AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_state
-                   WHEN ?8 = 'not_attempted' THEN 'not_attempted'
-                   WHEN ?8 IN ('token_unavailable', 'push_token_unavailable') THEN 'token_unavailable'
-                   WHEN ?8 IN ('prepared', 'push_trigger_prepared') THEN 'prepared'
-                   WHEN ?8 = 'pending' THEN 'pending'
-                   WHEN ?8 = 'publication_attempted' THEN 'publication_attempted'
-                   WHEN ?8 = 'rejected' THEN 'rejected'
-                   WHEN ?8 IN ('expired', 'push_expired') THEN 'expired'
-                   WHEN ?8 IN ('unobservable', 'push_unobservable') THEN 'unobservable'
-                   WHEN ?8 = 'terminal_failure' THEN 'terminal_failure'
-                   ELSE push_state END,
-                 claim_owner = NULL,
-                 completion_token = ?15,
-                 operation_started_at = COALESCE(operation_started_at, json_extract(?23, '$.startedAtMs'), created_at),
-                 started_at_ms = COALESCE(started_at_ms, created_at),
-                 push_event_id = COALESCE(push_event_id, json_extract(?23, '$.pushEventId')),
-                 evidence = COALESCE(json_extract(?23, '$.evidence'), evidence),
-                 transport_disposition = COALESCE(json_extract(?23, '$.disposition'), transport_disposition),
-                 transport_updated_at = CASE
-                   WHEN transport_updated_at IS NULL THEN json_extract(?23, '$.updatedAtMs')
-                   ELSE MAX(transport_updated_at, COALESCE(json_extract(?23, '$.updatedAtMs'), 0)) END,
-                 message_phase_started_at = CASE
-                   WHEN ?7 IS NOT NULL AND COALESCE(message_phase, '') != ?7 THEN ?11
-                   ELSE message_phase_started_at END,
-                 push_phase_started_at = CASE
-                   WHEN ?8 IS NOT NULL AND COALESCE(push_phase, '') != ?8 THEN ?11
-                   ELSE push_phase_started_at END,
-                 auth_message_submissions = CASE
-                   WHEN ?16 IS NULL THEN auth_message_submissions
-                   WHEN auth_message_submissions IS NULL OR ?16 > auth_message_submissions THEN ?16
-                   ELSE auth_message_submissions END,
-                 auth_message_publications = CASE
-                   WHEN ?17 IS NULL THEN auth_message_publications
-                   WHEN auth_message_publications IS NULL OR ?17 > auth_message_publications THEN ?17
-                   ELSE auth_message_publications END,
-                 auth_message_reconciles = CASE
-                   WHEN ?18 IS NULL THEN auth_message_reconciles
-                   WHEN auth_message_reconciles IS NULL OR ?18 > auth_message_reconciles THEN ?18
-                   ELSE auth_message_reconciles END,
-                 auth_ambiguous_reconciles = CASE
-                   WHEN ?19 IS NULL THEN auth_ambiguous_reconciles
-                   WHEN auth_ambiguous_reconciles IS NULL OR ?19 > auth_ambiguous_reconciles THEN ?19
-                   ELSE auth_ambiguous_reconciles END,
-                 auth_token_waits = CASE
-                   WHEN ?20 IS NULL THEN auth_token_waits
-                   WHEN auth_token_waits IS NULL OR ?20 > auth_token_waits THEN ?20
-                   ELSE auth_token_waits END,
-                 auth_push_publications = CASE
-                   WHEN ?21 IS NULL THEN auth_push_publications
-                   WHEN auth_push_publications IS NULL OR ?21 > auth_push_publications THEN ?21
-                   ELSE auth_push_publications END,
-                 auth_push_reconciles = CASE
-                   WHEN ?22 IS NULL THEN auth_push_reconciles
-                   WHEN auth_push_reconciles IS NULL OR ?22 > auth_push_reconciles THEN ?22
-                   ELSE auth_push_reconciles END,
-                 settled_at = CASE WHEN ?1 IN ('relay_accepted', 'failed') THEN ?11 ELSE NULL END,
-                 preserve_message = CASE
-                   WHEN ?7 IN ('relay_accepted', 'accepted_pending') THEN 1
-                   ELSE preserve_message END,
-                 operation_id = COALESCE(operation_id, CASE WHEN destination = 'marmot' THEN id ELSE NULL END),
-                 message_updated_at = CASE WHEN ?7 IS NOT NULL THEN ?11 ELSE message_updated_at END,
-                 push_updated_at = CASE WHEN ?8 IS NOT NULL THEN ?11 ELSE push_updated_at END,
-                 terminal_reason = COALESCE(?4, terminal_reason)
-             WHERE id = ?13 AND claim_token = ?14 AND claim_until IS NOT NULL AND claim_until >= ?11
-               AND (?9 IS NULL OR message_event_id IS NULL OR message_event_id = ?9)",
+            sql::outbox::FINISH,
             params![
                 state.as_str(),
                 attempt_count,
@@ -1408,6 +1176,10 @@ impl SqliteStore {
                 counters.token_waits,
                 counters.push_publications,
                 counters.push_reconciles,
+                // The fallback gate is off: this transaction rolls back when the
+                // fallback cannot be inserted.
+                0,
+                Option::<&str>::None,
                 projection,
             ],
         )?;
@@ -1593,13 +1365,11 @@ impl SqliteStore {
     }
 
     pub fn count_delivery_pressure(&self, now: i64) -> Result<(i64, i64), StoreError> {
-        let pending = self.lock()?.query_row(
-            "SELECT COUNT(*) FROM alert_outbox WHERE state = 'retrying' AND next_attempt_at <= ?1",
-            params![now],
-            |row| row.get(0),
-        )?;
+        let pending =
+            self.lock()?
+                .query_row(sql::outbox::COUNT_RETRY_DUE, params![now], |row| row.get(0))?;
         let recent = self.lock()?.query_row(
-            "SELECT COUNT(*) FROM alert_outbox WHERE state = 'retrying' AND updated_at >= ?1",
+            sql::outbox::COUNT_RETRYING_SINCE,
             params![now - 86_400_000],
             |row| row.get(0),
         )?;
@@ -1728,32 +1498,7 @@ impl SqliteStore {
             }
         }
         let vendor_changed = tx.execute(
-            "INSERT INTO vendor_checks (
-                monitor_id, vendor, attempted_at, succeeded_at, partial_succeeded_at, releases_checked_at,
-                advisories_checked_at, releases_stale, advisories_stale, releases_state, advisories_state,
-                coverage, error_code, consecutive_failures, releases_failures, advisories_failures, updated_at,
-                generation, commit_token
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-             ON CONFLICT(monitor_id) DO UPDATE SET
-                vendor = excluded.vendor,
-                attempted_at = COALESCE(excluded.attempted_at, vendor_checks.attempted_at),
-                succeeded_at = COALESCE(excluded.succeeded_at, vendor_checks.succeeded_at),
-                partial_succeeded_at = COALESCE(excluded.partial_succeeded_at, vendor_checks.partial_succeeded_at),
-                releases_checked_at = COALESCE(excluded.releases_checked_at, vendor_checks.releases_checked_at),
-                advisories_checked_at = COALESCE(excluded.advisories_checked_at, vendor_checks.advisories_checked_at),
-                releases_stale = excluded.releases_stale,
-                advisories_stale = excluded.advisories_stale,
-                releases_state = excluded.releases_state,
-                advisories_state = excluded.advisories_state,
-                coverage = excluded.coverage,
-                error_code = excluded.error_code,
-                consecutive_failures = excluded.consecutive_failures,
-                releases_failures = excluded.releases_failures,
-                advisories_failures = excluded.advisories_failures,
-                updated_at = excluded.updated_at,
-                generation = excluded.generation,
-                commit_token = excluded.commit_token
-             WHERE vendor_checks.generation = ?20",
+            sql::vendor::COMMIT_VENDOR,
             params![
                 vendor.monitor_id,
                 vendor.vendor,
@@ -1775,6 +1520,10 @@ impl SqliteStore {
                 vendor_generation + 1,
                 token,
                 vendor_generation,
+                // The version gate is off: this transaction has already rolled
+                // back when the version write lost.
+                0,
+                0,
             ],
         )?;
         if vendor_changed == 0 {
@@ -1807,94 +1556,76 @@ impl SqliteStore {
 }
 
 fn read_outbox(conn: &Connection, id: &str) -> Result<Option<OutboxRow>, StoreError> {
-    conn.query_row(
-        "SELECT id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity, state,
-                payload_text, envelope_json, attempt_count, next_attempt_at, claim_until, claim_token,
-                accepted_relays, failed_relays, last_error, created_at, updated_at,
-                message_phase, push_phase, push_envelope_json, message_event_id,
-                message_state, push_state, message_attempts, push_attempts, message_updated_at,
-                push_updated_at, terminal_reason, operator_ack_at, logical_id, submission_generation,
-                message_reconcile_attempts, unknown_attempts, token_wait_attempts,
-                push_publication_attempts, unobservable_attempts, started_at_ms, preserve_message,
-                settled_at, operation_id, claim_owner, operation_started_at,
-                message_phase_started_at, push_phase_started_at,
-                auth_message_submissions, auth_message_publications, auth_message_reconciles,
-                auth_ambiguous_reconciles, auth_token_waits, auth_push_publications,
-                auth_push_reconciles, push_event_id, evidence, transport_disposition,
-                transport_updated_at
-         FROM alert_outbox WHERE id = ?1",
-        params![id],
-        |row| {
-            let Some(labels) = OutboxLabels::parse(
-                &row.get::<_, String>(1)?,
-                &row.get::<_, String>(6)?,
-                &row.get::<_, String>(7)?,
-                &row.get::<_, String>(8)?,
-            ) else {
-                return Ok(None);
-            };
-            Ok(Some(OutboxRow {
-                id: row.get(0)?,
-                alert_class: labels.alert_class,
-                incident_id: row.get(2)?,
-                monitor_id: row.get(3)?,
-                project_id: row.get(4)?,
-                dedupe_key: row.get(5)?,
-                destination: labels.destination,
-                severity: labels.severity,
-                state: labels.state,
-                payload_text: row.get(9)?,
-                envelope_json: row.get(10)?,
-                attempt_count: row.get(11)?,
-                next_attempt_at: row.get(12)?,
-                claim_until: row.get(13)?,
-                claim_token: row.get(14)?,
-                accepted_relays: row.get(15)?,
-                failed_relays: row.get(16)?,
-                last_error: row.get(17)?,
-                created_at: row.get(18)?,
-                updated_at: row.get(19)?,
-                message_phase: row.get(20)?,
-                push_phase: row.get(21)?,
-                push_envelope_json: row.get(22)?,
-                message_event_id: row.get(23)?,
-                message_state: row.get(24)?,
-                push_state: row.get(25)?,
-                message_attempts: row.get(26)?,
-                push_attempts: row.get(27)?,
-                message_updated_at: row.get(28)?,
-                push_updated_at: row.get(29)?,
-                terminal_reason: row.get(30)?,
-                operator_ack_at: row.get(31)?,
-                logical_id: row.get(32)?,
-                submission_generation: row.get(33)?,
-                message_reconcile_attempts: row.get(34)?,
-                unknown_attempts: row.get(35)?,
-                token_wait_attempts: row.get(36)?,
-                push_publication_attempts: row.get(37)?,
-                unobservable_attempts: row.get(38)?,
-                started_at_ms: row.get(39)?,
-                preserve_message: row.get::<_, i64>(40)? == 1,
-                settled_at: row.get(41)?,
-                operation_id: row.get(42)?,
-                claim_owner: row.get(43)?,
-                operation_started_at: row.get(44)?,
-                message_phase_started_at: row.get(45)?,
-                push_phase_started_at: row.get(46)?,
-                auth_message_submissions: row.get(47)?,
-                auth_message_publications: row.get(48)?,
-                auth_message_reconciles: row.get(49)?,
-                auth_ambiguous_reconciles: row.get(50)?,
-                auth_token_waits: row.get(51)?,
-                auth_push_publications: row.get(52)?,
-                auth_push_reconciles: row.get(53)?,
-                push_event_id: row.get(54)?,
-                evidence: row.get(55)?,
-                transport_disposition: row.get(56)?,
-                transport_updated_at: row.get(57)?,
-            }))
-        },
-    )
+    conn.query_row(sql::outbox::READ, params![id], |row| {
+        let Some(labels) = OutboxLabels::parse(
+            &row.get::<_, String>(1)?,
+            &row.get::<_, String>(6)?,
+            &row.get::<_, String>(7)?,
+            &row.get::<_, String>(8)?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(OutboxRow {
+            id: row.get(0)?,
+            alert_class: labels.alert_class,
+            incident_id: row.get(2)?,
+            monitor_id: row.get(3)?,
+            project_id: row.get(4)?,
+            dedupe_key: row.get(5)?,
+            destination: labels.destination,
+            severity: labels.severity,
+            state: labels.state,
+            payload_text: row.get(9)?,
+            envelope_json: row.get(10)?,
+            attempt_count: row.get(11)?,
+            next_attempt_at: row.get(12)?,
+            claim_until: row.get(13)?,
+            claim_token: row.get(14)?,
+            accepted_relays: row.get(15)?,
+            failed_relays: row.get(16)?,
+            last_error: row.get(17)?,
+            created_at: row.get(18)?,
+            updated_at: row.get(19)?,
+            message_phase: row.get(20)?,
+            push_phase: row.get(21)?,
+            push_envelope_json: row.get(22)?,
+            message_event_id: row.get(23)?,
+            message_state: row.get(24)?,
+            push_state: row.get(25)?,
+            message_attempts: row.get(26)?,
+            push_attempts: row.get(27)?,
+            message_updated_at: row.get(28)?,
+            push_updated_at: row.get(29)?,
+            terminal_reason: row.get(30)?,
+            operator_ack_at: row.get(31)?,
+            logical_id: row.get(32)?,
+            submission_generation: row.get(33)?,
+            message_reconcile_attempts: row.get(34)?,
+            unknown_attempts: row.get(35)?,
+            token_wait_attempts: row.get(36)?,
+            push_publication_attempts: row.get(37)?,
+            unobservable_attempts: row.get(38)?,
+            started_at_ms: row.get(39)?,
+            preserve_message: row.get::<_, i64>(40)? == 1,
+            settled_at: row.get(41)?,
+            operation_id: row.get(42)?,
+            claim_owner: row.get(43)?,
+            operation_started_at: row.get(44)?,
+            message_phase_started_at: row.get(45)?,
+            push_phase_started_at: row.get(46)?,
+            auth_message_submissions: row.get(47)?,
+            auth_message_publications: row.get(48)?,
+            auth_message_reconciles: row.get(49)?,
+            auth_ambiguous_reconciles: row.get(50)?,
+            auth_token_waits: row.get(51)?,
+            auth_push_publications: row.get(52)?,
+            auth_push_reconciles: row.get(53)?,
+            push_event_id: row.get(54)?,
+            evidence: row.get(55)?,
+            transport_disposition: row.get(56)?,
+            transport_updated_at: row.get(57)?,
+        }))
+    })
     .optional()?
     .map(|row| row.ok_or(StoreError::Invalid))
     .transpose()
@@ -3810,5 +3541,81 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         assert!(validate_open_schema(&conn).is_ok());
+    }
+
+    #[test]
+    fn prune_keeps_what_is_still_needed() {
+        let day = 86_400_000_i64;
+        let now = 400 * day;
+        let store = SqliteStore::memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO upstream_cache (source_key, fetched_at, rate_limited_until)
+                 VALUES ('old', ?1, NULL), ('limited', ?1, ?2), ('recent', ?3, NULL)",
+                params![now - 8 * day, now + 1, now - day],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO incidents (
+                    id, monitor_id, project_id, status, kind, severity, opened_at, closed_at,
+                    open_reason, updated_at
+                 ) VALUES
+                    ('closed_long_ago', 'm', 'p', 'closed', 'outage', 'critical', 0, ?1, 'r', ?1),
+                    ('closed_without_time', 'm', 'p', 'closed', 'outage', 'critical', 0, NULL, 'r', ?1),
+                    ('closed_recently', 'm', 'p', 'closed', 'outage', 'critical', 0, ?2, 'r', ?2),
+                    ('still_open', 'm', 'p', 'open', 'outage', 'critical', 0, NULL, 'r', ?1)",
+                params![now - 91 * day, now - 89 * day],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO relay_list_cache (pubkey, relays_json, fetched_at, expires_at, negative)
+                 VALUES ('no_list', '[]', 0, ?1, 1), ('has_list', '[\"wss://r.example\"]', 0, ?1, 0)",
+                params![now - 1],
+            )
+            .unwrap();
+        }
+        store.prune(now).unwrap();
+        let ids = |sql: &str| -> Vec<String> {
+            let conn = store.lock().unwrap();
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<Result<Vec<String>, _>>().unwrap()
+        };
+        // A feed that is still rate limited keeps its row, or the limit is forgotten.
+        assert_eq!(
+            ids("SELECT source_key FROM upstream_cache ORDER BY source_key"),
+            ["limited", "recent"]
+        );
+        assert_eq!(
+            ids("SELECT id FROM incidents ORDER BY id"),
+            ["closed_recently", "still_open"]
+        );
+        // An expired relay list is still the last one known for the recipient.
+        assert_eq!(ids("SELECT pubkey FROM relay_list_cache"), ["has_list"]);
+    }
+
+    #[test]
+    fn the_installed_version_is_the_one_the_check_reported() {
+        let store = SqliteStore::memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO monitor_state (monitor_id, project_id, status, observed_version, updated_at)
+                 VALUES ('sfs-btcpay', 'smartflowsocial', 'healthy', '2.1.0', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO observed_versions (monitor_id, installed_version, security_status, updated_at)
+                 VALUES ('sfs-btcpay', '1.0.0', 'unknown', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store.installed_version("sfs-btcpay").unwrap().as_deref(),
+            Some("2.1.0")
+        );
     }
 }

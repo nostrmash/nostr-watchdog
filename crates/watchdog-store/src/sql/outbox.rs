@@ -185,4 +185,201 @@ WHERE id = ?2 AND claim_token = ?3";
    WHERE fallback_row.destination = 'telegram' AND fallback_row.logical_id = ?4
 )"
     );
+
+    /// Queues an alert. An alert with a known id or dedupe key is ignored.
+    INSERT = "INSERT OR IGNORE INTO alert_outbox (
+    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
+    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11)";
+
+    /// Queues an alert unless `?13` or more alerts whose dedupe key matches `?11` were queued since
+    /// `?12`. The count and the insert are one statement, so two requests cannot both pass the
+    /// limit.
+    INSERT_IF_ALLOWED = "INSERT INTO alert_outbox (
+    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
+    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
+)
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?14
+WHERE (
+    SELECT COUNT(*) FROM alert_outbox WHERE dedupe_key LIKE ?11 AND created_at >= ?12
+) < ?13";
+
+    /// How many alerts whose dedupe key matches `?1` were queued since `?2`.
+    COUNT_RECENT = "SELECT COUNT(*) AS n FROM alert_outbox WHERE dedupe_key LIKE ?1 AND created_at >= ?2";
+
+    /// Records the outcome of one attempt on a row the sender still holds. Evidence that a relay
+    /// accepted the message is never replaced by weaker evidence.
+    FINISH_DELIVERY = "UPDATE alert_outbox
+SET state = ?1, attempt_count = ?2, next_attempt_at = ?3, last_error = ?4,
+    accepted_relays = ?5, failed_relays = ?6, claim_until = NULL, claim_token = NULL,
+    message_phase = CASE
+      WHEN ?7 IS NULL THEN message_phase
+      WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'accepted', 'message_accepted', 'published')
+        AND ?7 NOT IN ('relay_accepted', 'accepted', 'message_accepted', 'published') THEN message_phase
+      ELSE ?7 END,
+    push_phase = CASE
+      WHEN ?8 IS NULL THEN push_phase
+      WHEN COALESCE(push_state, '') = 'relay_accepted'
+        AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_phase
+      ELSE ?8 END,
+    message_event_id = COALESCE(message_event_id, ?9),
+    push_envelope_json = COALESCE(?10, push_envelope_json), updated_at = ?11,
+    message_state = CASE
+      WHEN ?7 IS NULL THEN message_state
+      WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'message_accepted', 'accepted', 'published')
+        OR ?7 IN ('relay_accepted', 'message_accepted', 'accepted', 'published') THEN 'relay_accepted'
+      WHEN ?7 = 'accepted_pending' THEN 'accepted_pending'
+      WHEN ?7 = 'completion_unknown' THEN 'completion_unknown'
+      WHEN ?7 IN ('message_prepared', 'prepared') THEN 'prepared'
+      WHEN ?7 = 'not_submitted' THEN 'not_submitted'
+      WHEN ?7 IN ('rejected', 'failed') THEN 'rejected'
+      ELSE message_state END,
+    push_state = CASE
+      WHEN ?8 IS NULL THEN push_state
+      WHEN ?8 IN ('relay_accepted', 'push_trigger_accepted') THEN 'relay_accepted'
+      WHEN ?8 IN ('token_unavailable', 'push_token_unavailable') THEN 'token_unavailable'
+      WHEN ?8 IN ('unobservable', 'push_unobservable') THEN 'unobservable'
+      WHEN ?8 IN ('prepared', 'push_trigger_prepared') THEN 'prepared'
+      WHEN ?8 = 'pending' THEN 'pending'
+      WHEN ?8 IN ('expired', 'push_expired') THEN 'expired'
+      WHEN ?8 IN ('unknown', 'not_required', 'not_attempted', 'publication_attempted', 'rejected', 'terminal_failure') THEN ?8
+      ELSE push_state END,
+    claim_owner = NULL,
+    operation_started_at = COALESCE(operation_started_at, created_at),
+    message_updated_at = CASE WHEN ?7 IS NOT NULL THEN ?11 ELSE message_updated_at END,
+    push_updated_at = CASE WHEN ?8 IS NOT NULL THEN ?11 ELSE push_updated_at END,
+    terminal_reason = COALESCE(?4, terminal_reason)
+WHERE id = ?12 AND claim_token = ?13 AND claim_until IS NOT NULL AND claim_until >= ?11
+      AND (?9 IS NULL OR message_event_id IS NULL OR message_event_id = ?9)";
+
+    /// Records the outcome of one attempt together with the transport's counters and projection
+    /// (`?25`), and writes the completion token `?15` the caller reads back. When `?23` is 1 the
+    /// row changes only if the Telegram fallback with logical id `?24` exists. D1 sets it because
+    /// it has no interactive transaction: it inserts the fallback first and makes this update
+    /// depend on it. SQLite passes 0 and rolls its transaction back instead.
+    FINISH = "UPDATE alert_outbox
+SET state = ?1, attempt_count = ?2, next_attempt_at = ?3, last_error = ?4,
+    accepted_relays = ?5, failed_relays = ?6, claim_until = NULL, claim_token = NULL,
+    message_phase = CASE
+      WHEN ?7 IS NULL THEN message_phase
+      WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'accepted', 'message_accepted', 'published')
+        AND ?7 NOT IN ('relay_accepted', 'accepted', 'message_accepted', 'published') THEN message_phase
+      ELSE ?7 END,
+    push_phase = CASE
+      WHEN ?8 IS NULL THEN push_phase
+      WHEN COALESCE(push_state, '') = 'relay_accepted'
+        AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_phase
+      ELSE ?8 END,
+    message_event_id = COALESCE(message_event_id, ?9),
+    push_envelope_json = COALESCE(?10, push_envelope_json), updated_at = ?11,
+    logical_id = COALESCE(logical_id, ?12),
+    message_state = CASE
+      WHEN ?7 IS NULL THEN message_state
+      WHEN COALESCE(message_state, message_phase, '') IN ('relay_accepted', 'message_accepted', 'accepted', 'published')
+        OR ?7 IN ('relay_accepted', 'message_accepted', 'accepted', 'published') THEN 'relay_accepted'
+      WHEN ?7 = 'accepted_pending' THEN 'accepted_pending'
+      WHEN ?7 = 'completion_unknown' THEN 'completion_unknown'
+      WHEN ?7 IN ('message_prepared', 'prepared') THEN 'prepared'
+      WHEN ?7 = 'not_submitted' THEN 'not_submitted'
+      WHEN ?7 IN ('rejected', 'failed') THEN 'rejected'
+      ELSE message_state END,
+    push_state = CASE
+      WHEN ?8 IS NULL THEN push_state
+      WHEN ?8 IN ('relay_accepted', 'push_trigger_accepted') THEN 'relay_accepted'
+      WHEN ?8 = 'unknown' THEN 'unknown'
+      WHEN ?8 = 'not_required' THEN 'not_required'
+      WHEN COALESCE(push_state, '') = 'relay_accepted'
+        AND ?8 IN ('not_attempted', 'unknown', 'not_submitted', 'prepared') THEN push_state
+      WHEN ?8 = 'not_attempted' THEN 'not_attempted'
+      WHEN ?8 IN ('token_unavailable', 'push_token_unavailable') THEN 'token_unavailable'
+      WHEN ?8 IN ('prepared', 'push_trigger_prepared') THEN 'prepared'
+      WHEN ?8 = 'pending' THEN 'pending'
+      WHEN ?8 = 'publication_attempted' THEN 'publication_attempted'
+      WHEN ?8 = 'rejected' THEN 'rejected'
+      WHEN ?8 IN ('expired', 'push_expired') THEN 'expired'
+      WHEN ?8 IN ('unobservable', 'push_unobservable') THEN 'unobservable'
+      WHEN ?8 = 'terminal_failure' THEN 'terminal_failure'
+      ELSE push_state END,
+    claim_owner = NULL,
+    completion_token = ?15,
+    operation_started_at = COALESCE(operation_started_at, json_extract(?25, '$.startedAtMs'), created_at),
+    started_at_ms = COALESCE(started_at_ms, created_at),
+    push_event_id = COALESCE(push_event_id, json_extract(?25, '$.pushEventId')),
+    evidence = COALESCE(json_extract(?25, '$.evidence'), evidence),
+    transport_disposition = COALESCE(json_extract(?25, '$.disposition'), transport_disposition),
+    transport_updated_at = CASE
+      WHEN transport_updated_at IS NULL THEN json_extract(?25, '$.updatedAtMs')
+      ELSE MAX(transport_updated_at, COALESCE(json_extract(?25, '$.updatedAtMs'), 0)) END,
+    message_phase_started_at = CASE
+      WHEN ?7 IS NOT NULL AND COALESCE(message_phase, '') != ?7 THEN ?11
+      ELSE message_phase_started_at END,
+    push_phase_started_at = CASE
+      WHEN ?8 IS NOT NULL AND COALESCE(push_phase, '') != ?8 THEN ?11
+      ELSE push_phase_started_at END,
+    auth_message_submissions = CASE
+      WHEN ?16 IS NULL THEN auth_message_submissions
+      WHEN auth_message_submissions IS NULL OR ?16 > auth_message_submissions THEN ?16
+      ELSE auth_message_submissions END,
+    auth_message_publications = CASE
+      WHEN ?17 IS NULL THEN auth_message_publications
+      WHEN auth_message_publications IS NULL OR ?17 > auth_message_publications THEN ?17
+      ELSE auth_message_publications END,
+    auth_message_reconciles = CASE
+      WHEN ?18 IS NULL THEN auth_message_reconciles
+      WHEN auth_message_reconciles IS NULL OR ?18 > auth_message_reconciles THEN ?18
+      ELSE auth_message_reconciles END,
+    auth_ambiguous_reconciles = CASE
+      WHEN ?19 IS NULL THEN auth_ambiguous_reconciles
+      WHEN auth_ambiguous_reconciles IS NULL OR ?19 > auth_ambiguous_reconciles THEN ?19
+      ELSE auth_ambiguous_reconciles END,
+    auth_token_waits = CASE
+      WHEN ?20 IS NULL THEN auth_token_waits
+      WHEN auth_token_waits IS NULL OR ?20 > auth_token_waits THEN ?20
+      ELSE auth_token_waits END,
+    auth_push_publications = CASE
+      WHEN ?21 IS NULL THEN auth_push_publications
+      WHEN auth_push_publications IS NULL OR ?21 > auth_push_publications THEN ?21
+      ELSE auth_push_publications END,
+    auth_push_reconciles = CASE
+      WHEN ?22 IS NULL THEN auth_push_reconciles
+      WHEN auth_push_reconciles IS NULL OR ?22 > auth_push_reconciles THEN ?22
+      ELSE auth_push_reconciles END,
+    settled_at = CASE WHEN ?1 IN ('relay_accepted', 'failed') THEN ?11 ELSE NULL END,
+    preserve_message = CASE
+      WHEN ?7 IN ('relay_accepted', 'accepted_pending') THEN 1
+      ELSE preserve_message END,
+    operation_id = COALESCE(operation_id, CASE WHEN destination = 'marmot' THEN id ELSE NULL END),
+    message_updated_at = CASE WHEN ?7 IS NOT NULL THEN ?11 ELSE message_updated_at END,
+    push_updated_at = CASE WHEN ?8 IS NOT NULL THEN ?11 ELSE push_updated_at END,
+    terminal_reason = COALESCE(?4, terminal_reason)
+WHERE id = ?13 AND claim_token = ?14 AND claim_until IS NOT NULL AND claim_until >= ?11
+  AND (?9 IS NULL OR message_event_id IS NULL OR message_event_id = ?9)
+  AND (?23 = 0 OR EXISTS (
+    SELECT 1 FROM alert_outbox AS fallback_row
+    WHERE fallback_row.destination = 'telegram' AND fallback_row.logical_id = ?24
+  ))";
+
+    /// How many retrying rows are due at `?1`.
+    COUNT_RETRY_DUE = "SELECT COUNT(*) AS n FROM alert_outbox WHERE state = 'retrying' AND next_attempt_at <= ?1";
+
+    /// How many retrying rows were last attempted at or after `?1`.
+    COUNT_RETRYING_SINCE = "SELECT COUNT(*) AS n FROM alert_outbox WHERE state = 'retrying' AND updated_at >= ?1";
+
+    /// One row, with every column the adapters read. The SQLite adapter reads by position, so a new
+    /// column goes at the end.
+    READ = "SELECT id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity, state,
+       payload_text, envelope_json, attempt_count, next_attempt_at, claim_until, claim_token,
+       accepted_relays, failed_relays, last_error, created_at, updated_at,
+       message_phase, push_phase, push_envelope_json, message_event_id,
+       message_state, push_state, message_attempts, push_attempts, message_updated_at,
+       push_updated_at, terminal_reason, operator_ack_at, logical_id, submission_generation,
+       message_reconcile_attempts, unknown_attempts, token_wait_attempts,
+       push_publication_attempts, unobservable_attempts, started_at_ms, preserve_message,
+       settled_at, operation_id, claim_owner, operation_started_at,
+       message_phase_started_at, push_phase_started_at,
+       auth_message_submissions, auth_message_publications, auth_message_reconciles,
+       auth_ambiguous_reconciles, auth_token_waits, auth_push_publications,
+       auth_push_reconciles, push_event_id, evidence, transport_disposition,
+       transport_updated_at
+FROM alert_outbox WHERE id = ?1";
 }

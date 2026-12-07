@@ -67,4 +67,11 @@ WHERE id = ?3 AND status = 'open' AND (silenced_until IS NULL OR silenced_until 
     CONTROL = "SELECT monitor_id,
     CASE WHEN ?2 IS NULL THEN acked_at IS NOT NULL ELSE COALESCE(silenced_until >= ?2, 0) END AS applied
     FROM incidents WHERE id = ?1 AND status = 'open'";
+
+    /// Monitors that have an open incident.
+    OPEN_MONITORS = "SELECT DISTINCT monitor_id FROM incidents WHERE status = 'open'";
+
+    /// Removes incidents that closed before `?1`. An incident closed by an older release has no
+    /// close time, so its last update counts instead.
+    PRUNE_CLOSED = "DELETE FROM incidents WHERE status = 'closed' AND COALESCE(closed_at, updated_at) < ?1";
 }

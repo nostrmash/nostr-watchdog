@@ -29,6 +29,38 @@ pub mod relay_cache;
 pub mod status;
 pub mod vendor;
 
+/// How long finished rows are kept, in milliseconds.
+pub mod retention {
+    const DAY_MS: i64 = 86_400_000;
+    /// Alerts a relay or Telegram accepted.
+    pub const ACCEPTED_MS: i64 = 14 * DAY_MS;
+    /// Alerts that failed for good.
+    pub const DEAD_LETTER_MS: i64 = 30 * DAY_MS;
+    /// Closed incidents.
+    pub const CLOSED_INCIDENT_MS: i64 = 90 * DAY_MS;
+    /// Release and advisory feed responses.
+    pub const UPSTREAM_MS: i64 = 7 * DAY_MS;
+}
+
+/// The retention deletes for one prune at `now`, each with the values it binds.
+/// Both adapters run exactly this list.
+pub fn prune_plan(now: i64) -> Vec<(&'static str, Vec<i64>)> {
+    vec![
+        (heartbeat::PRUNE_NONCES, vec![now]),
+        (relay_cache::PRUNE_NEGATIVE, vec![now]),
+        (outbox::PRUNE_ACCEPTED, vec![now - retention::ACCEPTED_MS]),
+        (outbox::PRUNE_FAILED, vec![now - retention::DEAD_LETTER_MS]),
+        (
+            incident::PRUNE_CLOSED,
+            vec![now - retention::CLOSED_INCIDENT_MS],
+        ),
+        (
+            vendor::PRUNE_UPSTREAM,
+            vec![now - retention::UPSTREAM_MS, now],
+        ),
+    ]
+}
+
 /// Every shared statement, as `(module, name, sql)`.
 pub fn all() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
     [

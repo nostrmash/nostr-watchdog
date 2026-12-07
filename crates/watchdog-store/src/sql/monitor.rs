@@ -35,4 +35,7 @@ WHERE monitor_state.generation = ?20";
 
     /// When each monitor was last checked.
     LAST_CHECKS = "SELECT monitor_id, last_check_at FROM monitor_state";
+
+    /// The version the last successful check of a monitor reported.
+    INSTALLED_VERSION = "SELECT observed_version FROM monitor_state WHERE monitor_id = ?1";
 }

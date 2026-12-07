@@ -15,4 +15,7 @@ ON CONFLICT(pubkey) DO UPDATE SET
 
     /// The last relay list found for a recipient, whether or not it has expired.
     REMEMBERED = "SELECT relays_json FROM relay_list_cache WHERE pubkey = ?1 AND negative = 0";
+
+    /// Removes expired records that a recipient has no relay list.
+    PRUNE_NEGATIVE = "DELETE FROM relay_list_cache WHERE negative = 1 AND expires_at < ?1";
 }

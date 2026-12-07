@@ -7,6 +7,9 @@
 - Fail CI on any clippy warning.
 - Install the `wasm32-unknown-unknown` target and `llvm-tools` from `rust-toolchain.toml`.
 - Move the rewrite's engineering records to `docs/internal/` and add `docs/delivery-states.md` for the canonical state names.
+- Fix update and security notices on Cloudflare. The Worker compared releases with a version only the update check itself wrote, so the installed BTCPay or Alby Hub version was never known. It now uses the version the health check reports, as the native binary does.
+- Apply the same retention on Cloudflare as on SQLite. The Worker now removes expired no-relay-list records, keeps a feed's cache row while its rate limit is active, and ages a closed incident from its close time.
+- Run the SQLite and D1 adapters from one copy of each shared SQL statement, and lint the Worker crate in CI.
 
 ## 0.3.0 - 2026-12-07
 

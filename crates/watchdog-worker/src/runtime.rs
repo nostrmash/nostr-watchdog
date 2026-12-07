@@ -1914,8 +1914,13 @@ async fn runtime_fence(store: &D1Store<'_>, now: i64) -> Result<Response> {
         })
         .await
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let installed = store
+        .installed_version("sfs-web")
+        .await
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let mut body = completion;
     if let Some(object) = body.as_object_mut() {
+        object.insert("installedVersion".to_string(), serde_json::json!(installed));
         object.insert(
             "generationFirst".to_string(),
             serde_json::json!(first.committed),
