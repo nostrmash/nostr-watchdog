@@ -842,14 +842,198 @@ mod tests {
         })
     }
 
+    fn scripted(
+        responses: impl IntoIterator<Item = Result<ProbeResponse, String>>,
+    ) -> ScriptedHttp {
+        ScriptedHttp {
+            responses: RefCell::new(responses.into_iter().collect()),
+            requests: RefCell::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn alby_distinguishes_node_health_alarms_credentials_and_schema_drift() {
+        let info = r#"{"version":"1.2.3","running":true,"unlocked":true}"#;
+        for (alarms, node, status, error) in [
+            (
+                r#"{"alarms":[]}"#,
+                r#"{"isReady":true,"internalNodeStatus":"private detail"}"#,
+                MonitorStatus::Healthy,
+                None,
+            ),
+            (
+                "{}",
+                r#"{"isReady":false}"#,
+                MonitorStatus::Degraded,
+                Some("node_not_ready"),
+            ),
+            (
+                r#"{"alarms":[{"kind":"channels_offline"}]}"#,
+                r#"{"isReady":true}"#,
+                MonitorStatus::Degraded,
+                Some("channels_offline"),
+            ),
+            (
+                r#"{"alarms":["channels_offline"]}"#,
+                r#"{"node_ready":true}"#,
+                MonitorStatus::Degraded,
+                Some("channels_offline"),
+            ),
+            (
+                r#"{"alarms":[{"kind":"unrecognized"}]}"#,
+                r#"{"isReady":true}"#,
+                MonitorStatus::Unknown,
+                Some("schema"),
+            ),
+            (
+                r#"{"alarms":[{}]}"#,
+                r#"{"isReady":true}"#,
+                MonitorStatus::Unknown,
+                Some("schema"),
+            ),
+        ] {
+            let http = scripted([
+                response(200, info),
+                response(200, alarms),
+                response(200, node),
+            ]);
+            let check = run_alby(
+                "https://hub.example",
+                "self_hosted",
+                "",
+                "",
+                "fixture",
+                false,
+                1000,
+                &http,
+            )
+            .await;
+            assert_eq!(
+                (check.status, check.error_class.as_deref()),
+                (status, error)
+            );
+            assert!(!check.summary.contains("private detail"));
+            assert!(http.responses.borrow().is_empty());
+        }
+        let http = scripted([response(200, info)]);
+        let no_key = run_alby(
+            "https://hub.example",
+            "self_hosted",
+            "",
+            "",
+            "",
+            false,
+            1000,
+            &http,
+        )
+        .await;
+        assert_eq!(no_key.status, MonitorStatus::Misconfigured);
+        assert_eq!(no_key.observed_version.as_deref(), Some("1.2.3"));
+        let http = scripted([
+            response(200, info),
+            response(401, "{}"),
+            response(401, "{}"),
+        ]);
+        let expired = run_alby(
+            "https://hub.example",
+            "self_hosted",
+            "",
+            "",
+            "fixture",
+            false,
+            1000,
+            &http,
+        )
+        .await;
+        assert_eq!(expired.error_class.as_deref(), Some("unauthorized"));
+    }
+
+    #[tokio::test]
+    async fn btcpay_requires_processor_coverage_for_a_healthy_result() {
+        let health = r#"{"synchronized":true}"#;
+        let http = scripted([response(200, health)]);
+        let no_key = run_btcpay("https://pay.example", "", false, 1000, &http).await;
+        assert_eq!(no_key.error_class.as_deref(), Some("coverage_incomplete"));
+        for (code, info, status, error) in [
+            (
+                200,
+                r#"{"version":"2.4.2","fullySynched":true}"#,
+                MonitorStatus::Healthy,
+                None,
+            ),
+            (
+                200,
+                r#"{"version":"2.4.2","fullySynched":false}"#,
+                MonitorStatus::Degraded,
+                Some("unsynchronized"),
+            ),
+            (
+                200,
+                r#"{"version":"2.4.2","syncStatus":[{"available":false}]}"#,
+                MonitorStatus::Degraded,
+                Some("processor_unavailable"),
+            ),
+            (
+                200,
+                r#"{"version":"2.4.2","fullySynched":"yes"}"#,
+                MonitorStatus::Unknown,
+                Some("schema"),
+            ),
+            (
+                403,
+                "{}",
+                MonitorStatus::Misconfigured,
+                Some("unauthorized"),
+            ),
+        ] {
+            let http = scripted([response(200, health), response(code, info)]);
+            let check = run_btcpay("https://pay.example", "fixture", false, 1000, &http).await;
+            assert_eq!(
+                (check.status, check.error_class.as_deref()),
+                (status, error)
+            );
+            let requests = http.requests.borrow();
+            assert!(!requests[0].headers.contains_key("authorization"));
+            assert_eq!(requests[1].headers["authorization"], "token fixture");
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_gateway_probes_stop_at_a_redirect() {
+        let monitor = monitor_by_id("nostrmash-read-gateway-deep").unwrap();
+        let http = scripted([Ok(ProbeResponse {
+            status: 302,
+            headers: HashMap::from([(
+                "location".into(),
+                "https://other.example/health/deep".into(),
+            )]),
+            body: Vec::new(),
+            too_large: false,
+        })]);
+        let check = run_http(
+            &monitor.http.unwrap(),
+            "https://gateway.example/health/deep",
+            false,
+            ProbeBudget {
+                default_timeout_ms: 1000,
+                cycle_remaining_ms: 5000,
+            },
+            false,
+            &|_| "fixture".into(),
+            &http,
+        )
+        .await;
+        assert_eq!(check.status, MonitorStatus::Misconfigured);
+        let requests = http.requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].headers["authorization"], "Bearer fixture");
+    }
+
     async fn blossom(
         responses: impl IntoIterator<Item = Result<ProbeResponse, String>>,
         cycle_remaining_ms: i64,
     ) -> (CheckResult, Vec<ProbeRequest>) {
-        let http = ScriptedHttp {
-            responses: RefCell::new(responses.into_iter().collect()),
-            requests: RefCell::new(Vec::new()),
-        };
+        let http = scripted(responses);
         let monitor = monitor_by_id(BLOSSOM_MONITOR_ID).unwrap();
         let get = |_: &str| "https://blossom.example.com/ready?source=watchdog".to_string();
         let result = probe_monitor(

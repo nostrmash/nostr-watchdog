@@ -29,9 +29,12 @@ ENABLE_NIP17 = "false"
 # nostr-watchdog-marmot-staging. Use a dedicated sender and recipient.
 # Do not reuse production identities.
 
-# D1 is omitted until a staging database is created. Do not paste the
-# production database id into this file. Alerts and Marmot stay off until
-# a deliberate staging activation.
+# Create a dedicated staging database and set its ID before migrating or deploying.
+[[d1_databases]]
+binding = "DB"
+database_name = "nostr-watchdog-rust-staging"
+database_id = "replace-with-your-staging-d1-id"
+migrations_dir = "migrations"
 
 [[durable_objects.bindings]]
 name = "MARMOT_SENDER"

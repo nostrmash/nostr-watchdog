@@ -1,6 +1,6 @@
 # Nostr Watchdog
 
-Nostr Watchdog is an open-source infrastructure monitoring service with private, encrypted Nostr notifications. Deploy on Cloudflare or run it on your own infrastructure.
+Nostr Watchdog monitors your infrastructure and sends encrypted Marmot alerts to your project’s conversation in WhiteNoise. Run it on Cloudflare or on your own infrastructure. You can also enable NIP-17 direct messages for other Nostr clients and Telegram for critical pages. [Alert delivery settings](docs/configuration.md#alert-delivery)
 
 The default Cloudflare setup uses one Rust Worker for monitoring, alert delivery, and the internal Marmot Durable Object. New installations create their own D1 database and Durable Object namespace. [Cloudflare quick start](docs/deployment.md#cloudflare-install)
 
@@ -13,8 +13,7 @@ The native binary (`nostr-watchdog`) runs the shared monitoring core:
 - The same projects and monitors, all disabled until their enable flag is set.
 - HTTP JSON checks, signed heartbeats, Alby Hub, and BTCPay Server.
 - Incident thresholds, recovery, reminders, acknowledgement, and silence.
-- A durable notification outbox with claim leases and the same prepared NIP-17 event on retry.
-- Optional Telegram delivery for critical alerts.
+- A durable notification outbox with claim leases and per-alert delivery evidence. On Cloudflare, Marmot records relay acceptance separately for the encrypted message and its push trigger.
 - Hourly GitHub release and advisory checks for Alby Hub and BTCPay.
 - Operator routes for status, heartbeats, test alerts, failed outbox rows, and incident ack/silence.
 
@@ -30,6 +29,10 @@ New Marmot conversations are direct by default. WhiteNoise displays the project'
 - No Node.js runtime for the native binary.
 - Cloudflare bundles use `worker-build` 0.9.0 and the Wrangler version pinned in the lockfile.
 
+## Local Worker development
+
+Install the [Worker build prerequisites](docs/deployment.md#cloudflare-install), run `pnpm install --frozen-lockfile`, then `pnpm dev`. This builds the Rust monitoring Worker and Marmot Durable Object, applies migrations to local D1 and starts Wrangler. Alerts are disabled by default.
+
 ## Native quick start
 
 ```bash
@@ -42,15 +45,15 @@ The process listens on `127.0.0.1:8787` and stores state in `data/watchdog.sqlit
 curl -sS http://127.0.0.1:8787/healthz
 ```
 
-Configuration is environment variables, with the same names as the TypeScript Worker, plus:
+Configure the native service with these environment variables.
 
 | Variable                             | Meaning                                                                                                                                                                           |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DATABASE_PATH`                      | SQLite file. Default `data/watchdog.sqlite`.                                                                                                                                      |
 | `LISTEN_ADDR`                        | Default `127.0.0.1:8787`.                                                                                                                                                         |
 | `WATCHDOG_CONFIG`                    | Optional TOML file whose `[vars]` table is loaded before the environment. Environment variables win.                                                                              |
-| `ENABLE_MARMOT`                      | `true` queues Marmot alerts. Delivery needs the helper below.                                                                                                                     |
-| `ENABLE_NIP17`                       | Set to `false` to stop NIP-17. Default is on.                                                                                                                                     |
+| `ENABLE_MARMOT`                      | Set to `true` for Marmot paging. Defaults to off. Native delivery needs the helper below.                                                                                         |
+| `ENABLE_NIP17`                       | Set to `false` for Marmot-only delivery. An omitted flag enables NIP-17 for compatibility.                                                                                        |
 | `MARMOT_ROOT`                        | Directory for the helper's SQLCipher state. Mode `0700`.                                                                                                                          |
 | `MARMOT_SOCKET`                      | Unix socket. Default `$MARMOT_ROOT/watchdog.sock`.                                                                                                                                |
 | `MARMOT_CONVERSATION_MODE`           | Global default. Valid values are `direct` and `group`. Defaults to `direct`.                                                                                                      |
@@ -92,7 +95,7 @@ The MDK helper and the compile probe are outside the workspace. The helper needs
 ## Documentation
 
 - [Architecture](docs/architecture.md)
-- [Parity with the TypeScript Worker](docs/parity.md)
+- [Rust migration and test coverage](docs/parity.md)
 - [MDK and Cloudflare compatibility](docs/mdk-compatibility.md)
 - [Marmot and push notifications](docs/marmot-push.md)
 - [Security model](docs/security.md)

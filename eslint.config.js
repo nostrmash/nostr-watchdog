@@ -10,7 +10,7 @@ export default tseslint.config(
       "crates/watchdog-worker/build/**",
       "crates/watchdog-marmot-worker/worker/build/**",
       "coverage/**",
-      "worker-configuration.d.ts",
+      "**/target/**",
     ],
   },
   {

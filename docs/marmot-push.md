@@ -1,6 +1,6 @@
 # Marmot and WhiteNoise push
 
-Marmot is the preferred transport for WhiteNoise lock-screen delivery. On December 2, 2026, the owner confirmed locked-screen notifications from the production SmartFlowSocial and NostrMash direct-conversation tests. The outbox records relay and trigger acknowledgements separately from phone observations.
+Marmot is the watchdog’s primary alert transport and supports lock-screen delivery in WhiteNoise. On December 2, 2026, the owner confirmed locked-screen notifications from the production SmartFlowSocial and NostrMash direct-conversation tests. The outbox records relay and trigger acknowledgements separately from phone observations.
 
 ## What the protocol requires
 

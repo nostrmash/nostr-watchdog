@@ -21,13 +21,13 @@ Incident thresholds, monitor status, alert text, SSRF checks, heartbeat canonica
 
 ## Notification transports
 
-Transports are independent. One failure does not cancel the others.
+Marmot is the primary alert transport. Each enabled transport gets its own outbox row so the dispatcher can retry it independently.
 
-| Transport | Role                                                                                                                                                                                                                                                                                                                      |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Marmot    | Preferred once the project conversation and recipient token are ready. The native helper calls `marmot-app` create, send, and catch-up. Membership other than the sender and configured recipient fails closed. The Cloudflare monitoring module calls `MarmotSender` through the `MARMOT_SENDER` Durable Object binding. |
-| NIP-17    | Default compatibility transport. The native process stores the gift wrap and retries that event. The operational Worker also persists the signed gift wrap and retries the original bytes.                                                                                                                                |
-| Telegram  | Optional. `dual` sends it with the Nostr alert for critical open, remind, and close. `nostr_fallback` sends one Telegram after the first critical NIP-17 or Marmot failure.                                                                                                                                               |
+| Transport | Role                                                                                                                                                                                                                                                                                                                                                                        |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Marmot    | Delivers alerts to the project's WhiteNoise conversation. Onboard the recipient and verify push readiness before paging. The native helper calls `marmot-app` create, send, and catch-up. Membership other than the sender and configured recipient fails closed. The Cloudflare monitoring module calls `MarmotSender` through the `MARMOT_SENDER` Durable Object binding. |
+| NIP-17    | Optional Nostr direct messages for clients that support NIP-17. The native process stores the gift wrap and retries that event. The operational Worker also persists the signed gift wrap and retries the original bytes.                                                                                                                                                   |
+| Telegram  | Optional critical paging. `dual` queues a Telegram copy alongside the Nostr alert. With `nostr_fallback`, a qualifying Marmot or NIP-17 delivery failure can trigger one Telegram copy of that notification.                                                                                                                                                                |
 
 NIP-04 is not implemented.
 

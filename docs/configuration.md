@@ -2,19 +2,31 @@
 
 Configure a fresh Cloudflare installation in `wrangler.install.toml` and keep credentials in Worker secrets. Use `.dev.vars` for local fixtures. The existing production deployment uses `wrangler.production.toml` and preserves dashboard variables with `keep_vars = true`. [Cloudflare install guide](deployment.md#cloudflare-install)
 
-The legacy TypeScript configuration lives in `wrangler.jsonc`. For changes to that configuration, regenerate types with this command.
+Local Worker development uses `wrangler.toml` and the compiled Rust entry point. Run `pnpm dev` to apply local D1 migrations and start the Worker.
 
-```sh
-pnpm cf-typegen
+## Alert delivery
+
+Marmot is the primary route for paging in WhiteNoise. For a Marmot-only installation, set these values in the existing `[vars]` table, leave Telegram credentials unset, and check for project overrides. These settings route warnings and critical alerts through Marmot. Set `NOTIFY_<PROJECT>_MARMOT = "true"` to include informational alerts for that project.
+
+```toml
+[vars]
+ENABLE_MARMOT = "true"
+ENABLE_NIP17 = "false"
 ```
+
+Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient, onboard their conversation, and confirm the recipient has an active push token. Enable alerts before running a scheduled test. [Deployment](deployment.md) and [WhiteNoise acceptance](acceptance.md)
+
+- **Optional NIP-17 direct messages.** Set `ENABLE_NIP17 = "true"` and configure the recipient’s inbox relays to deliver a separate encrypted copy to a NIP-17 client. If the flags are omitted, the runtime enables NIP-17 and disables Marmot for compatibility. Set both explicitly when choosing Marmot.
+- **Optional Telegram pages.** Configure `TELEGRAM_BOT_TOKEN` and the project’s entry in `TELEGRAM_CHAT_IDS`. The default `TELEGRAM_CRITICAL_MODE = "dual"` sends a critical page alongside Marmot. Use `"nostr_fallback"` to send a critical page when an eligible Marmot or NIP-17 delivery fails or Marmot push delivery is uncertain. Diagnostic test alerts never trigger Telegram fallback.
+- **Per-project routing.** `NOTIFY_<PROJECT>_<TRANSPORT>` overrides the global routing choice. Use `MARMOT`, `NIP17`, or `TELEGRAM` for the transport. An empty value inherits the default, `false` disables the route, `true` selects all severities, and `warning,critical` selects those two.
 
 ## Projects
 
 A project is an id, a display name, a contact name, and the name of the secret that holds its sender `nsec`. Define it in the [Rust catalog](../crates/watchdog-core/src/catalog.rs). Alerts from different projects use different keys, so a messenger shows them as different chats.
 
-The recipient is `ADMIN_NPUB`, unless `PROJECT_RECIPIENTS` contains a value for that project id. Values are `npub` or 64-character hex. Invalid JSON in `PROJECT_RECIPIENTS` disables delivery for every project, even when `ADMIN_NPUB` is set.
+An empty `PROJECT_RECIPIENTS` map uses `ADMIN_NPUB`. With a nonempty map, configure each project’s recipient explicitly. Values are `npub` or 64-character hex. Invalid JSON in `PROJECT_RECIPIENTS` disables delivery for every project, even when `ADMIN_NPUB` is set.
 
-`BOOTSTRAP_RELAYS` is a comma-separated list of `wss://` URLs used to find the first kind `10050`. After an inbox list has been stored, the next lookup also reads that list's relays and keeps the newest valid event. Gift wraps go only to the `relay` tags in the chosen event. This Worker does not fall back to kind `10002` relays.
+On Cloudflare, `MARMOT_BOOTSTRAP_RELAYS` supplies Marmot discovery relays. The native process passes `BOOTSTRAP_RELAYS` to the helper it starts. For optional NIP-17 delivery, both runtimes use `BOOTSTRAP_RELAYS` (comma-separated `wss://` URLs) to discover the recipient's kind `10050` inbox list. After an inbox list has been stored, the next lookup also reads that list's relays and keeps the newest valid event. Gift wraps go only to the `relay` tags in the chosen event. This Worker does not fall back to kind `10002` relays.
 
 Generate one sender identity per project. The command prints an `nsec`. Paste it only into `wrangler secret put` or `.dev.vars`, then clear the terminal scrollback.
 
@@ -51,7 +63,7 @@ The tree ships sample monitors with every enable flag set to `false`. Their URLs
 | `READ_GATEWAY_HEALTH_TOKEN`    | deep read-gateway probe        | Sent only to that monitor's URL. Leave empty while the deep monitor is disabled          |
 | `PUBLISH_GATEWAY_HEALTH_TOKEN` | deep publish-gateway probe     | Separate from the read token and from the gateway's publish API token                    |
 | `STATUS_SIGNING_SECRET`        | a signed status body           | HMAC key for `X-Watchdog-Signature` on `GET /v1/status`                                  |
-| sender `nsec` bindings         | sending for that project       | Dedicated bot key. One binding per project                                               |
+| sender `nsec` bindings         | sending for that project       | Project sender for Marmot and optional NIP-17 delivery                                   |
 | `HEARTBEAT_KEYS`               | a heartbeat monitor is enabled | JSON object of monitor id to a secret of at least 32 characters                          |
 | `HEARTBEAT_KEYS_PREVIOUS`      | key rotation                   | Same shape. Use `{}` when nothing is rotating                                            |
 | `ALBY_AUTH_TOKEN`              | an `alby_hub` monitor          | Read-only Hub JWT. Empty until then                                                      |

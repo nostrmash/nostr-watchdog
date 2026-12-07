@@ -120,6 +120,9 @@ mod tests {
         assert_eq!(event.kind, Kind::GiftWrap);
         let (content, author) =
             open_gift_wrap(&json, &recipient.secret_key().to_bech32().unwrap()).unwrap();
+        assert!(
+            open_gift_wrap(&json, &Keys::generate().secret_key().to_bech32().unwrap()).is_err()
+        );
         assert_eq!(content, "disk is full");
         assert_eq!(author, sender.public_key().to_hex());
         let again = parse_event(&json).unwrap();

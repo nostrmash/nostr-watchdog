@@ -1,6 +1,6 @@
 # Security model
 
-Nostr Watchdog sends operational alerts. Treat the sender keys, operator token, vendor tokens, and any future MLS state as secrets. The service does not need the operator's personal Nostr key.
+Nostr Watchdog sends operational alerts. Treat the sender keys, operator token, vendor tokens, and stored Marmot MLS state as secrets. The service does not need the operator's personal Nostr key.
 
 ## What the native process protects
 
@@ -16,6 +16,7 @@ Nostr Watchdog sends operational alerts. Treat the sender keys, operator token, 
 
 ## What it does not protect
 
+- Marmot encrypts the alert for the project conversation. Optional NIP-17 delivery encrypts a separate direct message for the recipient. If Telegram paging is enabled, the Telegram Bot API receives the alert text for the configured chat.
 - D1 and SQLite are not application-level encrypted. A copy of the database is a copy of the alert history.
 - Memory zeroization of secrets is limited. `nsec` values are ordinary `String`s. WASM and a moving garbage-collected host would not honor zeroize anyway. The native process drops them when the request ends, which is not a guarantee against swapping or core dumps.
 - Relay `OK` is not evidence the operator's phone showed the alert.

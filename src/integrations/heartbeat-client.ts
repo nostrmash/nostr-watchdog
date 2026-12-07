@@ -1,9 +1,12 @@
-import {
-  canonicalHeartbeat,
-  encodeHeartbeatBody,
-  type HeartbeatPayload,
-} from "../security/canonical";
-import { hmacSha256Hex } from "../security/hmac";
+function bytesToHex(bytes: Uint8Array): string {
+  return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export interface HeartbeatPayload {
+  progress?: string;
+  idle?: boolean;
+  loopAt?: number;
+}
 
 export async function createHeartbeatRequest(input: {
   url: string;
@@ -21,17 +24,27 @@ export async function createHeartbeatRequest(input: {
   ) {
     throw new Error("heartbeat_url_invalid");
   }
-  const body = encodeHeartbeatBody(input.payload);
-  const bytes = new TextEncoder().encode(body);
+  const { progress, idle, loopAt } = input.payload;
+  const body = JSON.stringify({ progress, idle, loopAt });
+  const encoder = new TextEncoder();
+  const hash = await crypto.subtle.digest("SHA-256", encoder.encode(body));
   const timestamp = String(Math.floor((input.now ?? Date.now()) / 1000));
   const nonce = input.nonce ?? crypto.randomUUID().replace(/-/g, "");
-  const canonical = await canonicalHeartbeat({
+  const canonical = [
     timestamp,
     nonce,
-    method: "POST",
-    path: target.pathname,
-    body: bytes,
-  });
+    "POST",
+    target.pathname,
+    bytesToHex(new Uint8Array(hash)),
+  ].join("\n");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(input.secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(canonical));
   return {
     url: target.toString(),
     method: "POST",
@@ -39,7 +52,7 @@ export async function createHeartbeatRequest(input: {
       "content-type": "application/json",
       "x-watchdog-timestamp": timestamp,
       "x-watchdog-nonce": nonce,
-      "x-watchdog-signature": await hmacSha256Hex(input.secret, canonical),
+      "x-watchdog-signature": bytesToHex(new Uint8Array(signature)),
     },
     body,
   };

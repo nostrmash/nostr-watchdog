@@ -1,6 +1,6 @@
 # Contributing
 
-Work happens on a branch. Cloudflare Workers Builds deploys the Rust Worker and its Marmot Durable Object from `main`. Use the local manifests when developing or testing.
+Work happens on a branch. Cloudflare Workers Builds deploys the Rust Worker and its Marmot Durable Object from `main`. Use `pnpm dev` to run the compiled Rust Worker locally and `pnpm test` for the Rust workspace and Node client/tool tests. The standalone TypeScript heartbeat signer is for applications that call the watchdog.
 
 ```bash
 cargo fmt --all -- --check

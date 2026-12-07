@@ -19,6 +19,12 @@ PUBLISH_GATEWAY_HEALTH_TOKEN=
 # Optional non-secret overrides. Real service URLs stay out of git.
 # ADMIN_NPUB=npub1...
 # PROJECT_RECIPIENTS={"smartflowsocial":"npub1...","nostrmash":"npub1..."}
+# For local Marmot testing, use dedicated test identities and a test namespace.
+# MARMOT_OPERATOR_TOKEN=
+# MARMOT_STORAGE_KEY=
+# ENABLE_MARMOT=true
+# ENABLE_NIP17=false
+# MARMOT_BOOTSTRAP_RELAYS=wss://relay.example,wss://relay-two.example
 # MARMOT_CONVERSATION_MODE=direct
 # MARMOT_SMARTFLOWSOCIAL_CONVERSATION_MODE=group
 # MARMOT_SMARTFLOWSOCIAL_GROUP_NAME=SmartFlowSocial Alerts

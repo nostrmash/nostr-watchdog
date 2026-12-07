@@ -12,12 +12,12 @@
 | `GET /v1/outbox/:id/authority`            | operator bearer              | Read-only authenticated Marmot admission and publication evidence                                                                                                    |
 | `POST /v1/outbox/:id/retry`               | operator bearer              | Requeues one `failed` row and keeps its signed envelope. The id matches `alt_` plus hex                                                                              |
 | `POST /v1/heartbeats/:monitorId`          | HMAC                         | `{ "status": "ok" }` or a generic error                                                                                                                              |
-| `POST /v1/diagnostics/test-alert`         | operator bearer              | Queues a controlled NIP-17 or Marmot alert. Three per project per hour. Use `"dispatch":"scheduled"` to verify the minute dispatcher                                 |
+| `POST /v1/diagnostics/test-alert`         | operator bearer              | Queues a controlled test on the selected transport. Three per project per hour. Marmot supports scheduled dispatch                                                   |
 | `GET /v1/diagnostics/relays?project=<id>` | operator bearer              | Discovered inbox relay URLs and a non-secret error code                                                                                                              |
 | `POST /v1/incidents/:id/ack`              | operator bearer              | Stops reminders for that open incident                                                                                                                               |
 | `POST /v1/incidents/:id/silence`          | operator bearer              | Optional JSON `{ "minutes": 60 }`. Stops reminders until then                                                                                                        |
 
-Query strings are rejected except on the relay diagnostic. There is no browser UI.
+Use the project query parameter on the Marmot and relay diagnostics. There is no browser UI.
 
 `/v1/status` is the endpoint a second monitor, running outside Cloudflare, should call. Verify `X-Watchdog-Signature` against the raw body with `STATUS_SIGNING_SECRET`. Treat any HTTP status other than 200 as not healthy. `/healthz` only proves the Worker process answered. Neither endpoint proves a phone displayed an alert.
 
@@ -37,23 +37,20 @@ The signed `delivery` object reports `oldestCriticalPendingAgeMs` (null when the
 
 Customer `down` and `degraded` monitors stay in the body and in incidents. They do not by themselves change this status, so a service outage and a stopped watchdog are separate pages. The body also reports monitor counts, cycle age, open incidents, pending and retrying alerts, dead letters, stale or missing heartbeats, and recent delivery error codes. It does not include secrets.
 
-```sh
-curl -sS -D - "https://watchdog.example/v1/diagnostics/relays?project=PROJECT_ID" \
-  -H "authorization: Bearer $OPERATOR_TOKEN"
-```
-
-A test alert:
+After onboarding the project and enabling alerts, test the Marmot route through the minute dispatcher.
 
 ```sh
 curl -sS -X POST https://watchdog.example/v1/diagnostics/test-alert \
   -H "authorization: Bearer $OPERATOR_TOKEN" \
   -H "content-type: application/json" \
-  -d '{"projectId":"PROJECT_ID"}'
+  -d '{"projectId":"smartflowsocial","transport":"marmot","dispatch":"scheduled"}'
 ```
 
 After a test alert is accepted, the response includes its `alertId` and the observed outbox state in `delivery`. If the row is missing or its state cannot be read, the response reports `delivery: "unknown"` and `queued: null`. Keep the alert ID when investigating. Repeating the POST creates a new test alert.
 
-`delivery: "relay_accepted"` means at least one inbox relay returned `OK`. Repeat for each project. The sends use different keys and should appear as different chats. Then lock the phone and see whether that client actually pushes. Relay acceptance is not that test.
+Use the operator token to read `GET /v1/outbox/<alertId>` after the next minute tick. On Cloudflare, check both message and push relay acceptance, then record whether the alert appeared on the locked phone. The native helper reports push publication as `unobservable`. [WhiteNoise acceptance](acceptance.md)
+
+To test an optional route, explicitly set `transport` to `nip17` or `telegram`. Omitting `transport` selects NIP-17 for compatibility. For NIP-17, `GET /v1/diagnostics/relays?project=<id>` lists the recipient’s discovered inbox relays, and `relay_accepted` means at least one inbox relay accepted the gift wrap.
 
 The Rust status response lists enabled projects with critical monitors and no configured critical route in `delivery.projectsWithoutCriticalRoute`. With alerts enabled, a nonempty list makes status `misconfigured` and readiness returns 503. Telegram in fallback mode needs a selected primary route to create the incident notification that can trigger fallback.
 
@@ -69,7 +66,7 @@ The full incident message gives the project, UTC observation time, sanitized evi
 
 `failed` rows in `alert_outbox` are the dead letters. `GET /v1/status` counts them. `last_error` is a short code such as `recipient_inbox_missing`, `relay_rejected`, or `telegram_failed`, not a response body.
 
-Retries use exponential backoff starting at 30 seconds and capping at one hour, for at most 8 attempts. A missing sender key, a missing recipient, an empty bootstrap list, or a confirmed empty inbox fails immediately.
+Retries use exponential backoff starting at 30 seconds and capping at one hour, for at most 8 attempts. For NIP-17, a missing sender key, missing recipient, empty bootstrap list, or confirmed empty inbox is a permanent delivery error.
 
 ## Production checks
 
@@ -83,12 +80,12 @@ Both actions return 200 after the watchdog confirms the requested state on the o
 
 ## Checklist before enabling a project
 
-1. Publish kind `10050` from the recipient account with at least one `wss` inbox relay. Confirm the relay diagnostic lists those relays and no others.
-2. Send the test alert. Confirm the relay response is `relay_accepted` and the chat title matches that project's contact name.
-3. Lock the phone and confirm the client shows a push, if that client supports locked-screen notifications for NIP-17. Record the client name. A failure here is a client or relay-push limit.
+1. Accept the project conversation in WhiteNoise. Check Marmot diagnostics for the expected sender, recipient and an active recipient push token.
+2. Lock the phone, send the scheduled Marmot test above, and record the alert ID, outbox evidence and observed notification time. Open the alert and verify the project conversation.
+3. Test each optional route you enabled. For NIP-17, publish the recipient’s kind `10050` inbox list and verify the encrypted direct message in the intended client. For Telegram, verify the project chat receives the expected critical page under the configured delivery mode.
 4. In a local fixture, make an HTTP monitor fail its predicate and recover. Confirm one outage and one recovery alert.
 5. In a local fixture, pause a heartbeat emitter and verify the stale heartbeat opens an outage. Check recovery after the emitter resumes. Set `loopAt` when the job loop iterates so it reflects real progress.
-6. Retry a failed relay publish and confirm the incident id and gift-wrap id do not change.
+6. Retry a failed Marmot publication in a fixture and confirm the alert keeps its operation ID and appears once in the recipient conversation.
 7. Confirm production monitors use the intended URLs and the fixtures use separate credentials.
 8. From a network that is not Cloudflare, poll `/healthz` or signed `/v1/status` on a schedule. That checker is what pages you if Cloudflare itself is down.
 
@@ -97,14 +94,14 @@ If the hourly vendor cycle skips checks, `scheduler.updates.lastError` reports `
 ## Limits
 
 - This Worker cannot see a Cloudflare outage that takes the Worker down.
-- Kind 10050 discovery starts at the bootstrap relays. After the first list is stored, the next lookup also asks those inbox relays. Both must be reachable from Cloudflare.
+- For optional NIP-17 delivery, kind 10050 discovery starts at the bootstrap relays. After the first list is stored, the next lookup also asks those inbox relays. Both must be reachable from Cloudflare.
 - A quiet service is healthy when its heartbeat says the loop is idle. This version does not treat a low request count as an outage.
 - An `alby_hub` monitor without a read-only token, and a `btcpay` monitor without a read-only server-info key, cannot prove node health, processor availability, or installed version.
 - One slow sample is recorded as latency. A timeout is a failed sample and counts toward the failure threshold.
-- GitHub advisory coverage is the published advisories and release text returned for the configured vendor repositories, plus the checked vendor statements in `src/updates/vendor-policy.ts`. A security-related release without an affected range is a review warning.
+- GitHub advisory coverage is the published advisories and release text returned for the configured vendor repositories, plus the checked vendor statements in `crates/watchdog-core/src/security_feed.rs`. A security-related release without an affected range is a review warning.
 - Closed incidents are kept for 90 days, accepted gift wraps for 14 days, and dead letters for 30 days. Open incidents and queued or retrying alerts are not deleted. Heartbeat nonces and expired relay-list cache rows are removed when they expire. Upstream cache rows older than 7 days are removed unless a rate-limit window is still open.
-- D1 stores alert plaintext. The relay copy is the NIP-17 gift wrap. See [security.md](security.md).
-- Staging acceptance against live relays, phones, Alby Hub, and BTCPay was not run in this repository. The commands in this file are the operator sequence. Relay `OK` is not phone delivery.
+- D1 stores alert plaintext. Marmot relays carry the encrypted conversation message, and optional NIP-17 inbox relays receive a gift wrap. See [security.md](security.md).
+- Production WhiteNoise lock-screen observations are recorded separately from relay evidence. The 100-send iPhone qualification still needs a recorded run. [Marmot push evidence](marmot-push.md)
 - Exactly-once publication to independent relays is not available. The outbox makes the same event retryable and suppresses duplicate incident rows.
 
 ## Notification transport health

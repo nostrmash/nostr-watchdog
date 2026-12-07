@@ -68,6 +68,52 @@ async fn request(store: &SqliteStore, vars: Vars<'_>, api: ApiRequest, now: i64)
 }
 
 #[tokio::test]
+async fn accepts_the_client_signature_with_current_or_rotated_keys() {
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/signed-heartbeat.json"
+    ))
+    .unwrap();
+    let monitor = v["path"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("/v1/heartbeats/")
+        .unwrap();
+    let key = json!({ (monitor): v["secret"] }).to_string();
+    let rotated = json!({ (monitor): "public-heartbeat-rotation-test-key-0002" }).to_string();
+    let now = v["timestamp"].as_str().unwrap().parse::<i64>().unwrap() * 1000;
+    let signed = || ApiRequest::Heartbeat {
+        monitor_id: monitor.into(),
+        content_type: "application/json".into(),
+        timestamp: v["timestamp"].as_str().unwrap().into(),
+        nonce: v["nonce"].as_str().unwrap().into(),
+        signature: v["signature"].as_str().unwrap().into(),
+        body: v["body"].as_str().unwrap().as_bytes().to_vec(),
+    };
+    for (current, previous) in [(&key, ""), (&rotated, key.as_str())] {
+        let store = SqliteStore::memory().unwrap();
+        let vars: Vars = &[
+            ("HEARTBEAT_KEYS", current),
+            ("HEARTBEAT_KEYS_PREVIOUS", previous),
+        ];
+        assert_eq!(
+            request(&store, vars, signed(), now + 3_600_000)
+                .await
+                .status,
+            401
+        );
+        let mut tampered = signed();
+        if let ApiRequest::Heartbeat { body, .. } = &mut tampered {
+            *body = b"{}".to_vec();
+        }
+        assert_eq!(request(&store, vars, tampered, now).await.status, 401);
+        assert_eq!(request(&store, vars, signed(), now).await.status, 200);
+        let replay = request(&store, vars, signed(), now).await;
+        assert_eq!(replay.status, 401);
+        assert_eq!(replay.body["error"], "replay");
+    }
+}
+
+#[tokio::test]
 async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
     let store = SqliteStore::memory().unwrap();
     let vars: Vars = &[

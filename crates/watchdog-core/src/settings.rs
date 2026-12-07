@@ -166,8 +166,8 @@ pub struct TransportRoute {
 /// even when a project override asks for it. Queued rows are finalized on the
 /// next dispatch instead of being retried forever.
 /// Configuration names read by the engine, the catalog, and the runtimes.
-/// Both the Worker and the native process load this list. Production names
-/// stay as they are on the TypeScript Worker. The two historical Worker typos
+/// Both the Worker and the native process load this list. Existing production
+/// environment names remain supported. The two historical Worker typos
 /// are accepted only as aliases of the canonical names.
 pub const CONFIG_KEYS: &[&str] = &[
     "WATCHDOG_ENABLED",
