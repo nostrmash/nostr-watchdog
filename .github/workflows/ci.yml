@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - main
-      - feat/rust-rewrite
-      - feat/rust-production-hardening
-      - feat/rust-integration
   pull_request:
   workflow_dispatch:
 
