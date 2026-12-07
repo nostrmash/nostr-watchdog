@@ -3396,8 +3396,8 @@ mod tests {
                     &loaded.memory,
                     &result,
                     100,
-                    &[remind.clone()],
-                    &[reminder.clone()],
+                    std::slice::from_ref(&remind),
+                    std::slice::from_ref(&reminder),
                 )
                 .unwrap()
                 .committed

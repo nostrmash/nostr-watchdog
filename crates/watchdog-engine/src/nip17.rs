@@ -518,9 +518,8 @@ mod tests {
             signer: Option<&str>,
             timeout_ms: i64,
         ) -> Result<bool, String> {
-            let mut failed = self.failed.lock().unwrap();
-            if !*failed {
-                *failed = true;
+            let rejects_now = !std::mem::replace(&mut *self.failed.lock().unwrap(), true);
+            if rejects_now {
                 self.inner
                     .published
                     .lock()

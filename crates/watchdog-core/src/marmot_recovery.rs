@@ -215,25 +215,13 @@ pub fn exhausted_push_error(message_phase: Option<&str>, push_phase: Option<&str
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PhaseAttempts {
     pub message: i64,
     pub unknown: i64,
     pub token_wait: i64,
     pub unobservable: i64,
     pub started_at_ms: i64,
-}
-
-impl Default for PhaseAttempts {
-    fn default() -> Self {
-        Self {
-            message: 0,
-            unknown: 0,
-            token_wait: 0,
-            unobservable: 0,
-            started_at_ms: 0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

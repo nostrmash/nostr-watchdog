@@ -406,7 +406,7 @@ async fn push_loop(
 
 async fn sync_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBool>) {
     let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
-    let settings = load_settings(&get);
+    let settings = load_settings(get);
     if !watchdog_core::catalog::projects()
         .iter()
         .any(|project| watchdog_core::settings::marmot_enabled_for(&settings, &get, project.id))
@@ -532,7 +532,7 @@ async fn monitor_diagnostics(
         Ok(rows) => (
             StatusCode::OK,
             Json(watchdog_engine::monitor_diagnostics(
-                &load_settings(&get),
+                &load_settings(get),
                 &get,
                 &rows,
             )),
@@ -1103,38 +1103,6 @@ fn terminal(error: &str) -> DeliveryOutcome {
     }
 }
 
-enum CachedInbox {
-    Fresh(Vec<String>),
-    Negative,
-    Discover,
-}
-
-fn interpret_cache(entry: Option<(String, bool)>) -> CachedInbox {
-    match entry {
-        Some((_, true)) => CachedInbox::Negative,
-        Some((json, false)) => match serde_json::from_str::<Vec<String>>(&json) {
-            Ok(relays) if relays.iter().any(|relay| !relay.is_empty()) => {
-                CachedInbox::Fresh(dedupe_relays(relays))
-            }
-            _ => CachedInbox::Discover,
-        },
-        None => CachedInbox::Discover,
-    }
-}
-
-fn dedupe_relays(relays: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut unique = Vec::new();
-    for relay in relays {
-        let normalized = relay.trim().trim_end_matches('/').to_ascii_lowercase();
-        if normalized.is_empty() || !seen.insert(normalized.clone()) {
-            continue;
-        }
-        unique.push(normalized);
-    }
-    unique
-}
-
 fn retry_error(error: &str) -> DeliveryOutcome {
     DeliveryOutcome {
         accepted: false,
@@ -1148,43 +1116,5 @@ fn retry_error(error: &str) -> DeliveryOutcome {
         message_event_id: None,
         push_envelope: None,
         operation: None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{dedupe_relays, interpret_cache, CachedInbox};
-
-    #[test]
-    fn positive_cache_is_reused_and_negative_cache_is_terminal() {
-        match interpret_cache(Some((r#"["wss://relay.example"]"#.to_string(), false))) {
-            CachedInbox::Fresh(relays) => assert_eq!(relays, vec!["wss://relay.example"]),
-            _ => panic!("positive cache was ignored"),
-        }
-        assert!(matches!(
-            interpret_cache(Some(("[]".to_string(), true))),
-            CachedInbox::Negative
-        ));
-        assert!(matches!(interpret_cache(None), CachedInbox::Discover));
-        assert!(matches!(
-            interpret_cache(Some(("not-json".to_string(), false))),
-            CachedInbox::Discover
-        ));
-    }
-
-    #[test]
-    fn relay_urls_are_normalized_and_deduplicated() {
-        let relays = dedupe_relays(vec![
-            "wss://Relay.Example/".to_string(),
-            "wss://relay.example".to_string(),
-            "wss://other.example".to_string(),
-        ]);
-        assert_eq!(
-            relays,
-            vec![
-                "wss://relay.example".to_string(),
-                "wss://other.example".to_string()
-            ]
-        );
     }
 }

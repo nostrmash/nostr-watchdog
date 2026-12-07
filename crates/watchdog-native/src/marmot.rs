@@ -27,7 +27,7 @@ pub async fn deliver(
     claim: &str,
 ) -> DeliveryOutcome {
     let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
-    let settings = load_settings(&get);
+    let settings = load_settings(get);
     if !store
         .extend_claim(
             &row.id,
@@ -106,7 +106,7 @@ pub async fn deliver(
                 remember(store, row, &account, &recipient, Some(&group), None);
                 (account, group)
             }
-            Err(error) => return error,
+            Err(error) => return *error,
         }
     } else {
         let account = cached_sender.unwrap_or_default().to_string();
@@ -522,7 +522,7 @@ async fn ensure_onboard(
     recipient: &str,
     setup: &OnboardRequest,
     conversation: &ConversationConfig,
-) -> Result<(String, String), DeliveryOutcome> {
+) -> Result<(String, String), Box<DeliveryOutcome>> {
     let expected = public_key_hex(nsec).map_err(|_| failed("sender_key_invalid"))?;
     let status = call(
         socket,
@@ -532,10 +532,10 @@ async fn ensure_onboard(
     .await
     .map_err(|error| pending(&error))?;
     if status.get("ok") != Some(&Value::Bool(true)) {
-        return Err(outcome_from_error(&status, false));
+        return Err(outcome_from_error(&status, false).into());
     }
     if status["operation_id"].as_str() != Some(setup.operation_id.as_str()) {
-        return Err(failed("operation_identity_mismatch"));
+        return Err(failed("operation_identity_mismatch").into());
     }
     let established = status.get("phase").and_then(Value::as_str) == Some("established")
         && status.get("recipient").and_then(Value::as_str) == Some(recipient)
@@ -552,10 +552,10 @@ async fn ensure_onboard(
             .unwrap_or("")
             .to_string();
         if account != expected {
-            return Err(failed("sender_identity_mismatch"));
+            return Err(failed("sender_identity_mismatch").into());
         }
         if account.is_empty() || group.is_empty() {
-            return Err(pending("marmot_group_missing"));
+            return Err(pending("marmot_group_missing").into());
         }
         return Ok((account, group));
     }
@@ -575,14 +575,14 @@ async fn ensure_onboard(
     .await
     .map_err(|error| pending(&error))?;
     if created.get("ok") != Some(&Value::Bool(true)) {
-        return Err(outcome_from_error(&created, true));
+        return Err(outcome_from_error(&created, true).into());
     }
     if created["operation_id"].as_str() != Some(setup.operation_id.as_str())
         || created["recipient"].as_str() != Some(recipient)
         || created["replace"].as_bool() != Some(setup.replace)
         || created["account"].as_str() != Some(expected.as_str())
     {
-        return Err(failed("operation_identity_mismatch"));
+        return Err(failed("operation_identity_mismatch").into());
     }
     let account = created
         .get("account")
@@ -595,7 +595,7 @@ async fn ensure_onboard(
         .unwrap_or("")
         .to_string();
     if account.is_empty() || group.is_empty() {
-        return Err(pending("marmot_group_missing"));
+        return Err(pending("marmot_group_missing").into());
     }
     Ok((account, group))
 }
@@ -748,6 +748,7 @@ fn helper_lock_free(vars: &HashMap<String, String>) -> bool {
     }
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(Path::new(root).join("helper.lock"))
     else {
@@ -917,7 +918,7 @@ pub async fn operator_onboard(
     };
     ensure_helper(vars, &socket).await?;
     let conversation = conversation_config(vars, project.id)?;
-    let settings = load_settings(&get);
+    let settings = load_settings(get);
     let setup = OnboardRequest {
         operation_id: operation_id.to_string(),
         replace,
@@ -1010,8 +1011,7 @@ pub async fn operator_migrate(
     if action == "commit"
         && response["migrationStatus"] == "committed"
         && response["targetConversationId"] == response["activeConversationId"]
-    {
-        if !store
+        && !store
             .switch_marmot_conversation(
                 project,
                 &account,
@@ -1025,9 +1025,8 @@ pub async fn operator_migrate(
                 now_ms(),
             )
             .map_err(|_| "migration_projection_pending")?
-        {
-            return Err("migration_projection_pending".into());
-        }
+    {
+        return Err("migration_projection_pending".into());
     }
     Ok(response)
 }

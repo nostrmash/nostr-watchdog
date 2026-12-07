@@ -82,7 +82,7 @@ Every monitor stays off until its `ENABLE_*` flag is `true` and its URL or key i
 
 `cargo fmt --all -- --check`
 
-`cargo clippy --workspace --exclude watchdog-worker --all-targets -- -W clippy::all`
+`cargo clippy --workspace --exclude watchdog-worker --all-targets -- -D warnings`
 
 `cargo test --workspace --exclude watchdog-worker`
 

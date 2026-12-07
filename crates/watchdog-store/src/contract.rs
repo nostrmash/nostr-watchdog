@@ -12,6 +12,9 @@ use crate::model::{
     MarmotProjectRow, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
 };
 
+// The trait is deliberately not `Send`: D1 futures are single-threaded, and
+// every implementation is a concrete type chosen by the runtime.
+#[allow(async_fn_in_trait)]
 pub trait OperationalStore {
     async fn load_memory(&self, monitor_id: &str) -> Result<LoadedMemory, StoreError>;
     async fn commit_check(
