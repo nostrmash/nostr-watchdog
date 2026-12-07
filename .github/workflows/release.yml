@@ -2,6 +2,12 @@ name: Release image
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -10,27 +16,49 @@ jobs:
     permissions:
       contents: write
       packages: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
+      - name: Validate release tag
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - uses: actions/checkout@v7
-      - name: Validate release tag and build the native image
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Build the native image
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG#v}"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --platform linux/amd64 --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
+          docker build --platform linux/amd64 --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t "$image" .
       - name: Smoke test image with the example catalog
         run: |
+          set -euo pipefail
           OPERATOR_TOKEN=$(openssl rand -hex 32)
+          echo "::add-mask::$OPERATOR_TOKEN"
           export OPERATOR_TOKEN
           docker run -d --name smoke -p 127.0.0.1:8787:8787 -e WATCHDOG_ENABLED=false -e ALERTS_ENABLED=false -e OPERATOR_TOKEN -e WATCHDOG_CATALOG_FILE=/catalog.json -v "$PWD/examples/orders/catalog.json:/catalog.json:ro" "$IMAGE"
-          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8787/healthz
+          healthy=false
+          for _ in {1..30}; do
+            if curl --max-time 2 -fsS http://127.0.0.1:8787/healthz 2>/dev/null; then
+              healthy=true
+              break
+            fi
+            if [[ "$(docker inspect --format='{{.State.Running}}' smoke)" != true ]]; then
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$healthy" != true ]]; then
+            docker logs smoke
+            exit 1
+          fi
           printf 'Authorization: Bearer %s\n' "$OPERATOR_TOKEN" | curl -fsS --header @- http://127.0.0.1:8787/v1/diagnostics/monitors | jq -e '(.monitors | map(.id) | sort) == ["orders-api","orders-worker"]'
       - name: Publish image and record its digest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
           digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")
@@ -38,4 +66,4 @@ jobs:
           cd "$RUNNER_TEMP"
           docker save "$IMAGE" | gzip -1 > nostr-watchdog-linux-amd64.tar.gz
           sha256sum nostr-watchdog-linux-amd64.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md" nostr-watchdog-linux-amd64.tar.gz SHA256SUMS
+          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md" nostr-watchdog-linux-amd64.tar.gz SHA256SUMS
