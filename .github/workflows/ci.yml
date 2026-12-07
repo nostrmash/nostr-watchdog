@@ -326,6 +326,7 @@ jobs:
         run: |
           wrangler=crates/watchdog-marmot-worker/worker/node_modules/.bin/wrangler
           "$wrangler" deploy --config wrangler.production.toml --dry-run --outdir "$RUNNER_TEMP/watchdog"
+          "$wrangler" deploy --config wrangler.install.example.toml --dry-run --outdir "$RUNNER_TEMP/watchdog-install"
 
   # SQLCipher WASM is a separate expected-failure research probe.
   # The public-network tests remain opt-in.
