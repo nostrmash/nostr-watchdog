@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{heartbeat, http};
+use super::{heartbeat, http, HttpMonitor};
 use crate::{JsonPredicate, MonitorDefinition, ProjectDefinition, Severity};
 
 // Both deployment targets bind one immutable configuration per process/isolate.
@@ -197,28 +197,29 @@ impl Config {
 impl Monitor {
     fn definition(&'static self) -> MonitorDefinition {
         let mut monitor = match &self.http {
-            Some(h) => http(
-                &self.id,
-                &self.project,
-                &self.name,
-                &self.enable_var,
-                self.severity,
-                false,
-                &self.runbook_path,
-                &h.url_var,
-                &h.path,
-                &[200],
-                &h.predicates
+            Some(h) => http(HttpMonitor {
+                id: &self.id,
+                project_id: &self.project,
+                display_name: &self.name,
+                enable_var: &self.enable_var,
+                severity: self.severity,
+                incident_on_degraded: false,
+                runbook_path: &self.runbook_path,
+                url_var: &h.url_var,
+                expected_path: &h.path,
+                expected_statuses: &[200],
+                predicates: &h
+                    .predicates
                     .iter()
                     .map(|p| JsonPredicate {
                         pointer: &p.pointer,
                         equals: p.equals.clone(),
                     })
                     .collect::<Vec<_>>(),
-                16_384,
-                h.bearer_secret.as_deref(),
-                None,
-            ),
+                max_bytes: 16_384,
+                bearer_secret: h.bearer_secret.as_deref(),
+                status_from_body: None,
+            }),
             None => heartbeat(
                 &self.id,
                 &self.project,

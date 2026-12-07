@@ -1,10 +1,11 @@
 use serde_json::{json, Value};
-use watchdog_core::{catalog, clock::ManualClock, domain::AlertClass, settings::load_settings};
+use watchdog_core::domain::{AlertClass, Destination};
+use watchdog_core::{catalog, clock::ManualClock, settings::load_settings};
 use watchdog_engine::{
-    handle, run_check_cycle, ApiRequest, DeliveryOutcome, HttpClient, Notifier, ProbeRequest,
-    ProbeResponse,
+    handle, run_check_cycle, ApiRequest, DeliveryOutcome, Engine, HttpClient, Notifier,
+    ProbeRequest, ProbeResponse,
 };
-use watchdog_store::{OutboxRow, SqliteStore};
+use watchdog_store::{ClaimKind, OutboxClaim, OutboxRow, SqliteStore};
 
 const EXAMPLE: &str = include_str!("../../../examples/orders/catalog.json");
 
@@ -84,10 +85,13 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
     let signature =
         watchdog_core::crypto::hmac_sha256_hex("public-heartbeat-test-vector-key-0001", &canonical);
     let result = handle(
-        &store,
-        &settings,
-        &get,
-        &Fixture(true),
+        &Engine {
+            store: &store,
+            settings: &settings,
+            get: &get,
+            notifier: &Fixture(true),
+            clock: &ManualClock::new(at),
+        },
         ApiRequest::Heartbeat {
             monitor_id: "orders-worker".into(),
             content_type: "application/json".into(),
@@ -97,7 +101,6 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
             body: body.to_vec(),
         },
         at,
-        &ManualClock::new(at),
     )
     .await;
     assert_eq!(result.status, 200, "{}", result.body);
@@ -105,28 +108,30 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
     for (i, ready) in [true, false, false, true, true].into_iter().enumerate() {
         let now = at + i as i64 * 61_000;
         run_check_cycle(
-            &store,
-            &settings,
-            &get,
-            &Fixture(ready),
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &get,
+                notifier: &Fixture(ready),
+                clock: &ManualClock::new(now),
+            },
             &Fixture(ready),
             now,
-            &ManualClock::new(now),
             now + 30_000,
         )
         .await
         .unwrap();
     }
     let rows = store
-        .claim_outbox(
-            at + 305_000,
-            at + 365_000,
-            Some("marmot"),
-            10,
-            "delivery",
-            0,
-            "test",
-        )
+        .claim_outbox(&OutboxClaim {
+            now: at + 305_000,
+            claim_until: at + 365_000,
+            destination: Some(Destination::Marmot),
+            limit: 10,
+            kind: ClaimKind::Delivery,
+            oldest: 0,
+            runtime_id: "test",
+        })
         .unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|r| r.alert_class == AlertClass::Outage));

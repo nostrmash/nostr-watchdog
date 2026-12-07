@@ -1,9 +1,10 @@
 //! Platform-independent Nostr Watchdog domain logic.
-#![allow(clippy::too_many_arguments, clippy::result_unit_err)]
 //!
 //! Check decisions, incident transitions, alert text, URL policy, and status
 //! derivation live here. Cloudflare and the native binary both call this crate.
 //! Nothing in this crate opens a socket or a database.
+// The body parsers return `Err(())`: a caller only needs "not the expected shape".
+#![allow(clippy::result_unit_err)]
 
 pub mod catalog;
 pub mod classify;

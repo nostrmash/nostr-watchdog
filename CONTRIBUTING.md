@@ -8,7 +8,7 @@ cargo clippy --workspace --exclude watchdog-worker --all-targets -- -D warnings
 cargo test --workspace --exclude watchdog-worker
 ```
 
-`watchdog-worker` is checked with `--target wasm32-unknown-unknown`. The MDK probe is `probes/mdk-engine` and is not part of the workspace.
+`watchdog-worker` builds only for `wasm32`. Lint it with `cargo clippy -p watchdog-worker --target wasm32-unknown-unknown -- -D warnings`. The MDK probe is `probes/mdk-engine` and is not part of the workspace.
 
 Do not add a homemade MLS, NIP-44, or push-token implementation. If MDK needs a change, keep it as a small patch against the pinned revision and describe it in `docs/mdk-compatibility.md`.
 

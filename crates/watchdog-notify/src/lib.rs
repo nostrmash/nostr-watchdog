@@ -1,11 +1,12 @@
 //! Notification transports.
-#![allow(clippy::too_many_arguments, clippy::result_unit_err)]
 //!
 //! NIP-17 uses the same `nostr` revision MDK pins, via `GiftWrapBuilder`.
 //! Telegram is an independent HTTPS call. Marmot message encryption and push
 //! triggers stay in the official MDK; this crate records why that engine is
 //! not linked into the Cloudflare build and validates only non-secret routing
 //! metadata.
+// `sign_inbox` returns `Err(())`: its only failure is an unusable signing key.
+#![allow(clippy::result_unit_err)]
 
 mod inbox;
 mod nip17;

@@ -4,14 +4,15 @@
 //! `Send` would reject D1 futures. The native process runs these calls on a
 //! current-thread local task.
 
-use watchdog_core::domain::{
-    AlertDraft, CheckResult, DeliveryState, Destination, MonitorMemory, Notice,
-};
+use watchdog_core::domain::{AlertDraft, Destination};
 use watchdog_core::status::{StatusSnapshot, VendorView};
 
 use crate::model::{
     ClaimOwnership, CommitOutcome, FailedAlert, HeartbeatStored, HeartbeatWrite, LoadedMemory,
     MarmotProjectRow, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
+};
+use crate::request::{
+    CheckCommit, Completion, DeliveryFinish, HeartbeatReport, OutboxClaim, VendorCommit,
 };
 
 // The trait is deliberately not `Send`: D1 futures are single-threaded, and
@@ -19,17 +20,7 @@ use crate::model::{
 #[allow(async_fn_in_trait)]
 pub trait OperationalStore {
     async fn load_memory(&self, monitor_id: &str) -> Result<LoadedMemory, StoreError>;
-    async fn commit_check(
-        &self,
-        monitor_id: &str,
-        project_id: &str,
-        previous_generation: i64,
-        memory: &MonitorMemory,
-        check: &CheckResult,
-        now: i64,
-        notices: &[Notice],
-        alerts: &[AlertDraft],
-    ) -> Result<CommitOutcome, StoreError>;
+    async fn commit_check(&self, commit: &CheckCommit<'_>) -> Result<CommitOutcome, StoreError>;
     async fn acquire_lease(
         &self,
         name: &str,
@@ -60,15 +51,7 @@ pub trait OperationalStore {
         -> Result<Option<HeartbeatStored>, StoreError>;
     async fn store_heartbeat(
         &self,
-        monitor_id: &str,
-        project_id: &str,
-        now: i64,
-        reported_at: i64,
-        nonce: &str,
-        nonce_expires_at: i64,
-        progress: Option<&str>,
-        idle: bool,
-        loop_at: Option<i64>,
+        report: &HeartbeatReport<'_>,
     ) -> Result<HeartbeatWrite, StoreError>;
     async fn insert_alert(&self, alert: &AlertDraft, now: i64) -> Result<(), StoreError>;
     async fn insert_alert_if_allowed(
@@ -80,16 +63,7 @@ pub trait OperationalStore {
         limit: i64,
     ) -> Result<bool, StoreError>;
     async fn count_recent(&self, prefix: &str, since: i64) -> Result<i64, StoreError>;
-    async fn claim_outbox(
-        &self,
-        now: i64,
-        claim_until: i64,
-        destination: Option<&str>,
-        limit: i64,
-        kind: &str,
-        oldest: i64,
-        runtime_id: &str,
-    ) -> Result<Vec<OutboxRow>, StoreError>;
+    async fn claim_outbox(&self, claim: &OutboxClaim<'_>) -> Result<Vec<OutboxRow>, StoreError>;
     async fn extend_claim(
         &self,
         id: &str,
@@ -112,41 +86,11 @@ pub trait OperationalStore {
         now: i64,
     ) -> Result<&'static str, StoreError>;
     async fn read_envelope(&self, id: &str) -> Result<Option<String>, StoreError>;
-    async fn finish_delivery(
-        &self,
-        id: &str,
-        token: &str,
-        state: DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        now: i64,
-    ) -> Result<bool, StoreError>;
+    async fn finish_delivery(&self, finish: &DeliveryFinish<'_>) -> Result<bool, StoreError>;
     async fn finish_with_fallback(
         &self,
-        id: &str,
-        token: &str,
-        state: DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        logical_id: Option<&str>,
-        fallback: Option<&AlertDraft>,
-        counters: &watchdog_core::delivery::AuthoritativeCounters,
-        projection: Option<&str>,
-        now: i64,
+        finish: &DeliveryFinish<'_>,
+        completion: &Completion<'_>,
     ) -> Result<bool, StoreError>;
     async fn retry_dead_letter(&self, id: &str, now: i64) -> Result<RetryMode, StoreError>;
     async fn ack_incident(&self, id: &str, now: i64) -> Result<bool, StoreError>;
@@ -196,13 +140,7 @@ pub trait OperationalStore {
     async fn write_vendor(&self, row: &VendorView, now: i64) -> Result<(), StoreError>;
     async fn commit_vendor_cycle(
         &self,
-        monitor_id: &str,
-        version_generation: Option<i64>,
-        version: Option<&VersionRow>,
-        vendor_generation: i64,
-        vendor: &VendorView,
-        alerts: &[AlertDraft],
-        now: i64,
+        commit: &VendorCommit<'_>,
     ) -> Result<CommitOutcome, StoreError>;
     async fn read_alert(&self, id: &str) -> Result<Option<OutboxRow>, StoreError>;
     async fn acknowledge_alert(&self, id: &str, now: i64) -> Result<bool, StoreError>;

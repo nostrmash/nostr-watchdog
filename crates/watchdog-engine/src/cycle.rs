@@ -18,10 +18,12 @@ use watchdog_core::settings::{
 };
 use watchdog_core::transition::{transition, TransitionInput};
 use watchdog_notify::marmot_blocker;
-use watchdog_store::LoadedMemory;
-use watchdog_store::{OperationalStore, OutboxRow};
+use watchdog_store::{
+    CheckCommit, ClaimKind, Completion, DeliveryFinish, LoadedMemory, OperationalStore,
+    OutboxClaim, OutboxRow, TransportReport,
+};
 
-use crate::probes::{probe_monitor, HttpClient, ProbeBudget};
+use crate::probes::{probe_monitor, HttpClient, ProbeBudget, ProbeContext};
 
 #[derive(Clone, Debug)]
 pub struct DeliveryOutcome {
@@ -58,16 +60,67 @@ pub trait Notifier {
     ) -> impl std::future::Future<Output = DeliveryOutcome>;
 }
 
-pub async fn run_check_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
+/// What one engine pass borrows from its runtime. `get` reads one
+/// configuration value and returns an empty string when it is unset.
+pub struct Engine<'a, S, N, C, G> {
+    pub store: &'a S,
+    pub settings: &'a Settings,
+    pub get: &'a G,
+    pub notifier: &'a N,
+    pub clock: &'a C,
+}
+
+impl<S, N, C, G> Clone for Engine<'_, S, N, C, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, N, C, G> Copy for Engine<'_, S, N, C, G> {}
+
+/// Which half of a notification a dispatch pass works on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchKind {
+    /// Send messages that are not accepted yet.
+    Delivery,
+    /// Resolve the push of Marmot messages that are already accepted.
+    Push,
+}
+
+/// One bounded dispatch pass for one transport.
+#[derive(Clone, Copy, Debug)]
+pub struct Dispatch<'a> {
+    pub destination: Destination,
+    /// Critical rows to claim.
+    pub max_critical: usize,
+    /// Other rows to claim after the critical ones. Ignored for a push pass.
+    pub max_other: usize,
+    pub deadline_ms: i64,
+    pub kind: DispatchKind,
+    /// Names the claim owner, so a restart can release its own claims.
+    pub runtime_id: &'a str,
+}
+
+pub async fn run_check_cycle<S, H, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
     http: &H,
-    notifier: &N,
     now: i64,
-    clock: &C,
     deadline_ms: i64,
-) -> Result<(), watchdog_store::StoreError> {
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    H: HttpClient,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let Engine {
+        store,
+        settings,
+        get,
+        notifier,
+        clock,
+    } = *engine;
     if !settings.enabled {
         let finished = clock.unix_ms();
         store
@@ -132,15 +185,17 @@ pub async fn run_check_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C:
                 let result = probe_monitor(
                     monitor,
                     get,
-                    settings.private_network,
-                    ProbeBudget {
-                        default_timeout_ms: remaining,
-                        cycle_remaining_ms: deadline_ms.saturating_sub(clock.unix_ms()),
+                    &ProbeContext {
+                        private_network: settings.private_network,
+                        budget: ProbeBudget {
+                            default_timeout_ms: remaining,
+                            cycle_remaining_ms: deadline_ms.saturating_sub(clock.unix_ms()),
+                        },
+                        now: started,
+                        stale_seconds: settings.stale_seconds,
+                        progress_seconds: settings.progress_seconds,
+                        heartbeat: heartbeat.as_ref(),
                     },
-                    started,
-                    settings.stale_seconds,
-                    settings.progress_seconds,
-                    heartbeat.as_ref(),
                     http,
                 )
                 .await;
@@ -235,89 +290,67 @@ pub async fn settle_due<S: OperationalStore, C: Clock>(
     Ok(())
 }
 
-pub async fn dispatch_due<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
-    clock: &C,
+/// One pass over every transport, in the order a runtime without separate
+/// loops needs: settle, Telegram, NIP-17, Marmot messages, Marmot push.
+pub async fn dispatch_due<S, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
     runtime_id: &str,
-) -> Result<(), watchdog_store::StoreError> {
-    let started = clock.unix_ms();
-    let deadline = started + 15_000;
-    settle_due(store, settings, get, clock).await?;
-    dispatch_transport(
-        store,
-        settings,
-        get,
-        notifier,
-        clock,
-        Destination::Telegram,
-        2,
-        1,
-        deadline,
-        "delivery",
-        runtime_id,
-    )
-    .await?;
-    dispatch_transport(
-        store,
-        settings,
-        get,
-        notifier,
-        clock,
-        Destination::Nostr,
-        2,
-        1,
-        deadline,
-        "delivery",
-        runtime_id,
-    )
-    .await?;
-    dispatch_transport(
-        store,
-        settings,
-        get,
-        notifier,
-        clock,
-        Destination::Marmot,
-        1,
-        1,
-        deadline,
-        "delivery",
-        runtime_id,
-    )
-    .await?;
-    dispatch_transport(
-        store,
-        settings,
-        get,
-        notifier,
-        clock,
-        Destination::Marmot,
-        1,
-        0,
-        deadline,
-        "push",
-        runtime_id,
-    )
-    .await?;
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let deadline_ms = engine.clock.unix_ms() + 15_000;
+    settle_due(engine.store, engine.settings, engine.get, engine.clock).await?;
+    for (destination, max_critical, max_other, kind) in [
+        (Destination::Telegram, 2, 1, DispatchKind::Delivery),
+        (Destination::Nostr, 2, 1, DispatchKind::Delivery),
+        (Destination::Marmot, 1, 1, DispatchKind::Delivery),
+        (Destination::Marmot, 1, 0, DispatchKind::Push),
+    ] {
+        dispatch_transport(
+            engine,
+            &Dispatch {
+                destination,
+                max_critical,
+                max_other,
+                deadline_ms,
+                kind,
+                runtime_id,
+            },
+        )
+        .await?;
+    }
     Ok(())
 }
 
-pub async fn dispatch_transport<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
-    clock: &C,
-    destination: Destination,
-    max_critical: usize,
-    max_other: usize,
-    deadline_ms: i64,
-    kind: &str,
-    runtime_id: &str,
-) -> Result<(), watchdog_store::StoreError> {
+pub async fn dispatch_transport<S, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
+    dispatch: &Dispatch<'_>,
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let Engine {
+        store,
+        settings,
+        get,
+        clock,
+        ..
+    } = *engine;
+    let Dispatch {
+        destination,
+        max_critical,
+        max_other,
+        deadline_ms,
+        kind,
+        runtime_id,
+    } = *dispatch;
     if !settings.alerts_enabled || deadline_ms.saturating_sub(clock.unix_ms()) < 1_500 {
         return Ok(());
     }
@@ -327,17 +360,12 @@ pub async fn dispatch_transport<S: OperationalStore, N: Notifier, C: Clock>(
             .expedite_destination(destination, clock.unix_ms())
             .await;
     }
-    let claim_kind = if kind == "push" {
-        "push"
-    } else {
-        "delivery-critical"
+    let claim_kind = match kind {
+        DispatchKind::Push => ClaimKind::Push,
+        DispatchKind::Delivery => ClaimKind::DeliveryCritical,
     };
     deliver_claimed(
-        store,
-        settings,
-        get,
-        notifier,
-        clock,
+        engine,
         destination,
         claim_kind,
         max_critical as i64,
@@ -345,15 +373,11 @@ pub async fn dispatch_transport<S: OperationalStore, N: Notifier, C: Clock>(
         runtime_id,
     )
     .await?;
-    if kind != "push" && max_other > 0 && clock.unix_ms() < deadline_ms {
+    if kind == DispatchKind::Delivery && max_other > 0 && clock.unix_ms() < deadline_ms {
         deliver_claimed(
-            store,
-            settings,
-            get,
-            notifier,
-            clock,
+            engine,
             destination,
-            "delivery-other",
+            ClaimKind::DeliveryOther,
             max_other as i64,
             deadline_ms,
             runtime_id,
@@ -363,36 +387,45 @@ pub async fn dispatch_transport<S: OperationalStore, N: Notifier, C: Clock>(
     Ok(())
 }
 
-async fn deliver_claimed<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
-    clock: &C,
+async fn deliver_claimed<S, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
     destination: Destination,
-    kind: &str,
+    kind: ClaimKind,
     limit: i64,
     deadline_ms: i64,
     runtime_id: &str,
-) -> Result<(), watchdog_store::StoreError> {
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let Engine {
+        store,
+        settings,
+        get,
+        notifier,
+        clock,
+    } = *engine;
     if limit <= 0 || clock.unix_ms() >= deadline_ms {
         return Ok(());
     }
     let claimed_at = clock.unix_ms();
     let rows = store
-        .claim_outbox(
-            claimed_at,
-            claimed_at
+        .claim_outbox(&OutboxClaim {
+            now: claimed_at,
+            claim_until: claimed_at
                 + settings
                     .delivery_claim_ms
                     .min(deadline_ms - claimed_at)
                     .max(1_000),
-            Some(destination.as_str()),
+            destination: Some(destination),
             limit,
             kind,
-            claimed_at - 7 * 86_400_000,
+            oldest: claimed_at - 7 * 86_400_000,
             runtime_id,
-        )
+        })
         .await?;
     for row in rows {
         if clock.unix_ms() >= deadline_ms {
@@ -411,21 +444,15 @@ async fn release_unstarted<S: OperationalStore>(
 ) -> Result<(), watchdog_store::StoreError> {
     let token = row.claim_token.clone().unwrap_or_default();
     let _ = store
-        .finish_delivery(
-            &row.id,
-            &token,
-            DeliveryState::Queued,
-            row.attempt_count,
+        .finish_delivery(&DeliveryFinish {
+            id: &row.id,
+            token: &token,
+            state: DeliveryState::Queued,
+            attempt_count: row.attempt_count,
+            next_attempt_at: now,
             now,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            now,
-        )
+            report: TransportReport::default(),
+        })
         .await;
     Ok(())
 }
@@ -459,44 +486,42 @@ async fn deliver_one<S: OperationalStore, N: Notifier, C: Clock>(
             let fallback = fallback_draft(settings, get, row, now);
             let _ = store
                 .finish_with_fallback(
-                    &row.id,
-                    &token,
-                    terminal_delivery_state(row),
-                    row.attempt_count,
-                    now,
-                    Some("transport_disabled"),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(logical_notification_key(&row.dedupe_key)),
-                    fallback.as_ref(),
-                    &watchdog_core::delivery::AuthoritativeCounters::unknown(),
-                    None,
-                    now,
+                    &DeliveryFinish {
+                        id: &row.id,
+                        token: &token,
+                        state: terminal_delivery_state(row),
+                        attempt_count: row.attempt_count,
+                        next_attempt_at: now,
+                        now,
+                        report: TransportReport {
+                            error: Some("transport_disabled"),
+                            ..TransportReport::default()
+                        },
+                    },
+                    &Completion {
+                        logical_id: Some(logical_notification_key(&row.dedupe_key)),
+                        fallback: fallback.as_ref(),
+                        counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                        projection: None,
+                    },
                 )
                 .await?;
             return Ok(());
         }
         watchdog_core::settings::QueuedTransport::Defer => {
             let _ = store
-                .finish_delivery(
-                    &row.id,
-                    &token,
-                    DeliveryState::Retrying,
-                    row.attempt_count,
-                    now + 60_000,
-                    Some("transport_unavailable"),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                .finish_delivery(&DeliveryFinish {
+                    id: &row.id,
+                    token: &token,
+                    state: DeliveryState::Retrying,
+                    attempt_count: row.attempt_count,
+                    next_attempt_at: now + 60_000,
                     now,
-                )
+                    report: TransportReport {
+                        error: Some("transport_unavailable"),
+                        ..TransportReport::default()
+                    },
+                })
                 .await?;
             return Ok(());
         }
@@ -642,28 +667,35 @@ async fn deliver_one<S: OperationalStore, N: Notifier, C: Clock>(
         .map(watchdog_core::delivery::transport_projection);
     let _owned = store
         .finish_with_fallback(
-            &row.id,
-            &token,
-            state,
-            attempt,
-            next_attempt,
-            error.as_deref(),
-            Some(
-                &serde_json::to_string(&outcome.accepted_relays)
-                    .unwrap_or_else(|_| "[]".to_string()),
-            ),
-            Some(
-                &serde_json::to_string(&outcome.failed_relays).unwrap_or_else(|_| "[]".to_string()),
-            ),
-            message_phase,
-            push_phase,
-            outcome.message_event_id.as_deref(),
-            outcome.push_envelope.as_deref(),
-            Some(logical_notification_key(&row.dedupe_key)),
-            fallback.as_ref(),
-            &report.counters,
-            projection.as_deref(),
-            finished,
+            &DeliveryFinish {
+                id: &row.id,
+                token: &token,
+                state,
+                attempt_count: attempt,
+                next_attempt_at: next_attempt,
+                now: finished,
+                report: TransportReport {
+                    error: error.as_deref(),
+                    accepted_relays: Some(
+                        &serde_json::to_string(&outcome.accepted_relays)
+                            .unwrap_or_else(|_| "[]".to_string()),
+                    ),
+                    failed_relays: Some(
+                        &serde_json::to_string(&outcome.failed_relays)
+                            .unwrap_or_else(|_| "[]".to_string()),
+                    ),
+                    message_phase,
+                    push_phase,
+                    message_event_id: outcome.message_event_id.as_deref(),
+                    push_envelope: outcome.push_envelope.as_deref(),
+                },
+            },
+            &Completion {
+                logical_id: Some(logical_notification_key(&row.dedupe_key)),
+                fallback: fallback.as_ref(),
+                counters: &report.counters,
+                projection: projection.as_deref(),
+            },
         )
         .await?;
     Ok(())
@@ -751,21 +783,18 @@ async fn finish_terminal<S: OperationalStore>(
     now: i64,
 ) -> Result<(), watchdog_store::StoreError> {
     let _ = store
-        .finish_delivery(
-            &row.id,
+        .finish_delivery(&DeliveryFinish {
+            id: &row.id,
             token,
-            terminal_delivery_state(row),
-            row.attempt_count,
+            state: terminal_delivery_state(row),
+            attempt_count: row.attempt_count,
+            next_attempt_at: now,
             now,
-            Some(error),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            now,
-        )
+            report: TransportReport {
+                error: Some(error),
+                ..TransportReport::default()
+            },
+        })
         .await?;
     Ok(())
 }
@@ -830,16 +859,16 @@ async fn apply_probe<S: OperationalStore>(
         })
         .collect::<Vec<_>>();
     let outcome = store
-        .commit_check(
-            monitor.id,
-            monitor.project_id,
-            loaded.generation,
-            &next.memory,
+        .commit_check(&CheckCommit {
+            monitor_id: monitor.id,
+            project_id: monitor.project_id,
+            previous_generation: loaded.generation,
+            memory: &next.memory,
             check,
             now,
-            &next.notices,
-            &alerts,
-        )
+            notices: &next.notices,
+            alerts: &alerts,
+        })
         .await?;
     Ok(outcome)
 }

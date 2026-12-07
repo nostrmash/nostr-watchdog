@@ -88,7 +88,7 @@ Every monitor stays off until its `ENABLE_*` flag is `true` and its URL or key i
 
 The Worker crate is excluded from host tests because its fetch handler is `wasm32` only:
 
-`cargo check -p watchdog-worker --target wasm32-unknown-unknown`
+`cargo clippy -p watchdog-worker --target wasm32-unknown-unknown -- -D warnings`
 
 The MDK helper and the compile probe are outside the workspace. The helper needs `ODIN` pointing at `dev-2026-10`:
 

@@ -142,18 +142,37 @@ fn accepted(row: &Value, destination: Destination) -> bool {
             || (row["message"] == "relay_accepted" && row["push"] == "relay_accepted"))
 }
 
-fn classify_channel(
-    subject: &Subject,
-    authority: &Value,
+/// What the outbox and the Marmot authority show for one channel.
+#[derive(Clone, Copy)]
+struct ChannelEvidence {
     last_sync: Option<i64>,
     sync_max_age: i64,
     now: i64,
+    /// Consecutive unsuccessful operations, newest first.
     failures: usize,
     threshold: usize,
+    /// When the last delivery was confirmed.
     confirmed: Option<i64>,
+    /// Age of the oldest pending operation.
     oldest_pending: Option<i64>,
     pending_after: i64,
+}
+
+fn classify_channel(
+    subject: &Subject,
+    authority: &Value,
+    evidence: &ChannelEvidence,
 ) -> Observation {
+    let ChannelEvidence {
+        last_sync,
+        sync_max_age,
+        now,
+        failures,
+        threshold,
+        confirmed,
+        oldest_pending,
+        pending_after,
+    } = *evidence;
     if !subject.enabled {
         return observed(Health::Disabled, "route_disabled");
     }
@@ -315,14 +334,16 @@ pub(crate) async fn sample(
         let reading = classify_channel(
             subject,
             authority,
-            last_sync,
-            settings.sync_interval_seconds * 3_000,
-            now,
-            failures,
-            threshold as usize,
-            confirmed,
-            oldest_pending,
-            pending_after,
+            &ChannelEvidence {
+                last_sync,
+                sync_max_age: settings.sync_interval_seconds * 3_000,
+                now,
+                failures,
+                threshold: threshold as usize,
+                confirmed,
+                oldest_pending,
+                pending_after,
+            },
         );
         channels.insert(
             key.to_owned(),
@@ -403,19 +424,19 @@ pub(crate) async fn sample(
                     display(excluded.unwrap())
                 };
                 let id = format!("alt_{}", uuid::Uuid::new_v4());
-                let text = transport_notice(
+                let text = transport_notice(&TransportNotice {
                     notice,
-                    key == "capacity",
+                    capacity_subject: key == "capacity",
                     label,
                     subject,
-                    project.display_name,
+                    project: project.display_name,
                     now,
-                    &id,
-                    display(destination),
+                    alert_id: &id,
+                    via: display(destination),
                     reading,
-                    &capacity,
-                    &episode,
-                );
+                    capacity: &capacity,
+                    episode: &episode,
+                });
                 notices.push(json!({
                     "id": id,
                     "monitorId": monitor, "projectId": project.id,
@@ -447,19 +468,38 @@ pub(crate) async fn sample(
         .await
 }
 
-fn transport_notice(
+/// One transport-health notification before it is rendered.
+#[derive(Clone, Copy)]
+struct TransportNotice<'a> {
     notice: Notice,
+    /// The subject is the project's paging capacity, not one transport.
     capacity_subject: bool,
-    label: &str,
-    subject: &str,
-    project: &str,
+    label: &'a str,
+    subject: &'a str,
+    project: &'a str,
     now: i64,
-    alert_id: &str,
-    via: &str,
-    reading: &Value,
-    capacity: &Value,
-    episode: &Episode,
-) -> String {
+    alert_id: &'a str,
+    /// The transport that carries this notification.
+    via: &'a str,
+    reading: &'a Value,
+    capacity: &'a Value,
+    episode: &'a Episode,
+}
+
+fn transport_notice(message: &TransportNotice<'_>) -> String {
+    let TransportNotice {
+        notice,
+        capacity_subject,
+        label,
+        subject,
+        project,
+        now,
+        alert_id,
+        via,
+        reading,
+        capacity,
+        episode,
+    } = *message;
     let sent_via = format!("Sent via {via}.");
     let (reason, facts, action) = if notice == Notice::Recovered {
         let mut facts = vec![match episode.healthy_samples {

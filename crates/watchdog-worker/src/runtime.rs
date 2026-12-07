@@ -15,14 +15,14 @@ use watchdog_core::settings::{
 };
 use watchdog_engine::{
     deliver_nip17, dispatch_transport, handle, run_check_cycle, run_update_cycle, ApiRequest,
-    ApiResponse, DeliveryOutcome, HttpClient, InboxFrames, Notifier, ProbeRequest, ProbeResponse,
-    RelayIo,
+    ApiResponse, DeliveryOutcome, Dispatch, DispatchKind, Engine, HttpClient, InboxFrames,
+    Notifier, ProbeRequest, ProbeResponse, RelayIo,
 };
 use watchdog_notify::{
     auth_event_id, auth_frame, parse_relay_frame, AuthPolicy, AuthSession, RelayControl,
     SessionStep, MARMOT_ENGINE_STATUS,
 };
-use watchdog_store::{OperationalStore, OutboxRow};
+use watchdog_store::{CheckCommit, OperationalStore, OutboxRow};
 use worker::{
     console_log, AbortController, D1Database, Delay, Env, Fetch, Headers, Method, ObjectNamespace,
     Request, RequestInit, RequestRedirect, Response, Result, ScheduledEvent, WebSocket,
@@ -118,16 +118,18 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     }
     if req.method() == Method::Get && path == "/readyz" {
         let mut response = handle(
-            &store,
-            &settings,
-            &get,
-            &notifier,
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &get,
+                notifier: &notifier,
+                clock: &SystemClock,
+            },
             ApiRequest::Ready {
                 marmot_supported,
                 startup_grace: false,
             },
             now_ms(),
-            &SystemClock,
         )
         .await;
         let observations = futures_util::future::join_all(
@@ -182,13 +184,15 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         }
     }
     let mut response = handle(
-        &store,
-        &settings,
-        &get,
-        &notifier,
+        &Engine {
+            store: &store,
+            settings: &settings,
+            get: &get,
+            notifier: &notifier,
+            clock: &SystemClock,
+        },
         request.clone(),
         now_ms(),
-        &SystemClock,
     )
     .await;
     match request {
@@ -527,13 +531,15 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     if hourly {
         let deadline = started + 15_000;
         if let Err(error) = run_update_cycle(
-            &store,
-            &settings,
-            &get,
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &get,
+                notifier: &notifier,
+                clock: &SystemClock,
+            },
             &http,
-            &notifier,
             started,
-            &SystemClock,
             deadline,
         )
         .await
@@ -598,18 +604,14 @@ async fn run_operational_cycle(
     };
     let health_deadline = started + health_budget_ms;
     notifier.deadline_ms.set(health_deadline);
-    if let Err(error) = run_check_cycle(
+    let engine = Engine {
         store,
         settings,
         get,
-        &http,
         notifier,
-        started,
-        &SystemClock,
-        health_deadline,
-    )
-    .await
-    {
+        clock: &SystemClock,
+    };
+    if let Err(error) = run_check_cycle(&engine, &http, started, health_deadline).await {
         console_log!("monitoring cycle failed: {error}");
     }
     let message_deadline = health_deadline + 5_000;
@@ -623,17 +625,15 @@ async fn run_operational_cycle(
             break;
         }
         if let Err(error) = dispatch_transport(
-            store,
-            settings,
-            get,
-            notifier,
-            &SystemClock,
-            destination,
-            critical,
-            other,
-            message_deadline,
-            "delivery",
-            "worker",
+            &engine,
+            &Dispatch {
+                destination,
+                max_critical: critical,
+                max_other: other,
+                deadline_ms: message_deadline,
+                kind: DispatchKind::Delivery,
+                runtime_id: "worker",
+            },
         )
         .await
         {
@@ -643,17 +643,15 @@ async fn run_operational_cycle(
     let push_deadline = message_deadline + 3_000;
     notifier.deadline_ms.set(push_deadline);
     if let Err(error) = dispatch_transport(
-        store,
-        settings,
-        get,
-        notifier,
-        &SystemClock,
-        Destination::Telegram,
-        1,
-        0,
-        push_deadline,
-        "delivery",
-        "worker",
+        &engine,
+        &Dispatch {
+            destination: Destination::Telegram,
+            max_critical: 1,
+            max_other: 0,
+            deadline_ms: push_deadline,
+            kind: DispatchKind::Delivery,
+            runtime_id: "worker",
+        },
     )
     .await
     {
@@ -661,17 +659,15 @@ async fn run_operational_cycle(
     }
     if push_deadline.saturating_sub(now_ms()) >= 1_500 {
         if let Err(error) = dispatch_transport(
-            store,
-            settings,
-            get,
-            notifier,
-            &SystemClock,
-            Destination::Marmot,
-            1,
-            0,
-            push_deadline,
-            "push",
-            "worker",
+            &engine,
+            &Dispatch {
+                destination: Destination::Marmot,
+                max_critical: 1,
+                max_other: 0,
+                deadline_ms: push_deadline,
+                kind: DispatchKind::Push,
+                runtime_id: "worker",
+            },
         )
         .await
         {
@@ -774,7 +770,7 @@ struct WorkerHttp;
 impl HttpClient for WorkerHttp {
     async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
         bounded_http(
-            &request.method,
+            request.method,
             &request.url,
             &request.headers,
             None,
@@ -1573,9 +1569,8 @@ async fn bounded_http(
     {
         Either::Left((Ok(response), _)) => response,
         Either::Left((Err(_), _)) => return Err("probe_failed".to_string()),
-        Either::Right((_, fetch)) => {
+        Either::Right(_) => {
             controller.abort();
-            drop(fetch);
             return Err("probe_timeout".to_string());
         }
     };
@@ -1894,29 +1889,29 @@ async fn runtime_fence(store: &D1Store<'_>, now: i64) -> Result<Response> {
         None,
     );
     let first = store
-        .commit_check(
-            "sfs-web",
-            "smartflowsocial",
-            loaded.generation,
-            &loaded.memory,
-            &check,
+        .commit_check(&CheckCommit {
+            monitor_id: "sfs-web",
+            project_id: "smartflowsocial",
+            previous_generation: loaded.generation,
+            memory: &loaded.memory,
+            check: &check,
             now,
-            &[],
-            &[],
-        )
+            notices: &[],
+            alerts: &[],
+        })
         .await
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let second = store
-        .commit_check(
-            "sfs-web",
-            "smartflowsocial",
-            loaded.generation,
-            &loaded.memory,
-            &check,
+        .commit_check(&CheckCommit {
+            monitor_id: "sfs-web",
+            project_id: "smartflowsocial",
+            previous_generation: loaded.generation,
+            memory: &loaded.memory,
+            check: &check,
             now,
-            &[],
-            &[],
-        )
+            notices: &[],
+            alerts: &[],
+        })
         .await
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let mut body = completion;

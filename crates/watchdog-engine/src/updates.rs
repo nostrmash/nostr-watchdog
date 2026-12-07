@@ -15,7 +15,7 @@ use watchdog_core::domain::{
 };
 use watchdog_core::format::{
     format_compact_notice, format_integrity_message, format_security_message,
-    format_version_message, security_label,
+    format_version_message, security_label, SecurityMessage,
 };
 use watchdog_core::security_feed::{
     assess_security, official_github_url, AdvisoryRef, SecurityStatus,
@@ -23,9 +23,9 @@ use watchdog_core::security_feed::{
 use watchdog_core::semver::{latest_stable, update_available, ReleaseRef};
 use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::status::VendorView;
-use watchdog_store::{OperationalStore, UpstreamRow, VersionRow};
+use watchdog_store::{OperationalStore, UpstreamRow, VendorCommit, VersionRow};
 
-use crate::cycle::Notifier;
+use crate::cycle::{Engine, Notifier};
 use crate::probes::{HttpClient, ProbeRequest, ProbeResponse};
 
 struct Feed<T> {
@@ -34,16 +34,26 @@ struct Feed<T> {
     error_code: Option<&'static str>,
 }
 
-pub async fn run_update_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
+pub async fn run_update_cycle<S, H, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
     http: &H,
-    _notifier: &N,
     now: i64,
-    clock: &C,
     deadline_ms: i64,
-) -> Result<(), watchdog_store::StoreError> {
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    H: HttpClient,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let Engine {
+        store,
+        settings,
+        get,
+        clock,
+        ..
+    } = *engine;
     if !settings.enabled {
         return Ok(());
     }
@@ -197,15 +207,18 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
 ) -> Result<Outcome, watchdog_store::StoreError> {
     let (owner, repo) = vendor.github();
     let installed = store.installed_version(monitor.id).await?;
+    let token = get("GITHUB_TOKEN");
     let releases = load_feed(
         store,
         http,
         settings,
-        &format!("releases:{}", vendor.as_str()),
-        owner,
-        repo,
-        "releases?per_page=20",
-        &get("GITHUB_TOKEN"),
+        &FeedSource {
+            key: &format!("releases:{}", vendor.as_str()),
+            owner,
+            repo,
+            query: "releases?per_page=20",
+            token: &token,
+        },
         now,
         parse_releases,
     )
@@ -214,11 +227,13 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
         store,
         http,
         settings,
-        &format!("advisories:{}", vendor.as_str()),
-        owner,
-        repo,
-        "security-advisories?per_page=30&state=published",
-        &get("GITHUB_TOKEN"),
+        &FeedSource {
+            key: &format!("advisories:{}", vendor.as_str()),
+            owner,
+            repo,
+            query: "security-advisories?per_page=30&state=published",
+            token: &token,
+        },
         now,
         parse_advisories,
     )
@@ -321,17 +336,20 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
             == Some(fingerprint.as_str())
         && settings.reminder_seconds > 0
         && reminded.is_some_and(|at| now - at >= settings.reminder_seconds * 1000);
+    let finding = SecurityFinding {
+        status,
+        fingerprint: &fingerprint,
+        installed: installed.as_deref(),
+        summary: &summary,
+        url: advisory_url.as_deref(),
+    };
     if initial {
         reminded = Some(now);
         alerts.extend(security_alerts(
             settings,
             get,
             monitor,
-            status,
-            &fingerprint,
-            installed.as_deref(),
-            &summary,
-            advisory_url.as_deref(),
+            &finding,
             now,
             "",
             AlertClass::Security,
@@ -342,11 +360,7 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
             settings,
             get,
             monitor,
-            status,
-            &fingerprint,
-            installed.as_deref(),
-            &summary,
-            advisory_url.as_deref(),
+            &finding,
             now,
             &format!("remind:{now}:"),
             AlertClass::Reminder,
@@ -460,12 +474,12 @@ async fn record_vendor<S: OperationalStore>(
     }
     let vendor_generation = previous.as_ref().map(|row| row.generation).unwrap_or(0);
     let committed = store
-        .commit_vendor_cycle(
-            &outcome.monitor_id,
-            outcome.version.as_ref().map(|_| outcome.version_generation),
-            outcome.version.as_ref(),
+        .commit_vendor_cycle(&VendorCommit {
+            monitor_id: &outcome.monitor_id,
+            version_generation: outcome.version.as_ref().map(|_| outcome.version_generation),
+            version: outcome.version.as_ref(),
             vendor_generation,
-            &VendorView {
+            vendor: &VendorView {
                 monitor_id: outcome.monitor_id.clone(),
                 vendor: outcome.vendor.clone(),
                 attempted_at: Some(outcome.checked_at),
@@ -486,9 +500,9 @@ async fn record_vendor<S: OperationalStore>(
                 advisories_failures,
                 generation: vendor_generation,
             },
-            &alerts,
-            outcome.checked_at,
-        )
+            alerts: &alerts,
+            now: outcome.checked_at,
+        })
         .await?;
     Ok(committed.committed)
 }
@@ -579,21 +593,47 @@ fn vendor_error<T, U>(
     None
 }
 
+/// One GitHub list endpoint and the cache key its result is stored under.
+#[derive(Clone, Copy)]
+struct FeedSource<'a> {
+    key: &'a str,
+    owner: &'a str,
+    repo: &'a str,
+    /// Path and query after `/repos/<owner>/<repo>/`.
+    query: &'a str,
+    /// Optional GitHub token. Empty sends the request without one.
+    token: &'a str,
+}
+
+/// What the version check concluded for one monitor.
+#[derive(Clone, Copy)]
+struct SecurityFinding<'a> {
+    status: SecurityStatus,
+    /// Identifies the advisory set, so one finding alerts once.
+    fingerprint: &'a str,
+    installed: Option<&'a str>,
+    summary: &'a str,
+    url: Option<&'a str>,
+}
+
 async fn load_feed<T, S: OperationalStore, H: HttpClient>(
     store: &S,
     http: &H,
     settings: &Settings,
-    key: &str,
-    owner: &str,
-    repo: &str,
-    query: &str,
-    token: &str,
+    source: &FeedSource<'_>,
     now: i64,
     parse: fn(&Value) -> Option<T>,
 ) -> Result<Feed<T>, watchdog_store::StoreError>
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
+    let FeedSource {
+        key,
+        owner,
+        repo,
+        query,
+        token,
+    } = *source;
     let cache = store.read_upstream(key).await?;
     if cache
         .as_ref()
@@ -966,15 +1006,18 @@ fn security_alerts(
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     monitor: &MonitorDefinition,
-    status: SecurityStatus,
-    fingerprint: &str,
-    installed: Option<&str>,
-    summary: &str,
-    url: Option<&str>,
+    finding: &SecurityFinding<'_>,
     now: i64,
     suffix: &str,
     class: AlertClass,
 ) -> Vec<AlertDraft> {
+    let SecurityFinding {
+        status,
+        fingerprint,
+        installed,
+        summary,
+        url,
+    } = *finding;
     let project = project_by_id(monitor.project_id)
         .map(|item| item.display_name)
         .unwrap_or(monitor.project_id);
@@ -992,17 +1035,17 @@ fn security_alerts(
         let text = if destination == Destination::Telegram {
             format_compact_notice(label, monitor.display_name, project, &id)
         } else {
-            format_security_message(
-                project,
-                monitor.display_name,
+            format_security_message(&SecurityMessage {
+                project_name: project,
+                display_name: monitor.display_name,
                 status,
                 installed,
                 summary,
                 url,
-                now,
+                occurred_at: now,
                 reminder,
-                &id,
-            )
+                alert_id: &id,
+            })
         };
         drafts.push(AlertDraft {
             id,
@@ -1040,7 +1083,7 @@ mod tests {
     use std::collections::HashMap;
 
     use watchdog_core::settings::load_settings;
-    use watchdog_store::{OutboxRow, SqliteStore};
+    use watchdog_store::{CheckCommit, OutboxRow, SqliteStore};
 
     use super::*;
     use crate::cycle::DeliveryOutcome;
@@ -1141,19 +1184,19 @@ mod tests {
             Some("1.2.0".into()),
         );
         store
-            .commit_check(
-                monitor.id,
-                monitor.project_id,
-                0,
-                &MonitorMemory {
+            .commit_check(&CheckCommit {
+                monitor_id: monitor.id,
+                project_id: monitor.project_id,
+                previous_generation: 0,
+                memory: &MonitorMemory {
                     observed_version: installed.observed_version.clone(),
                     ..MonitorMemory::empty()
                 },
-                &installed,
-                1,
-                &[],
-                &[],
-            )
+                check: &installed,
+                now: 1,
+                notices: &[],
+                alerts: &[],
+            })
             .unwrap();
         let get = |key: &str| {
             if key == "CRITICAL_REMINDER_SECONDS" {
@@ -1269,13 +1312,15 @@ mod tests {
         ] {
             let clock = watchdog_core::clock::ManualClock::new(clock_at);
             run_update_cycle(
-                &store,
-                &settings,
-                &get,
+                &Engine {
+                    store: &store,
+                    settings: &settings,
+                    get: &get,
+                    notifier: &Silent,
+                    clock: &clock,
+                },
                 &TimedFeeds(&clock),
-                &Silent,
                 start,
-                &clock,
                 clock_at + budget,
             )
             .await
@@ -1315,13 +1360,15 @@ mod tests {
         };
         let settings = load_settings(get);
         run_update_cycle(
-            &store,
-            &settings,
-            &get,
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &get,
+                notifier: &Silent,
+                clock: &watchdog_core::clock::ManualClock::new(1_000),
+            },
             &Scripted,
-            &Silent,
             1_000,
-            &watchdog_core::clock::ManualClock::new(1_000),
             1_000 + 600_000,
         )
         .await

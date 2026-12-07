@@ -8,16 +8,17 @@
 use serde_json::Value;
 use wasm_bindgen::JsValue;
 use watchdog_core::domain::{
-    AlertDraft, CheckResult, DeliveryState, Destination, IncidentKind, MonitorMemory,
-    MonitorStatus, Notice, NoticeEvent, OpenIncident, Severity,
+    AlertDraft, DeliveryState, Destination, IncidentKind, MonitorMemory, MonitorStatus,
+    NoticeEvent, OpenIncident, Severity,
 };
 use watchdog_core::status::{
     ErrorCount, HeartbeatView, OutboxCount, RunView, StateView, StatusSnapshot, VendorView,
 };
 use watchdog_store::incident_sql;
 use watchdog_store::{
-    CommitOutcome, FailedAlert, HeartbeatStored, LoadedMemory, MarmotProjectRow, OperationalStore,
-    OutboxRow, StoreError, UpstreamRow, VersionRow,
+    CheckCommit, CommitOutcome, Completion, DeliveryFinish, FailedAlert, HeartbeatReport,
+    HeartbeatStored, LoadedMemory, MarmotProjectRow, OperationalStore, OutboxClaim, OutboxRow,
+    StoreError, TransportReport, UpstreamRow, VendorCommit, VersionRow,
 };
 use worker::{D1Database, D1PreparedStatement};
 
@@ -337,17 +338,17 @@ impl OperationalStore for D1Store<'_> {
         })
     }
 
-    async fn commit_check(
-        &self,
-        monitor_id: &str,
-        project_id: &str,
-        previous_generation: i64,
-        memory: &MonitorMemory,
-        check: &CheckResult,
-        now: i64,
-        notices: &[Notice],
-        alerts: &[AlertDraft],
-    ) -> Result<CommitOutcome, StoreError> {
+    async fn commit_check(&self, commit: &CheckCommit<'_>) -> Result<CommitOutcome, StoreError> {
+        let CheckCommit {
+            monitor_id,
+            project_id,
+            previous_generation,
+            memory,
+            check,
+            now,
+            notices,
+            alerts,
+        } = *commit;
         let next_generation = previous_generation + 1;
         let commit_token = uuid::Uuid::new_v4().to_string();
         let success_at = (check.status == MonitorStatus::Healthy).then_some(now);
@@ -643,16 +644,19 @@ impl OperationalStore for D1Store<'_> {
 
     async fn store_heartbeat(
         &self,
-        monitor_id: &str,
-        project_id: &str,
-        now: i64,
-        reported_at: i64,
-        nonce: &str,
-        nonce_expires_at: i64,
-        progress: Option<&str>,
-        idle: bool,
-        loop_at: Option<i64>,
+        report: &HeartbeatReport<'_>,
     ) -> Result<watchdog_store::HeartbeatWrite, StoreError> {
+        let HeartbeatReport {
+            monitor_id,
+            project_id,
+            now,
+            reported_at,
+            nonce,
+            nonce_expires_at,
+            progress,
+            idle,
+            loop_at,
+        } = *report;
         let statements = vec![
             self.prepare(
                 "DELETE FROM heartbeat_nonces WHERE expires_at < ?1",
@@ -783,16 +787,16 @@ impl OperationalStore for D1Store<'_> {
             .unwrap_or(0))
     }
 
-    async fn claim_outbox(
-        &self,
-        now: i64,
-        claim_until: i64,
-        destination: Option<&str>,
-        limit: i64,
-        kind: &str,
-        oldest: i64,
-        runtime_id: &str,
-    ) -> Result<Vec<OutboxRow>, StoreError> {
+    async fn claim_outbox(&self, claim: &OutboxClaim<'_>) -> Result<Vec<OutboxRow>, StoreError> {
+        let OutboxClaim {
+            now,
+            claim_until,
+            destination,
+            limit,
+            kind,
+            oldest,
+            runtime_id,
+        } = *claim;
         let ids = self
             .all(
                 "SELECT id FROM alert_outbox
@@ -819,8 +823,8 @@ impl OperationalStore for D1Store<'_> {
                  LIMIT ?5",
                 &[
                     number(now),
-                    optional_text(destination),
-                    text(kind),
+                    optional_text(destination.map(Destination::as_str)),
+                    text(kind.as_str()),
                     number(oldest),
                     number(limit),
                 ],
@@ -928,22 +932,25 @@ impl OperationalStore for D1Store<'_> {
             .and_then(|row| row["envelope_json"].as_str().map(str::to_string)))
     }
 
-    async fn finish_delivery(
-        &self,
-        id: &str,
-        token: &str,
-        state: DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        now: i64,
-    ) -> Result<bool, StoreError> {
+    async fn finish_delivery(&self, finish: &DeliveryFinish<'_>) -> Result<bool, StoreError> {
+        let DeliveryFinish {
+            id,
+            token,
+            state,
+            attempt_count,
+            next_attempt_at,
+            now,
+            report:
+                TransportReport {
+                    error,
+                    accepted_relays,
+                    failed_relays,
+                    message_phase,
+                    push_phase,
+                    message_event_id,
+                    push_envelope,
+                },
+        } = *finish;
         Ok(self
             .run(
                 "UPDATE alert_outbox SET state = ?1, attempt_count = ?2, next_attempt_at = ?3, last_error = ?4,
@@ -1449,24 +1456,33 @@ impl OperationalStore for D1Store<'_> {
 
     async fn finish_with_fallback(
         &self,
-        id: &str,
-        token: &str,
-        state: DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        logical_id: Option<&str>,
-        fallback: Option<&AlertDraft>,
-        counters: &watchdog_core::delivery::AuthoritativeCounters,
-        projection: Option<&str>,
-        now: i64,
+        finish: &DeliveryFinish<'_>,
+        completion: &Completion<'_>,
     ) -> Result<bool, StoreError> {
+        let DeliveryFinish {
+            id,
+            token,
+            state,
+            attempt_count,
+            next_attempt_at,
+            now,
+            report:
+                TransportReport {
+                    error,
+                    accepted_relays,
+                    failed_relays,
+                    message_phase,
+                    push_phase,
+                    message_event_id,
+                    push_envelope,
+                },
+        } = *finish;
+        let Completion {
+            logical_id,
+            fallback,
+            counters,
+            projection,
+        } = *completion;
         let completion = uuid::Uuid::new_v4().to_string();
         let require_fallback = i64::from(fallback.is_some());
         let fallback_logical = fallback
@@ -1660,14 +1676,17 @@ impl OperationalStore for D1Store<'_> {
 
     async fn commit_vendor_cycle(
         &self,
-        monitor_id: &str,
-        version_generation: Option<i64>,
-        version: Option<&VersionRow>,
-        vendor_generation: i64,
-        vendor: &VendorView,
-        alerts: &[AlertDraft],
-        now: i64,
+        commit: &VendorCommit<'_>,
     ) -> Result<CommitOutcome, StoreError> {
+        let VendorCommit {
+            monitor_id,
+            version_generation,
+            version,
+            vendor_generation,
+            vendor,
+            alerts,
+            now,
+        } = *commit;
         let token = uuid::Uuid::new_v4().to_string();
         let mut statements = Vec::new();
         let version_next = version_generation.map(|generation| generation + 1);
@@ -2192,44 +2211,50 @@ pub async fn probe_completion_fence(store: &D1Store<'_>, now: i64) -> Result<Val
     let unknown = watchdog_core::delivery::AuthoritativeCounters::unknown();
     let winner = OperationalStore::finish_with_fallback(
         store,
-        "alt_fence_src",
-        "fence-winner",
-        DeliveryState::Failed,
-        1,
-        now,
-        Some("rejected"),
-        None,
-        None,
-        Some("rejected"),
-        Some("unobservable"),
-        None,
-        None,
-        Some("fence:src"),
-        Some(&winner_fallback),
-        &unknown,
-        None,
-        now,
+        &DeliveryFinish {
+            id: "alt_fence_src",
+            token: "fence-winner",
+            state: DeliveryState::Failed,
+            attempt_count: 1,
+            next_attempt_at: now,
+            now,
+            report: TransportReport {
+                error: Some("rejected"),
+                message_phase: Some("rejected"),
+                push_phase: Some("unobservable"),
+                ..TransportReport::default()
+            },
+        },
+        &Completion {
+            logical_id: Some("fence:src"),
+            fallback: Some(&winner_fallback),
+            counters: &unknown,
+            projection: None,
+        },
     )
     .await?;
     let loser = OperationalStore::finish_with_fallback(
         store,
-        "alt_fence_src",
-        "fence-loser",
-        DeliveryState::Failed,
-        1,
-        now,
-        Some("rejected"),
-        None,
-        None,
-        Some("rejected"),
-        Some("unobservable"),
-        None,
-        None,
-        Some("fence:src"),
-        Some(&loser_fallback),
-        &unknown,
-        None,
-        now,
+        &DeliveryFinish {
+            id: "alt_fence_src",
+            token: "fence-loser",
+            state: DeliveryState::Failed,
+            attempt_count: 1,
+            next_attempt_at: now,
+            now,
+            report: TransportReport {
+                error: Some("rejected"),
+                message_phase: Some("rejected"),
+                push_phase: Some("unobservable"),
+                ..TransportReport::default()
+            },
+        },
+        &Completion {
+            logical_id: Some("fence:src"),
+            fallback: Some(&loser_fallback),
+            counters: &unknown,
+            projection: None,
+        },
     )
     .await?;
     let telegram = store
@@ -2261,23 +2286,25 @@ pub async fn probe_completion_fence(store: &D1Store<'_>, now: i64) -> Result<Val
         .await?;
     let rolled_back = !OperationalStore::finish_with_fallback(
         store,
-        "alt_fence_block",
-        "fence-block",
-        DeliveryState::Failed,
-        1,
-        now,
-        Some("rejected"),
-        None,
-        None,
-        Some("rejected"),
-        None,
-        None,
-        None,
-        Some("fence:block"),
-        Some(&blocked_fallback),
-        &unknown,
-        None,
-        now,
+        &DeliveryFinish {
+            id: "alt_fence_block",
+            token: "fence-block",
+            state: DeliveryState::Failed,
+            attempt_count: 1,
+            next_attempt_at: now,
+            now,
+            report: TransportReport {
+                error: Some("rejected"),
+                message_phase: Some("rejected"),
+                ..TransportReport::default()
+            },
+        },
+        &Completion {
+            logical_id: Some("fence:block"),
+            fallback: Some(&blocked_fallback),
+            counters: &unknown,
+            projection: None,
+        },
     )
     .await?;
     let preserved = store
@@ -2312,28 +2339,29 @@ pub async fn probe_completion_fence(store: &D1Store<'_>, now: i64) -> Result<Val
          BEGIN SELECT RAISE(ABORT, 'fixture completion constraint'); END",
         &[],
     ).await?;
-    let complete_retry = || {
-        OperationalStore::finish_with_fallback(
-            store,
-            "alt_fence_retry",
-            "fence-retry",
-            DeliveryState::Retrying,
-            0,
-            now + 15_000,
-            Some("marmot_timeout"),
-            None,
-            None,
-            Some("accepted_pending"),
-            Some("unobservable"),
-            Some("accepted-event"),
-            None,
-            Some("fence:retry"),
-            Some(&retry_fallback),
-            &unknown,
-            None,
-            now,
-        )
+    let retry_finish = DeliveryFinish {
+        id: "alt_fence_retry",
+        token: "fence-retry",
+        state: DeliveryState::Retrying,
+        attempt_count: 0,
+        next_attempt_at: now + 15_000,
+        now,
+        report: TransportReport {
+            error: Some("marmot_timeout"),
+            message_phase: Some("accepted_pending"),
+            push_phase: Some("unobservable"),
+            message_event_id: Some("accepted-event"),
+            ..TransportReport::default()
+        },
     };
+    let retry_completion = Completion {
+        logical_id: Some("fence:retry"),
+        fallback: Some(&retry_fallback),
+        counters: &unknown,
+        projection: None,
+    };
+    let complete_retry =
+        || OperationalStore::finish_with_fallback(store, &retry_finish, &retry_completion);
     let update_interrupted = complete_retry().await;
     store
         .run("DROP TRIGGER fixture_abort_completion", &[])

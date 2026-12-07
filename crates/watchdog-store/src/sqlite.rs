@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use watchdog_core::domain::{
-    AlertClass, AlertDraft, CheckResult, DeliveryState, Destination, IncidentKind, MonitorMemory,
-    MonitorStatus, Notice, NoticeEvent, OpenIncident, Severity,
+    AlertClass, AlertDraft, DeliveryState, Destination, IncidentKind, MonitorMemory, MonitorStatus,
+    NoticeEvent, OpenIncident, Severity,
 };
 use watchdog_core::status::{
     ErrorCount, HeartbeatView, OutboxCount, RunView, StateView, StatusSnapshot, VendorView,
@@ -19,6 +19,10 @@ use crate::model::{
     ClaimOwnership, CommitOutcome, FailedAlert, HeartbeatStored, HeartbeatWrite, LoadedMemory,
     MarmotProjectRow, OnboardReceipt, OutboxLabels, OutboxRow, RetryMode, StoreError, UpstreamRow,
     VersionRow,
+};
+use crate::request::{
+    CheckCommit, Completion, DeliveryFinish, HeartbeatReport, OutboxClaim, TransportReport,
+    VendorCommit,
 };
 use crate::{incident_sql, OperationalStore};
 
@@ -233,17 +237,17 @@ impl SqliteStore {
         Ok(LoadedMemory { memory, generation })
     }
 
-    pub fn commit_check(
-        &self,
-        monitor_id: &str,
-        project_id: &str,
-        previous_generation: i64,
-        memory: &MonitorMemory,
-        check: &CheckResult,
-        now: i64,
-        notices: &[Notice],
-        alerts: &[AlertDraft],
-    ) -> Result<CommitOutcome, StoreError> {
+    pub fn commit_check(&self, commit: &CheckCommit<'_>) -> Result<CommitOutcome, StoreError> {
+        let CheckCommit {
+            monitor_id,
+            project_id,
+            previous_generation,
+            memory,
+            check,
+            now,
+            notices,
+            alerts,
+        } = *commit;
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
         let next_generation = previous_generation + 1;
@@ -516,16 +520,19 @@ impl SqliteStore {
 
     pub fn store_heartbeat(
         &self,
-        monitor_id: &str,
-        project_id: &str,
-        now: i64,
-        reported_at: i64,
-        nonce: &str,
-        nonce_expires_at: i64,
-        progress: Option<&str>,
-        idle: bool,
-        loop_at: Option<i64>,
+        report: &HeartbeatReport<'_>,
     ) -> Result<HeartbeatWrite, StoreError> {
+        let HeartbeatReport {
+            monitor_id,
+            project_id,
+            now,
+            reported_at,
+            nonce,
+            nonce_expires_at,
+            progress,
+            idle,
+            loop_at,
+        } = *report;
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
         tx.execute(
@@ -650,16 +657,16 @@ impl SqliteStore {
         Ok(count)
     }
 
-    pub fn claim_outbox(
-        &self,
-        now: i64,
-        claim_until: i64,
-        destination: Option<&str>,
-        limit: i64,
-        kind: &str,
-        oldest: i64,
-        runtime_id: &str,
-    ) -> Result<Vec<OutboxRow>, StoreError> {
+    pub fn claim_outbox(&self, claim: &OutboxClaim<'_>) -> Result<Vec<OutboxRow>, StoreError> {
+        let OutboxClaim {
+            now,
+            claim_until,
+            destination,
+            limit,
+            kind,
+            oldest,
+            runtime_id,
+        } = *claim;
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id FROM alert_outbox
@@ -686,9 +693,16 @@ impl SqliteStore {
              LIMIT ?5",
         )?;
         let ids: Vec<String> = stmt
-            .query_map(params![now, destination, kind, oldest, limit], |row| {
-                row.get(0)
-            })?
+            .query_map(
+                params![
+                    now,
+                    destination.map(Destination::as_str),
+                    kind.as_str(),
+                    oldest,
+                    limit
+                ],
+                |row| row.get(0),
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         let mut claimed = Vec::new();
@@ -805,22 +819,25 @@ impl SqliteStore {
             .map_err(StoreError::from)
     }
 
-    pub fn finish_delivery(
-        &self,
-        id: &str,
-        token: &str,
-        state: DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        now: i64,
-    ) -> Result<bool, StoreError> {
+    pub fn finish_delivery(&self, finish: &DeliveryFinish<'_>) -> Result<bool, StoreError> {
+        let DeliveryFinish {
+            id,
+            token,
+            state,
+            attempt_count,
+            next_attempt_at,
+            now,
+            report:
+                TransportReport {
+                    error,
+                    accepted_relays,
+                    failed_relays,
+                    message_phase,
+                    push_phase,
+                    message_event_id,
+                    push_envelope,
+                },
+        } = *finish;
         let changed = self.lock()?.execute(
             "UPDATE alert_outbox
              SET state = ?1, attempt_count = ?2, next_attempt_at = ?3, last_error = ?4,
@@ -1412,64 +1429,33 @@ impl SqliteStore {
 
     pub fn finish_with_fallback(
         &self,
-        id: &str,
-        token: &str,
-        state: DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        logical_id: Option<&str>,
-        fallback: Option<&AlertDraft>,
-        now: i64,
+        finish: &DeliveryFinish<'_>,
+        completion: &Completion<'_>,
     ) -> Result<bool, StoreError> {
-        self.finish_owned(
+        let DeliveryFinish {
             id,
             token,
             state,
             attempt_count,
             next_attempt_at,
-            error,
-            accepted_relays,
-            failed_relays,
-            message_phase,
-            push_phase,
-            message_event_id,
-            push_envelope,
+            now,
+            report:
+                TransportReport {
+                    error,
+                    accepted_relays,
+                    failed_relays,
+                    message_phase,
+                    push_phase,
+                    message_event_id,
+                    push_envelope,
+                },
+        } = *finish;
+        let Completion {
             logical_id,
             fallback,
-            &watchdog_core::delivery::AuthoritativeCounters::unknown(),
-            None,
-            now,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish_owned(
-        &self,
-        id: &str,
-        token: &str,
-        state: DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        logical_id: Option<&str>,
-        fallback: Option<&AlertDraft>,
-        counters: &watchdog_core::delivery::AuthoritativeCounters,
-        projection: Option<&str>,
-        now: i64,
-    ) -> Result<bool, StoreError> {
+            counters,
+            projection,
+        } = *completion;
         let completion = uuid::Uuid::new_v4().to_string();
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
@@ -1916,14 +1902,17 @@ impl SqliteStore {
 
     pub fn commit_vendor_cycle(
         &self,
-        monitor_id: &str,
-        version_generation: Option<i64>,
-        version: Option<&VersionRow>,
-        vendor_generation: i64,
-        vendor: &VendorView,
-        alerts: &[AlertDraft],
-        now: i64,
+        commit: &VendorCommit<'_>,
     ) -> Result<CommitOutcome, StoreError> {
+        let VendorCommit {
+            monitor_id,
+            version_generation,
+            version,
+            vendor_generation,
+            vendor,
+            alerts,
+            now,
+        } = *commit;
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
         let token = uuid::Uuid::new_v4().to_string();
@@ -2148,28 +2137,8 @@ impl OperationalStore for SqliteStore {
     async fn load_memory(&self, monitor_id: &str) -> Result<LoadedMemory, StoreError> {
         SqliteStore::load_memory(self, monitor_id)
     }
-    async fn commit_check(
-        &self,
-        monitor_id: &str,
-        project_id: &str,
-        previous_generation: i64,
-        memory: &watchdog_core::domain::MonitorMemory,
-        check: &watchdog_core::domain::CheckResult,
-        now: i64,
-        notices: &[watchdog_core::domain::Notice],
-        alerts: &[watchdog_core::domain::AlertDraft],
-    ) -> Result<CommitOutcome, StoreError> {
-        SqliteStore::commit_check(
-            self,
-            monitor_id,
-            project_id,
-            previous_generation,
-            memory,
-            check,
-            now,
-            notices,
-            alerts,
-        )
+    async fn commit_check(&self, commit: &CheckCommit<'_>) -> Result<CommitOutcome, StoreError> {
+        SqliteStore::commit_check(self, commit)
     }
     async fn acquire_lease(
         &self,
@@ -2231,28 +2200,9 @@ impl OperationalStore for SqliteStore {
     }
     async fn store_heartbeat(
         &self,
-        monitor_id: &str,
-        project_id: &str,
-        now: i64,
-        reported_at: i64,
-        nonce: &str,
-        nonce_expires_at: i64,
-        progress: Option<&str>,
-        idle: bool,
-        loop_at: Option<i64>,
+        report: &HeartbeatReport<'_>,
     ) -> Result<HeartbeatWrite, StoreError> {
-        SqliteStore::store_heartbeat(
-            self,
-            monitor_id,
-            project_id,
-            now,
-            reported_at,
-            nonce,
-            nonce_expires_at,
-            progress,
-            idle,
-            loop_at,
-        )
+        SqliteStore::store_heartbeat(self, report)
     }
     async fn insert_alert(
         &self,
@@ -2274,26 +2224,8 @@ impl OperationalStore for SqliteStore {
     async fn count_recent(&self, prefix: &str, since: i64) -> Result<i64, StoreError> {
         SqliteStore::count_recent(self, prefix, since)
     }
-    async fn claim_outbox(
-        &self,
-        now: i64,
-        claim_until: i64,
-        destination: Option<&str>,
-        limit: i64,
-        kind: &str,
-        oldest: i64,
-        runtime_id: &str,
-    ) -> Result<Vec<OutboxRow>, StoreError> {
-        SqliteStore::claim_outbox(
-            self,
-            now,
-            claim_until,
-            destination,
-            limit,
-            kind,
-            oldest,
-            runtime_id,
-        )
+    async fn claim_outbox(&self, claim: &OutboxClaim<'_>) -> Result<Vec<OutboxRow>, StoreError> {
+        SqliteStore::claim_outbox(self, claim)
     }
     async fn claim_ownership(
         &self,
@@ -2327,79 +2259,15 @@ impl OperationalStore for SqliteStore {
     async fn read_envelope(&self, id: &str) -> Result<Option<String>, StoreError> {
         SqliteStore::read_envelope(self, id)
     }
-    async fn finish_delivery(
-        &self,
-        id: &str,
-        token: &str,
-        state: watchdog_core::domain::DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        now: i64,
-    ) -> Result<bool, StoreError> {
-        SqliteStore::finish_delivery(
-            self,
-            id,
-            token,
-            state,
-            attempt_count,
-            next_attempt_at,
-            error,
-            accepted_relays,
-            failed_relays,
-            message_phase,
-            push_phase,
-            message_event_id,
-            push_envelope,
-            now,
-        )
+    async fn finish_delivery(&self, finish: &DeliveryFinish<'_>) -> Result<bool, StoreError> {
+        SqliteStore::finish_delivery(self, finish)
     }
     async fn finish_with_fallback(
         &self,
-        id: &str,
-        token: &str,
-        state: watchdog_core::domain::DeliveryState,
-        attempt_count: i64,
-        next_attempt_at: i64,
-        error: Option<&str>,
-        accepted_relays: Option<&str>,
-        failed_relays: Option<&str>,
-        message_phase: Option<&str>,
-        push_phase: Option<&str>,
-        message_event_id: Option<&str>,
-        push_envelope: Option<&str>,
-        logical_id: Option<&str>,
-        fallback: Option<&watchdog_core::domain::AlertDraft>,
-        counters: &watchdog_core::delivery::AuthoritativeCounters,
-        projection: Option<&str>,
-        now: i64,
+        finish: &DeliveryFinish<'_>,
+        completion: &Completion<'_>,
     ) -> Result<bool, StoreError> {
-        SqliteStore::finish_owned(
-            self,
-            id,
-            token,
-            state,
-            attempt_count,
-            next_attempt_at,
-            error,
-            accepted_relays,
-            failed_relays,
-            message_phase,
-            push_phase,
-            message_event_id,
-            push_envelope,
-            logical_id,
-            fallback,
-            counters,
-            projection,
-            now,
-        )
+        SqliteStore::finish_with_fallback(self, finish, completion)
     }
     async fn retry_dead_letter(&self, id: &str, now: i64) -> Result<RetryMode, StoreError> {
         SqliteStore::retry_dead_letter(self, id, now)
@@ -2494,24 +2362,9 @@ impl OperationalStore for SqliteStore {
     }
     async fn commit_vendor_cycle(
         &self,
-        monitor_id: &str,
-        version_generation: Option<i64>,
-        version: Option<&VersionRow>,
-        vendor_generation: i64,
-        vendor: &watchdog_core::status::VendorView,
-        alerts: &[watchdog_core::domain::AlertDraft],
-        now: i64,
+        commit: &VendorCommit<'_>,
     ) -> Result<CommitOutcome, StoreError> {
-        SqliteStore::commit_vendor_cycle(
-            self,
-            monitor_id,
-            version_generation,
-            version,
-            vendor_generation,
-            vendor,
-            alerts,
-            now,
-        )
+        SqliteStore::commit_vendor_cycle(self, commit)
     }
     async fn read_alert(&self, id: &str) -> Result<Option<OutboxRow>, StoreError> {
         SqliteStore::read_outbox_row(self, id)
@@ -2617,7 +2470,8 @@ fn is_constraint(error: &rusqlite::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use watchdog_core::domain::{check_result, MonitorStatus};
+    use crate::ClaimKind;
+    use watchdog_core::domain::{check_result, MonitorStatus, Notice};
     use watchdog_core::transition::{transition, TransitionInput};
 
     #[test]
@@ -2661,32 +2515,32 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let outcome = store
-                .commit_check(
-                    "sfs-web",
-                    "smartflowsocial",
-                    loaded.generation,
-                    &next.memory,
-                    &result,
+                .commit_check(&CheckCommit {
+                    monitor_id: "sfs-web",
+                    project_id: "smartflowsocial",
+                    previous_generation: loaded.generation,
+                    memory: &next.memory,
+                    check: &result,
                     now,
-                    &next.notices,
-                    &alerts,
-                )
+                    notices: &next.notices,
+                    alerts: &alerts,
+                })
                 .unwrap();
             assert!(outcome.committed);
             loaded = store.load_memory("sfs-web").unwrap();
         }
         assert_eq!(loaded.memory.open_incident.as_ref().unwrap().id, "inc_one");
         let stale = store
-            .commit_check(
-                "sfs-web",
-                "smartflowsocial",
-                0,
-                &loaded.memory,
-                &check_result(MonitorStatus::Down, Some("http_status"), "down", None, None),
-                3,
-                &[],
-                &[],
-            )
+            .commit_check(&CheckCommit {
+                monitor_id: "sfs-web",
+                project_id: "smartflowsocial",
+                previous_generation: 0,
+                memory: &loaded.memory,
+                check: &check_result(MonitorStatus::Down, Some("http_status"), "down", None, None),
+                now: 3,
+                notices: &[],
+                alerts: &[],
+            })
             .unwrap();
         assert!(!stale.committed);
         let again = store.load_memory("sfs-web").unwrap();
@@ -2713,7 +2567,15 @@ mod tests {
             )
             .unwrap();
         let claimed = store
-            .claim_outbox(10, 100, None, 4, "delivery", 0, "test")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 100,
+                destination: None,
+                limit: 4,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "test",
+            })
             .unwrap();
         assert_eq!(claimed.len(), 1);
         let token = claimed[0].claim_token.clone().unwrap();
@@ -2721,68 +2583,62 @@ mod tests {
         assert!(store.extend_claim("alt_1", &token, 200, 10).unwrap());
         assert!(!store.extend_claim("alt_1", &token, 400, 250).unwrap());
         assert!(store
-            .finish_delivery(
-                "alt_1",
-                &token,
-                DeliveryState::RelayAccepted,
-                1,
-                10,
-                None,
-                Some("[\"wss://relay.example\"]"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                20,
-            )
+            .finish_delivery(&DeliveryFinish {
+                id: "alt_1",
+                token: &token,
+                state: DeliveryState::RelayAccepted,
+                attempt_count: 1,
+                next_attempt_at: 10,
+                now: 20,
+                report: TransportReport {
+                    accepted_relays: Some("[\"wss://relay.example\"]"),
+                    ..TransportReport::default()
+                }
+            })
             .unwrap());
         assert!(!store
-            .finish_delivery(
-                "alt_1",
-                &token,
-                DeliveryState::Failed,
-                2,
-                10,
-                Some("delivery_failed"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                30,
-            )
+            .finish_delivery(&DeliveryFinish {
+                id: "alt_1",
+                token: &token,
+                state: DeliveryState::Failed,
+                attempt_count: 2,
+                next_attempt_at: 10,
+                now: 30,
+                report: TransportReport {
+                    error: Some("delivery_failed"),
+                    ..TransportReport::default()
+                }
+            })
             .unwrap());
         assert_eq!(
             store
-                .store_heartbeat(
-                    "sfs-worker",
-                    "smartflowsocial",
-                    50,
-                    50,
-                    "nonce-value-123456",
-                    80,
-                    Some("cursor"),
-                    false,
-                    Some(50)
-                )
+                .store_heartbeat(&HeartbeatReport {
+                    monitor_id: "sfs-worker",
+                    project_id: "smartflowsocial",
+                    now: 50,
+                    reported_at: 50,
+                    nonce: "nonce-value-123456",
+                    nonce_expires_at: 80,
+                    progress: Some("cursor"),
+                    idle: false,
+                    loop_at: Some(50)
+                })
                 .unwrap(),
             HeartbeatWrite::Stored
         );
         assert_eq!(
             store
-                .store_heartbeat(
-                    "sfs-worker",
-                    "smartflowsocial",
-                    51,
-                    51,
-                    "nonce-value-123456",
-                    80,
-                    Some("cursor"),
-                    false,
-                    Some(51)
-                )
+                .store_heartbeat(&HeartbeatReport {
+                    monitor_id: "sfs-worker",
+                    project_id: "smartflowsocial",
+                    now: 51,
+                    reported_at: 51,
+                    nonce: "nonce-value-123456",
+                    nonce_expires_at: 80,
+                    progress: Some("cursor"),
+                    idle: false,
+                    loop_at: Some(51)
+                })
                 .unwrap(),
             HeartbeatWrite::Replay
         );
@@ -2913,59 +2769,59 @@ mod tests {
     fn older_heartbeats_do_not_regress_progress_and_replays_stay_distinct() {
         let store = SqliteStore::memory().unwrap();
         let stored = store
-            .store_heartbeat(
-                "sfs-web",
-                "smartflowsocial",
-                2_000,
-                1_500,
-                "nonce-new",
-                9_000,
-                Some("token-b"),
-                false,
-                None,
-            )
+            .store_heartbeat(&HeartbeatReport {
+                monitor_id: "sfs-web",
+                project_id: "smartflowsocial",
+                now: 2_000,
+                reported_at: 1_500,
+                nonce: "nonce-new",
+                nonce_expires_at: 9_000,
+                progress: Some("token-b"),
+                idle: false,
+                loop_at: None,
+            })
             .unwrap();
         assert_eq!(stored, HeartbeatWrite::Stored);
         let older = store
-            .store_heartbeat(
-                "sfs-web",
-                "smartflowsocial",
-                2_100,
-                1_000,
-                "nonce-old",
-                9_000,
-                Some("token-a"),
-                true,
-                None,
-            )
+            .store_heartbeat(&HeartbeatReport {
+                monitor_id: "sfs-web",
+                project_id: "smartflowsocial",
+                now: 2_100,
+                reported_at: 1_000,
+                nonce: "nonce-old",
+                nonce_expires_at: 9_000,
+                progress: Some("token-a"),
+                idle: true,
+                loop_at: None,
+            })
             .unwrap();
         assert_eq!(older, HeartbeatWrite::Stale);
         let equal = store
-            .store_heartbeat(
-                "sfs-web",
-                "smartflowsocial",
-                2_200,
-                1_500,
-                "nonce-equal",
-                9_000,
-                Some("token-c"),
-                false,
-                None,
-            )
+            .store_heartbeat(&HeartbeatReport {
+                monitor_id: "sfs-web",
+                project_id: "smartflowsocial",
+                now: 2_200,
+                reported_at: 1_500,
+                nonce: "nonce-equal",
+                nonce_expires_at: 9_000,
+                progress: Some("token-c"),
+                idle: false,
+                loop_at: None,
+            })
             .unwrap();
         assert_eq!(equal, HeartbeatWrite::Stale);
         let replay = store
-            .store_heartbeat(
-                "sfs-web",
-                "smartflowsocial",
-                2_300,
-                1_800,
-                "nonce-new",
-                9_000,
-                Some("token-d"),
-                false,
-                None,
-            )
+            .store_heartbeat(&HeartbeatReport {
+                monitor_id: "sfs-web",
+                project_id: "smartflowsocial",
+                now: 2_300,
+                reported_at: 1_800,
+                nonce: "nonce-new",
+                nonce_expires_at: 9_000,
+                progress: Some("token-d"),
+                idle: false,
+                loop_at: None,
+            })
             .unwrap();
         assert_eq!(replay, HeartbeatWrite::Replay);
         let token: String = store
@@ -3000,7 +2856,15 @@ mod tests {
             )
             .unwrap();
         let claimed = store
-            .claim_outbox(1_000, 1_500, Some("nostr"), 1, "delivery", 0, "test")
+            .claim_outbox(&OutboxClaim {
+                now: 1_000,
+                claim_until: 1_500,
+                destination: Some(Destination::Nostr),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "test",
+            })
             .unwrap();
         let token = claimed[0].claim_token.clone().unwrap();
         assert!(!store
@@ -3049,7 +2913,15 @@ mod tests {
         ));
 
         let claimed = store
-            .claim_outbox(20, 1_000, Some("telegram"), 5, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 20,
+                claim_until: 1_000,
+                destination: Some(Destination::Telegram),
+                limit: 5,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, "good");
@@ -3071,7 +2943,15 @@ mod tests {
         assert_eq!(error.as_deref(), Some(crate::INVALID_ROW_ERROR));
         assert_eq!(token, None);
         assert!(store
-            .claim_outbox(30, 1_000, Some("telegram"), 5, "delivery", 0, "runtime-b")
+            .claim_outbox(&OutboxClaim {
+                now: 30,
+                claim_until: 1_000,
+                destination: Some(Destination::Telegram),
+                limit: 5,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-b"
+            })
             .unwrap()
             .is_empty());
     }
@@ -3086,7 +2966,15 @@ mod tests {
             )
             .unwrap();
         let claimed = store
-            .claim_outbox(10, 100, Some("marmot"), 1, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 100,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         let token = claimed[0].claim_token.clone().unwrap();
         let fallback = draft(
@@ -3096,41 +2984,51 @@ mod tests {
         );
         assert!(!store
             .finish_with_fallback(
-                "alt_m",
-                "stale",
-                DeliveryState::Failed,
-                1,
-                10,
-                Some("lost"),
-                None,
-                None,
-                Some("rejected"),
-                Some("unobservable"),
-                None,
-                None,
-                Some("logical"),
-                Some(&fallback),
-                20,
+                &DeliveryFinish {
+                    id: "alt_m",
+                    token: "stale",
+                    state: DeliveryState::Failed,
+                    attempt_count: 1,
+                    next_attempt_at: 10,
+                    now: 20,
+                    report: TransportReport {
+                        error: Some("lost"),
+                        message_phase: Some("rejected"),
+                        push_phase: Some("unobservable"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: Some("logical"),
+                    fallback: Some(&fallback),
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         assert!(store.read_outbox_row("alt_t").unwrap().is_none());
         assert!(store
             .finish_with_fallback(
-                "alt_m",
-                &token,
-                DeliveryState::Failed,
-                1,
-                10,
-                Some("rejected"),
-                None,
-                None,
-                Some("rejected"),
-                Some("unobservable"),
-                None,
-                None,
-                Some("logical"),
-                Some(&fallback),
-                20,
+                &DeliveryFinish {
+                    id: "alt_m",
+                    token: &token,
+                    state: DeliveryState::Failed,
+                    attempt_count: 1,
+                    next_attempt_at: 10,
+                    now: 20,
+                    report: TransportReport {
+                        error: Some("rejected"),
+                        message_phase: Some("rejected"),
+                        push_phase: Some("unobservable"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: Some("logical"),
+                    fallback: Some(&fallback),
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         assert!(store.read_outbox_row("alt_t").unwrap().is_some());
@@ -3142,25 +3040,38 @@ mod tests {
             )
             .unwrap();
         let second = store
-            .claim_outbox(30, 100, Some("marmot"), 1, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 30,
+                claim_until: 100,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         assert!(store
             .finish_with_fallback(
-                "alt_m2",
-                &second[0].claim_token.clone().unwrap(),
-                DeliveryState::Failed,
-                1,
-                30,
-                Some("rejected"),
-                None,
-                None,
-                Some("rejected"),
-                Some("unobservable"),
-                None,
-                None,
-                Some("logical-2"),
-                Some(&again),
-                40,
+                &DeliveryFinish {
+                    id: "alt_m2",
+                    token: &second[0].claim_token.clone().unwrap(),
+                    state: DeliveryState::Failed,
+                    attempt_count: 1,
+                    next_attempt_at: 30,
+                    now: 40,
+                    report: TransportReport {
+                        error: Some("rejected"),
+                        message_phase: Some("rejected"),
+                        push_phase: Some("unobservable"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: Some("logical-2"),
+                    fallback: Some(&again),
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         let logical = store
@@ -3192,26 +3103,39 @@ mod tests {
             .insert_alert(&draft("alt_p", Destination::Marmot, "phase"), 10)
             .unwrap();
         let claimed = store
-            .claim_outbox(10, 200, Some("marmot"), 1, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 200,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         let token = claimed[0].claim_token.clone().unwrap();
         assert!(store
             .finish_with_fallback(
-                "alt_p",
-                &token,
-                DeliveryState::Retrying,
-                1,
-                10,
-                None,
-                None,
-                None,
-                Some("relay_accepted"),
-                Some("publication_attempted"),
-                Some("event-1"),
-                None,
-                None,
-                None,
-                20,
+                &DeliveryFinish {
+                    id: "alt_p",
+                    token: &token,
+                    state: DeliveryState::Retrying,
+                    attempt_count: 1,
+                    next_attempt_at: 10,
+                    now: 20,
+                    report: TransportReport {
+                        message_phase: Some("relay_accepted"),
+                        push_phase: Some("publication_attempted"),
+                        message_event_id: Some("event-1"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: None,
+                    fallback: None,
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         store
@@ -3224,21 +3148,26 @@ mod tests {
             .unwrap();
         assert!(store
             .finish_with_fallback(
-                "alt_p",
-                "again",
-                DeliveryState::Retrying,
-                1,
-                30,
-                None,
-                None,
-                None,
-                Some("relay_accepted"),
-                Some("unobservable"),
-                Some("event-1"),
-                None,
-                None,
-                None,
-                40,
+                &DeliveryFinish {
+                    id: "alt_p",
+                    token: "again",
+                    state: DeliveryState::Retrying,
+                    attempt_count: 1,
+                    next_attempt_at: 30,
+                    now: 40,
+                    report: TransportReport {
+                        message_phase: Some("relay_accepted"),
+                        push_phase: Some("unobservable"),
+                        message_event_id: Some("event-1"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: None,
+                    fallback: None,
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         let row = store.read_outbox_row("alt_p").unwrap().unwrap();
@@ -3259,21 +3188,26 @@ mod tests {
             .unwrap();
         assert!(store
             .finish_with_fallback(
-                "alt_p",
-                "bad",
-                DeliveryState::Failed,
-                2,
-                50,
-                Some("unknown"),
-                None,
-                None,
-                Some("not-a-message-state"),
-                Some("not-a-push-state"),
-                None,
-                None,
-                None,
-                None,
-                60,
+                &DeliveryFinish {
+                    id: "alt_p",
+                    token: "bad",
+                    state: DeliveryState::Failed,
+                    attempt_count: 2,
+                    next_attempt_at: 50,
+                    now: 60,
+                    report: TransportReport {
+                        error: Some("unknown"),
+                        message_phase: Some("not-a-message-state"),
+                        push_phase: Some("not-a-push-state"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: None,
+                    fallback: None,
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         let row = store.read_outbox_row("alt_p").unwrap().unwrap();
@@ -3346,13 +3280,29 @@ mod tests {
             .insert_alert(&draft("owned", Destination::Telegram, "owned"), 10)
             .unwrap();
         store
-            .claim_outbox(10, 1_000, Some("telegram"), 1, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 1_000,
+                destination: Some(Destination::Telegram),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         store
             .insert_alert(&draft("other", Destination::Telegram, "other"), 10)
             .unwrap();
         store
-            .claim_outbox(10, 1_000, Some("telegram"), 1, "delivery", 0, "runtime-b")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 1_000,
+                destination: Some(Destination::Telegram),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-b",
+            })
             .unwrap();
         assert_eq!(store.release_open_claims("runtime-a", 20).unwrap(), 1);
         let other = store.read_outbox_row("other").unwrap().unwrap();
@@ -3403,16 +3353,16 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(
                 store
-                    .commit_check(
-                        "sfs-web",
-                        "smartflowsocial",
-                        loaded.generation,
-                        &next.memory,
-                        &result,
+                    .commit_check(&CheckCommit {
+                        monitor_id: "sfs-web",
+                        project_id: "smartflowsocial",
+                        previous_generation: loaded.generation,
+                        memory: &next.memory,
+                        check: &result,
                         now,
-                        &next.notices,
-                        &alerts,
-                    )
+                        notices: &next.notices,
+                        alerts: &alerts
+                    })
                     .unwrap()
                     .committed
             );
@@ -3451,16 +3401,16 @@ mod tests {
         );
         assert!(
             store
-                .commit_check(
-                    "sfs-web",
-                    "smartflowsocial",
-                    loaded.generation,
-                    &loaded.memory,
-                    &result,
-                    100,
-                    std::slice::from_ref(&remind),
-                    std::slice::from_ref(&reminder),
-                )
+                .commit_check(&CheckCommit {
+                    monitor_id: "sfs-web",
+                    project_id: "smartflowsocial",
+                    previous_generation: loaded.generation,
+                    memory: &loaded.memory,
+                    check: &result,
+                    now: 100,
+                    notices: std::slice::from_ref(&remind),
+                    alerts: std::slice::from_ref(&reminder)
+                })
                 .unwrap()
                 .committed
         );
@@ -3505,16 +3455,16 @@ mod tests {
             None,
         );
         store
-            .commit_check(
-                "sfs-web",
-                "smartflowsocial",
-                loaded.generation,
-                &loaded.memory,
-                &result,
-                120,
-                &[remind],
-                &[reminder],
-            )
+            .commit_check(&CheckCommit {
+                monitor_id: "sfs-web",
+                project_id: "smartflowsocial",
+                previous_generation: loaded.generation,
+                memory: &loaded.memory,
+                check: &result,
+                now: 120,
+                notices: &[remind],
+                alerts: &[reminder],
+            })
             .unwrap()
             .committed
             && store.read_outbox_row("remind_stale").unwrap().is_some()
@@ -3605,7 +3555,15 @@ mod tests {
             )
             .unwrap();
         let claimed = store
-            .claim_outbox(10, 100, Some("marmot"), 1, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 100,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         let token = claimed[0].claim_token.clone().unwrap();
         let fallback = draft(
@@ -3616,21 +3574,26 @@ mod tests {
         let now = 50;
         assert!(store
             .finish_with_fallback(
-                "alt_eq",
-                &token,
-                DeliveryState::Failed,
-                1,
-                now,
-                Some("rejected"),
-                None,
-                None,
-                Some("rejected"),
-                Some("unobservable"),
-                None,
-                None,
-                Some("logical-eq"),
-                Some(&fallback),
-                now,
+                &DeliveryFinish {
+                    id: "alt_eq",
+                    token: &token,
+                    state: DeliveryState::Failed,
+                    attempt_count: 1,
+                    next_attempt_at: now,
+                    now,
+                    report: TransportReport {
+                        error: Some("rejected"),
+                        message_phase: Some("rejected"),
+                        push_phase: Some("unobservable"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: Some("logical-eq"),
+                    fallback: Some(&fallback),
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         let winner_token: String = store
@@ -3650,21 +3613,26 @@ mod tests {
         );
         assert!(!store
             .finish_with_fallback(
-                "alt_eq",
-                "other-token",
-                DeliveryState::Failed,
-                1,
-                now,
-                Some("rejected"),
-                None,
-                None,
-                Some("rejected"),
-                Some("unobservable"),
-                None,
-                None,
-                Some("logical-eq"),
-                Some(&loser),
-                now,
+                &DeliveryFinish {
+                    id: "alt_eq",
+                    token: "other-token",
+                    state: DeliveryState::Failed,
+                    attempt_count: 1,
+                    next_attempt_at: now,
+                    now,
+                    report: TransportReport {
+                        error: Some("rejected"),
+                        message_phase: Some("rejected"),
+                        push_phase: Some("unobservable"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: Some("logical-eq"),
+                    fallback: Some(&loser),
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         let telegram: i64 = store
@@ -3709,7 +3677,15 @@ mod tests {
             )
             .unwrap();
         let claimed = store
-            .claim_outbox(10, 100, Some("marmot"), 1, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 100,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         let token = claimed[0].claim_token.clone().unwrap();
         let blocked = draft(
@@ -3719,21 +3695,25 @@ mod tests {
         );
         assert!(!store
             .finish_with_fallback(
-                "alt_block",
-                &token,
-                DeliveryState::Failed,
-                1,
-                80,
-                Some("rejected"),
-                None,
-                None,
-                Some("rejected"),
-                None,
-                None,
-                None,
-                Some("logical-block"),
-                Some(&blocked),
-                80,
+                &DeliveryFinish {
+                    id: "alt_block",
+                    token: &token,
+                    state: DeliveryState::Failed,
+                    attempt_count: 1,
+                    next_attempt_at: 80,
+                    now: 80,
+                    report: TransportReport {
+                        error: Some("rejected"),
+                        message_phase: Some("rejected"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: Some("logical-block"),
+                    fallback: Some(&blocked),
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: None
+                }
             )
             .unwrap());
         let row = store.read_outbox_row("alt_block").unwrap().unwrap();
@@ -3821,30 +3801,39 @@ mod tests {
             .insert_alert(&draft("alt_count", Destination::Marmot, "count"), 10)
             .unwrap();
         let claimed = store
-            .claim_outbox(10, 100, Some("marmot"), 1, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 100,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         let token = claimed[0].claim_token.clone().unwrap();
         let mut counters = watchdog_core::delivery::AuthoritativeCounters::unknown();
         counters.ambiguous_reconciles = Some(3);
         assert!(store
-            .finish_owned(
-                "alt_count",
-                &token,
-                DeliveryState::Retrying,
-                0,
-                20,
-                None,
-                None,
-                None,
-                Some("completion_unknown"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                &counters,
-                None,
-                20,
+            .finish_with_fallback(
+                &DeliveryFinish {
+                    id: "alt_count",
+                    token: &token,
+                    state: DeliveryState::Retrying,
+                    attempt_count: 0,
+                    next_attempt_at: 20,
+                    now: 20,
+                    report: TransportReport {
+                        message_phase: Some("completion_unknown"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: None,
+                    fallback: None,
+                    counters: &counters,
+                    projection: None
+                }
             )
             .unwrap());
         store
@@ -3857,24 +3846,25 @@ mod tests {
             .unwrap();
         counters.ambiguous_reconciles = Some(2);
         assert!(store
-            .finish_owned(
-                "alt_count",
-                "again",
-                DeliveryState::Retrying,
-                0,
-                30,
-                None,
-                None,
-                None,
-                Some("completion_unknown"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                &counters,
-                None,
-                30,
+            .finish_with_fallback(
+                &DeliveryFinish {
+                    id: "alt_count",
+                    token: "again",
+                    state: DeliveryState::Retrying,
+                    attempt_count: 0,
+                    next_attempt_at: 30,
+                    now: 30,
+                    report: TransportReport {
+                        message_phase: Some("completion_unknown"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: None,
+                    fallback: None,
+                    counters: &counters,
+                    projection: None
+                }
             )
             .unwrap());
         let row = store.read_outbox_row("alt_count").unwrap().unwrap();
@@ -3924,64 +3914,86 @@ mod tests {
             )
             .unwrap();
         let claimed = store
-            .claim_outbox(10, 100, Some("marmot"), 1, "delivery", 0, "runtime-a")
+            .claim_outbox(&OutboxClaim {
+                now: 10,
+                claim_until: 100,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "runtime-a",
+            })
             .unwrap();
         let token = claimed[0].claim_token.clone().unwrap();
         let projection = r#"{"pushEventId":"push-1","evidence":"relay_acknowledgement","disposition":"reconcile","startedAtMs":10,"updatedAtMs":20}"#;
         assert!(store
-            .finish_owned(
-                "alt_m",
-                &token,
-                DeliveryState::Retrying,
-                0,
-                30,
-                None,
-                None,
-                None,
-                Some("relay_accepted"),
-                Some("unobservable"),
-                Some("event-1"),
-                None,
-                Some("incident:keep"),
-                None,
-                &watchdog_core::delivery::AuthoritativeCounters {
-                    message_submissions: Some(1),
-                    message_publications: None,
-                    message_reconciles: None,
-                    ambiguous_reconciles: None,
-                    token_waits: None,
-                    push_publications: Some(5),
-                    push_reconciles: Some(2),
+            .finish_with_fallback(
+                &DeliveryFinish {
+                    id: "alt_m",
+                    token: &token,
+                    state: DeliveryState::Retrying,
+                    attempt_count: 0,
+                    next_attempt_at: 30,
+                    now: 20,
+                    report: TransportReport {
+                        message_phase: Some("relay_accepted"),
+                        push_phase: Some("unobservable"),
+                        message_event_id: Some("event-1"),
+                        ..TransportReport::default()
+                    }
                 },
-                Some(projection),
-                20,
+                &Completion {
+                    logical_id: Some("incident:keep"),
+                    fallback: None,
+                    counters: &watchdog_core::delivery::AuthoritativeCounters {
+                        message_submissions: Some(1),
+                        message_publications: None,
+                        message_reconciles: None,
+                        ambiguous_reconciles: None,
+                        token_waits: None,
+                        push_publications: Some(5),
+                        push_reconciles: Some(2),
+                    },
+                    projection: Some(projection)
+                }
             )
             .unwrap());
         let claimed = store
-            .claim_outbox(40, 200, Some("marmot"), 1, "push", 0, "runtime-b")
+            .claim_outbox(&OutboxClaim {
+                now: 40,
+                claim_until: 200,
+                destination: Some(Destination::Marmot),
+                limit: 1,
+                kind: ClaimKind::Push,
+                oldest: 0,
+                runtime_id: "runtime-b",
+            })
             .unwrap();
         assert_eq!(claimed.len(), 1);
         let token = claimed[0].claim_token.clone().unwrap();
         let later = r#"{"startedAtMs":999,"updatedAtMs":50}"#;
         assert!(store
-            .finish_owned(
-                "alt_m",
-                &token,
-                DeliveryState::Retrying,
-                0,
-                60,
-                Some("marmot_timeout"),
-                None,
-                None,
-                Some("accepted_pending"),
-                Some("not_attempted"),
-                None,
-                None,
-                Some("incident:keep"),
-                None,
-                &watchdog_core::delivery::AuthoritativeCounters::unknown(),
-                Some(later),
-                50,
+            .finish_with_fallback(
+                &DeliveryFinish {
+                    id: "alt_m",
+                    token: &token,
+                    state: DeliveryState::Retrying,
+                    attempt_count: 0,
+                    next_attempt_at: 60,
+                    now: 50,
+                    report: TransportReport {
+                        error: Some("marmot_timeout"),
+                        message_phase: Some("accepted_pending"),
+                        push_phase: Some("not_attempted"),
+                        ..TransportReport::default()
+                    }
+                },
+                &Completion {
+                    logical_id: Some("incident:keep"),
+                    fallback: None,
+                    counters: &watchdog_core::delivery::AuthoritativeCounters::unknown(),
+                    projection: Some(later)
+                }
             )
             .unwrap());
         let row = store.read_outbox_row("alt_m").unwrap().unwrap();

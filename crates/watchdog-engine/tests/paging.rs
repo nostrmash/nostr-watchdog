@@ -1,12 +1,13 @@
 use nostr::prelude::Keys;
 use rusqlite::Connection;
 use serde_json::json;
-use watchdog_core::{clock::ManualClock, domain::AlertClass, settings::load_settings};
+use watchdog_core::domain::{AlertClass, Destination};
+use watchdog_core::{clock::ManualClock, settings::load_settings};
 use watchdog_engine::{
-    handle, run_check_cycle, ApiRequest, ApiResponse, DeliveryOutcome, HttpClient, Notifier,
-    ProbeRequest, ProbeResponse,
+    handle, run_check_cycle, ApiRequest, ApiResponse, DeliveryOutcome, Engine, HttpClient,
+    Notifier, ProbeRequest, ProbeResponse,
 };
-use watchdog_store::{OutboxRow, SqliteStore};
+use watchdog_store::{ClaimKind, HeartbeatReport, OutboxClaim, OutboxRow, SqliteStore};
 
 struct NoNetwork;
 
@@ -40,13 +41,15 @@ fn get(vars: Vars<'_>, key: &str) -> String {
 async fn tick(store: &SqliteStore, vars: Vars<'_>, now: i64) {
     let get = |key: &str| get(vars, key);
     run_check_cycle(
-        store,
-        &load_settings(get),
-        &get,
-        &NoNetwork,
+        &Engine {
+            store,
+            settings: &load_settings(get),
+            get: &get,
+            notifier: &NoNetwork,
+            clock: &ManualClock::new(now),
+        },
         &NoNetwork,
         now,
-        &ManualClock::new(now),
         now + 30_000,
     )
     .await
@@ -56,13 +59,15 @@ async fn tick(store: &SqliteStore, vars: Vars<'_>, now: i64) {
 async fn request(store: &SqliteStore, vars: Vars<'_>, api: ApiRequest, now: i64) -> ApiResponse {
     let get = |key: &str| get(vars, key);
     handle(
-        store,
-        &load_settings(get),
-        &get,
-        &NoNetwork,
+        &Engine {
+            store,
+            settings: &load_settings(get),
+            get: &get,
+            notifier: &NoNetwork,
+            clock: &ManualClock::new(now),
+        },
         api,
         now,
-        &ManualClock::new(now),
     )
     .await
 }
@@ -126,31 +131,31 @@ async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
     ];
     let heartbeat = |at, nonce| {
         store
-            .store_heartbeat(
-                "sfs-worker",
-                "smartflowsocial",
-                at,
-                at,
+            .store_heartbeat(&HeartbeatReport {
+                monitor_id: "sfs-worker",
+                project_id: "smartflowsocial",
+                now: at,
+                reported_at: at,
                 nonce,
-                at + 300_000,
-                Some("progress"),
-                true,
-                Some(at),
-            )
+                nonce_expires_at: at + 300_000,
+                progress: Some("progress"),
+                idle: true,
+                loop_at: Some(at),
+            })
             .unwrap()
     };
     store
-        .store_heartbeat(
-            "sfs-worker",
-            "smartflowsocial",
-            1_000,
-            1_000,
-            "start",
-            301_000,
-            Some("progress"),
-            false,
-            Some(1_000),
-        )
+        .store_heartbeat(&HeartbeatReport {
+            monitor_id: "sfs-worker",
+            project_id: "smartflowsocial",
+            now: 1_000,
+            reported_at: 1_000,
+            nonce: "start",
+            nonce_expires_at: 301_000,
+            progress: Some("progress"),
+            idle: false,
+            loop_at: Some(1_000),
+        })
         .unwrap();
     for at in [61_000, 121_000] {
         tick(&store, vars, at).await;
@@ -175,15 +180,15 @@ async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
     assert_eq!(outage.kind.as_str(), "outage");
     assert_eq!(outage.severity.as_str(), "critical");
     let rows = store
-        .claim_outbox(
-            301_001,
-            421_001,
-            Some("telegram"),
-            10,
-            "delivery-critical",
-            0,
-            "test",
-        )
+        .claim_outbox(&OutboxClaim {
+            now: 301_001,
+            claim_until: 421_001,
+            destination: Some(Destination::Telegram),
+            limit: 10,
+            kind: ClaimKind::DeliveryCritical,
+            oldest: 0,
+            runtime_id: "test",
+        })
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].alert_class, AlertClass::Escalation);
@@ -203,15 +208,15 @@ async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
         .open_incident
         .is_none());
     let recovery = store
-        .claim_outbox(
-            421_001,
-            541_001,
-            Some("telegram"),
-            10,
-            "delivery-critical",
-            0,
-            "test",
-        )
+        .claim_outbox(&OutboxClaim {
+            now: 421_001,
+            claim_until: 541_001,
+            destination: Some(Destination::Telegram),
+            limit: 10,
+            kind: ClaimKind::DeliveryCritical,
+            oldest: 0,
+            runtime_id: "test",
+        })
         .unwrap();
     assert!(recovery
         .iter()
@@ -353,17 +358,17 @@ async fn storage_read_failures_are_reported_without_manufacturing_observations()
         ("FAILURE_THRESHOLD", "1"),
     ];
     store
-        .store_heartbeat(
-            "sfs-worker",
-            "smartflowsocial",
-            100,
-            100,
-            "start",
-            300_100,
-            None,
-            true,
-            None,
-        )
+        .store_heartbeat(&HeartbeatReport {
+            monitor_id: "sfs-worker",
+            project_id: "smartflowsocial",
+            now: 100,
+            reported_at: 100,
+            nonce: "start",
+            nonce_expires_at: 300_100,
+            progress: None,
+            idle: true,
+            loop_at: None,
+        })
         .unwrap();
     sql.execute(
         "UPDATE heartbeats SET progress_token = x'ff' WHERE monitor_id = 'sfs-worker'",

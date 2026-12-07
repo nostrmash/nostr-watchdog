@@ -1,5 +1,4 @@
 //! Native Nostr Watchdog. No Cloudflare account is required.
-#![allow(clippy::too_many_arguments, clippy::result_unit_err)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -23,8 +22,8 @@ use watchdog_core::clock::SystemClock;
 use watchdog_core::domain::Destination;
 use watchdog_core::settings::load_settings;
 use watchdog_engine::{
-    handle, run_update_cycle, ApiRequest, ApiResponse, DeliveryOutcome, HttpClient, Notifier,
-    ProbeRequest, ProbeResponse,
+    handle, run_update_cycle, ApiRequest, ApiResponse, DeliveryOutcome, Dispatch, DispatchKind,
+    Engine, HttpClient, Notifier, ProbeRequest, ProbeResponse,
 };
 use watchdog_store::{OperationalStore, OutboxRow, SqliteStore};
 
@@ -274,13 +273,15 @@ async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBoo
         let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
         let notifier = native_notifier(&state, settings.timeout_ms);
         if let Err(error) = watchdog_engine::run_check_cycle(
-            &state.store,
-            &settings,
-            &get,
+            &Engine {
+                store: &state.store,
+                settings: &settings,
+                get: &get,
+                notifier: &notifier,
+                clock: &SystemClock,
+            },
             &state.http,
-            &notifier,
             now_ms(),
-            &SystemClock,
             now_ms() + 55_000,
         )
         .await
@@ -305,13 +306,15 @@ async fn vendor_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBo
         let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
         let notifier = native_notifier(&state, settings.timeout_ms);
         if let Err(error) = run_update_cycle(
-            &state.store,
-            &settings,
-            &get,
+            &Engine {
+                store: &state.store,
+                settings: &settings,
+                get: &get,
+                notifier: &notifier,
+                clock: &SystemClock,
+            },
             &state.http,
-            &notifier,
             now_ms(),
-            &SystemClock,
             now_ms() + 180_000,
         )
         .await
@@ -346,17 +349,21 @@ async fn transport_loop(
         let mut notifier = native_notifier(&state, settings.timeout_ms);
         notifier.deadline_ms = Some(deadline);
         if let Err(error) = watchdog_engine::dispatch_transport(
-            &state.store,
-            &settings,
-            &get,
-            &notifier,
-            &SystemClock,
-            destination,
-            critical,
-            other,
-            deadline,
-            "delivery",
-            &runtime_id,
+            &Engine {
+                store: &state.store,
+                settings: &settings,
+                get: &get,
+                notifier: &notifier,
+                clock: &SystemClock,
+            },
+            &Dispatch {
+                destination,
+                max_critical: critical,
+                max_other: other,
+                deadline_ms: deadline,
+                kind: DispatchKind::Delivery,
+                runtime_id: &runtime_id,
+            },
         )
         .await
         {
@@ -386,17 +393,21 @@ async fn push_loop(
         let mut notifier = native_notifier(&state, settings.timeout_ms);
         notifier.deadline_ms = Some(deadline);
         if let Err(error) = watchdog_engine::dispatch_transport(
-            &state.store,
-            &settings,
-            &get,
-            &notifier,
-            &SystemClock,
-            Destination::Marmot,
-            1,
-            0,
-            deadline,
-            "push",
-            &runtime_id,
+            &Engine {
+                store: &state.store,
+                settings: &settings,
+                get: &get,
+                notifier: &notifier,
+                clock: &SystemClock,
+            },
+            &Dispatch {
+                destination: Destination::Marmot,
+                max_critical: 1,
+                max_other: 0,
+                deadline_ms: deadline,
+                kind: DispatchKind::Push,
+                runtime_id: &runtime_id,
+            },
         )
         .await
         {
@@ -889,13 +900,15 @@ async fn dispatch(state: &AppState, request: ApiRequest, _body: Option<Bytes>) -
         deadline_ms: None,
     };
     handle(
-        &state.store,
-        &settings,
-        &get,
-        &notifier,
+        &Engine {
+            store: &state.store,
+            settings: &settings,
+            get: &get,
+            notifier: &notifier,
+            clock: &SystemClock,
+        },
         request,
         now_ms(),
-        &SystemClock,
     )
     .await
 }

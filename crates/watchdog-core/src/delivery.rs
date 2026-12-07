@@ -669,39 +669,6 @@ pub fn bounded_retry_ms(recommended_ms: Option<i64>, attempt: i64) -> Option<i64
     Some(requested)
 }
 
-pub fn operation_view(
-    project_id: &str,
-    operation_id: &str,
-    message: Option<MessageState>,
-    push: Option<PushState>,
-    message_event_id: Option<&str>,
-    error: Option<&str>,
-    settled: bool,
-    retry_at_ms: Option<i64>,
-) -> Value {
-    json!({
-        "projectId": project_id,
-        "operationId": operation_id,
-        "messageState": message.map(MessageState::as_str),
-        "messageEventId": message_event_id,
-        "pushState": push.map(PushState::as_str),
-        "pushEventId": Value::Null,
-        "evidence": if message == Some(MessageState::RelayAccepted) {
-            EvidenceClass::HelperJournal.as_str()
-        } else {
-            EvidenceClass::NotObserved.as_str()
-        },
-        "error": error,
-        "disposition": if settled {
-            OperationDisposition::Settled.as_str()
-        } else {
-            OperationDisposition::Reconcile.as_str()
-        },
-        "retryAtMs": retry_at_ms,
-        "phoneDelivery": false,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

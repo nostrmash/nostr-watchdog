@@ -54,22 +54,48 @@ struct ReadinessTiming {
     deadline_ms: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ProbeBudget {
     pub default_timeout_ms: i64,
     pub cycle_remaining_ms: i64,
 }
 
+/// What one probe needs besides its monitor: limits from settings, the time
+/// left in the cycle, and the stored heartbeat for a heartbeat monitor.
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeContext<'a> {
+    pub private_network: bool,
+    pub budget: ProbeBudget,
+    pub now: i64,
+    pub stale_seconds: i64,
+    pub progress_seconds: i64,
+    pub heartbeat: Option<&'a HeartbeatStored>,
+}
+
+/// Where an Alby Hub is and how to authenticate to it.
+#[derive(Clone, Copy)]
+struct AlbyHub<'a> {
+    base_url: &'a str,
+    routing_profile: &'a str,
+    hub_name: &'a str,
+    hub_region: &'a str,
+    token: &'a str,
+}
+
 pub(crate) async fn probe_monitor<H: HttpClient>(
     monitor: &MonitorDefinition,
     get: &impl Fn(&str) -> String,
-    private_network: bool,
-    budget: ProbeBudget,
-    now: i64,
-    stale_seconds: i64,
-    progress_seconds: i64,
-    heartbeat: Option<&HeartbeatStored>,
+    context: &ProbeContext<'_>,
     http: &H,
 ) -> CheckResult {
+    let ProbeContext {
+        private_network,
+        budget,
+        now,
+        stale_seconds,
+        progress_seconds,
+        heartbeat,
+    } = *context;
     let timeout_ms = budget.default_timeout_ms;
     match monitor.kind {
         watchdog_core::CheckKind::HttpJson => {
@@ -108,11 +134,13 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
         ),
         watchdog_core::CheckKind::AlbyHub => {
             run_alby(
-                &get("ALBY_BASE_URL"),
-                &get("ALBY_ROUTING_PROFILE"),
-                &get("ALBY_HUB_NAME"),
-                &get("ALBY_HUB_REGION"),
-                &get("ALBY_AUTH_TOKEN"),
+                &AlbyHub {
+                    base_url: &get("ALBY_BASE_URL"),
+                    routing_profile: &get("ALBY_ROUTING_PROFILE"),
+                    hub_name: &get("ALBY_HUB_NAME"),
+                    hub_region: &get("ALBY_HUB_REGION"),
+                    token: &get("ALBY_AUTH_TOKEN"),
+                },
                 private_network,
                 timeout_ms,
                 http,
@@ -435,15 +463,18 @@ fn blossom_unavailable(response: &ProbeResponse, latency: i64) -> CheckResult {
 }
 
 async fn run_alby<H: HttpClient>(
-    base_url: &str,
-    routing_profile: &str,
-    hub_name: &str,
-    hub_region: &str,
-    token: &str,
+    hub: &AlbyHub<'_>,
     private_network: bool,
     timeout_ms: i64,
     http: &H,
 ) -> CheckResult {
+    let AlbyHub {
+        base_url,
+        routing_profile,
+        hub_name,
+        hub_region,
+        token,
+    } = *hub;
     if base_url.is_empty() {
         return misconfigured("The Alby Hub base URL is not configured.", None);
     }
@@ -898,11 +929,13 @@ mod tests {
                 response(200, node),
             ]);
             let check = run_alby(
-                "https://hub.example",
-                "self_hosted",
-                "",
-                "",
-                "fixture",
+                &AlbyHub {
+                    base_url: "https://hub.example",
+                    routing_profile: "self_hosted",
+                    hub_name: "",
+                    hub_region: "",
+                    token: "fixture",
+                },
                 false,
                 1000,
                 &http,
@@ -917,11 +950,13 @@ mod tests {
         }
         let http = scripted([response(200, info)]);
         let no_key = run_alby(
-            "https://hub.example",
-            "self_hosted",
-            "",
-            "",
-            "",
+            &AlbyHub {
+                base_url: "https://hub.example",
+                routing_profile: "self_hosted",
+                hub_name: "",
+                hub_region: "",
+                token: "",
+            },
             false,
             1000,
             &http,
@@ -935,11 +970,13 @@ mod tests {
             response(401, "{}"),
         ]);
         let expired = run_alby(
-            "https://hub.example",
-            "self_hosted",
-            "",
-            "",
-            "fixture",
+            &AlbyHub {
+                base_url: "https://hub.example",
+                routing_profile: "self_hosted",
+                hub_name: "",
+                hub_region: "",
+                token: "fixture",
+            },
             false,
             1000,
             &http,
@@ -1039,15 +1076,17 @@ mod tests {
         let result = probe_monitor(
             &monitor,
             &get,
-            false,
-            ProbeBudget {
-                default_timeout_ms: 5_000,
-                cycle_remaining_ms,
+            &ProbeContext {
+                private_network: false,
+                budget: ProbeBudget {
+                    default_timeout_ms: 5_000,
+                    cycle_remaining_ms,
+                },
+                now: 0,
+                stale_seconds: 0,
+                progress_seconds: 0,
+                heartbeat: None,
             },
-            0,
-            0,
-            0,
-            None,
             &http,
         )
         .await;
