@@ -1,6 +1,7 @@
 import type {
   AlertDraft,
   CheckResult,
+  DeliveryState,
   MonitorMemory,
   MonitorStatus,
   Notice,
@@ -711,6 +712,15 @@ export async function insertAlert(db: D1Database, alert: AlertDraft, now: number
     .run();
 }
 
+export async function readOutboxState(db: D1Database, id: string): Promise<DeliveryState | null> {
+  return db
+    .prepare(
+      "SELECT state FROM alert_outbox WHERE id = ? AND state IN ('queued', 'retrying', 'relay_accepted', 'failed')",
+    )
+    .bind(id)
+    .first<DeliveryState>("state");
+}
+
 export async function countRecent(
   db: D1Database,
   dedupePrefix: string,
@@ -1155,7 +1165,7 @@ export async function silenceIncident(
 ): Promise<boolean> {
   const result = await db
     .prepare(
-      "UPDATE incidents SET silenced_until = ?, updated_at = ? WHERE id = ? AND status = 'open'",
+      "UPDATE incidents SET silenced_until = ?1, updated_at = ?2, decision_generation = decision_generation + 1 WHERE id = ?3 AND status = 'open' AND (silenced_until IS NULL OR silenced_until < ?1)",
     )
     .bind(until, now, id)
     .run();
@@ -1164,22 +1174,26 @@ export async function silenceIncident(
 
 export async function ackIncident(db: D1Database, id: string, now: number): Promise<boolean> {
   const result = await db
-    .prepare("UPDATE incidents SET acked_at = ?, updated_at = ? WHERE id = ? AND status = 'open'")
+    .prepare(
+      "UPDATE incidents SET acked_at = ?, updated_at = ?, decision_generation = decision_generation + 1 WHERE id = ? AND status = 'open' AND acked_at IS NULL",
+    )
     .bind(now, now, id)
     .run();
   return (result.meta.changes ?? 0) > 0;
 }
 
-export async function listOpenIncident(
+export async function readIncidentControl(
   db: D1Database,
   id: string,
-): Promise<{ id: string; monitorId: string; status: string } | null> {
+  silenceUntil: number | null,
+): Promise<{ monitorId: string; applied: boolean } | null> {
   const row = await db
-    .prepare("SELECT id, monitor_id, status FROM incidents WHERE id = ?")
-    .bind(id)
-    .first<{ id: string; monitor_id: string; status: string }>();
-  if (!row) return null;
-  return { id: row.id, monitorId: row.monitor_id, status: row.status };
+    .prepare(
+      "SELECT monitor_id, CASE WHEN ?2 IS NULL THEN acked_at IS NOT NULL ELSE COALESCE(silenced_until >= ?2, 0) END AS applied FROM incidents WHERE id = ?1 AND status = 'open'",
+    )
+    .bind(id, silenceUntil)
+    .first<{ monitor_id: string; applied: number }>();
+  return row && { monitorId: row.monitor_id, applied: row.applied === 1 };
 }
 
 function asStatus(value: string): MonitorStatus {

@@ -18,7 +18,8 @@ import {
   ackIncident,
   countRecent,
   insertAlert,
-  listOpenIncident,
+  readIncidentControl,
+  readOutboxState,
   listFailedAlerts,
   operationalSnapshot,
   relayCache,
@@ -203,7 +204,7 @@ async function testAlert(request: Request, env: Env, deps: Dependencies): Promis
     text: formatTestMessage({ projectName: PROJECTS[projectId].displayName, occurredAt: now }),
   };
   await insertAlert(env.DB, alert, now);
-  const state = await deliver(env, deps, settings, {
+  await deliver(env, deps, settings, {
     id: alert.id,
     alert_class: alert.alertClass,
     incident_id: null,
@@ -224,8 +225,13 @@ async function testAlert(request: Request, env: Env, deps: Dependencies): Promis
     last_error: null,
     created_at: now,
     updated_at: now,
+  }).catch(() => log("error", "test_alert_dispatch_failed", { alert: alert.id }));
+  const state = await readOutboxState(env.DB, alert.id).catch(() => null);
+  return json({
+    alertId: alert.id,
+    delivery: state ?? "unknown",
+    queued: state === null ? null : state === "queued" || state === "retrying",
   });
-  return json({ queued: true, delivery: state });
 }
 
 async function relayDiagnostic(
@@ -312,33 +318,44 @@ async function incidentAction(
 ): Promise<Response> {
   const auth = await authorize(request, env);
   if (auth !== "ok") return authResponse(auth);
-  const incident = await listOpenIncident(env.DB, id);
-  if (!incident || incident.status !== "open") return json({ error: "not_found" }, 404);
-  if (action === "ack") {
-    await ackIncident(env.DB, id, deps.now());
-    return json({ id, monitorId: incident.monitorId, status: "acked" });
-  }
-  const bytes = await readLimited(request, 1024);
-  if (bytes === "too_large") return json({ error: "payload_too_large" }, 413);
-  let minutes = 60;
-  if (bytes.byteLength > 0) {
-    try {
-      const body = JSON.parse(new TextDecoder().decode(bytes)) as { minutes?: unknown };
-      if (
-        typeof body.minutes !== "number" ||
-        !Number.isInteger(body.minutes) ||
-        body.minutes < 1 ||
-        body.minutes > 10_080
-      ) {
+  const now = deps.now();
+  let until: number | null = null;
+  if (action === "silence") {
+    const bytes = await readLimited(request, 1024);
+    if (bytes === "too_large") return json({ error: "payload_too_large" }, 413);
+    let minutes = 60;
+    if (bytes.byteLength > 0) {
+      try {
+        const body = JSON.parse(new TextDecoder().decode(bytes)) as { minutes?: unknown };
+        if (
+          typeof body.minutes !== "number" ||
+          !Number.isInteger(body.minutes) ||
+          body.minutes < 1 ||
+          body.minutes > 10_080
+        ) {
+          return json({ error: "bad_request" }, 400);
+        }
+        minutes = body.minutes;
+      } catch {
         return json({ error: "bad_request" }, 400);
       }
-      minutes = body.minutes;
-    } catch {
-      return json({ error: "bad_request" }, 400);
     }
+    until = now + minutes * 60_000;
   }
-  await silenceIncident(env.DB, id, deps.now() + minutes * 60_000, deps.now());
-  return json({ id, monitorId: incident.monitorId, status: "silenced" });
+  try {
+    if (until === null) await ackIncident(env.DB, id, now);
+    else await silenceIncident(env.DB, id, until, now);
+    const incident = await readIncidentControl(env.DB, id, until);
+    if (!incident) return json({ error: "not_found" }, 404);
+    if (!incident.applied) return json({ error: "incident_action_not_applied" }, 409);
+    return json({
+      id,
+      monitorId: incident.monitorId,
+      status: until === null ? "acked" : "silenced",
+    });
+  } catch {
+    return json({ error: "incident_store_unavailable" }, 503);
+  }
 }
 
 async function authorize(

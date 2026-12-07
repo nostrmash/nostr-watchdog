@@ -5,7 +5,7 @@ use watchdog_core::clock::Clock;
 use watchdog_core::crypto::{
     canonical_heartbeat, hmac_sha256_hex, secrets_equal, verify_hmac_sha256,
 };
-use watchdog_core::domain::{AlertClass, AlertDraft, Destination, Severity};
+use watchdog_core::domain::{AlertClass, AlertDraft, DeliveryState, Destination, Severity};
 use watchdog_core::format::format_test_message;
 use watchdog_core::heartbeat::parse_heartbeat;
 use watchdog_core::settings::{route_for, Settings, TelegramMode};
@@ -433,22 +433,27 @@ async fn test_alert<S: OperationalStore, N: Notifier, C: Clock>(
         )
         .await;
     }
-    let delivery = store
+    let state = store
         .outbox_state(&alert.id)
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| "queued".to_string());
+        .as_deref()
+        .and_then(DeliveryState::parse);
+    let delivery = state.map_or("unknown", DeliveryState::as_str);
+    let queued = state.map(|s| matches!(s, DeliveryState::Queued | DeliveryState::Retrying));
     json_response(
         202,
         json!({
-            "queued": delivery == "queued" || delivery == "retrying",
+            "queued": queued,
             "alertId": alert.id,
             "transport": requested,
             "queueStatus": delivery,
             "delivery": delivery,
             "deliveryState": delivery,
-            "note": if scheduled {
+            "note": if state.is_none() {
+                "The test alert was accepted. Its current outbox state could not be verified."
+            } else if scheduled {
                 "The scheduled dispatcher will process this alert."
             } else {
                 "Omitting transport selects nip17. Queue state is read after dispatch. Relay acceptance is not phone delivery."
@@ -509,14 +514,13 @@ async fn ready<S: OperationalStore>(
     startup_grace: bool,
     now: i64,
 ) -> ApiResponse {
-    let snapshot = store.snapshot().await.ok();
-    let age = snapshot.as_ref().and_then(|item| {
-        item.runs
-            .iter()
-            .find(|run| run.name == "checks")
-            .and_then(|run| run.success_at)
-            .map(|finished| now.saturating_sub(finished))
-    });
+    let last_success = store.last_check_success().await;
+    let age = last_success
+        .as_ref()
+        .ok()
+        .copied()
+        .flatten()
+        .map(|at| now.saturating_sub(at));
     let Ok((pending, recent)) = store.count_delivery_pressure(now).await else {
         return json_response(503, json!({"ready": false, "error": "outbox_unavailable"}));
     };
@@ -541,8 +545,8 @@ async fn ready<S: OperationalStore>(
         marmot_supported,
     );
     let input = watchdog_core::readiness::ReadinessInput {
-        database_ok: snapshot.is_some(),
-        schema_ok: snapshot.is_some(),
+        database_ok: last_success.is_ok(),
+        schema_ok: last_success.is_ok(),
         configuration_ok: settings.enabled || !get("OPERATOR_TOKEN").is_empty(),
         monitors_enabled: settings.enabled,
         scheduler_age_ms: age,
@@ -793,38 +797,42 @@ async fn incident<S: OperationalStore>(
     if let Some(response) = authorize(get, authorization, false) {
         return response;
     }
-    let Ok(Some((monitor_id, status))) = store.open_incident_status(id).await else {
-        return json_response(404, json!({"error": "not_found"}));
-    };
-    if status != "open" {
-        return json_response(404, json!({"error": "not_found"}));
-    }
-    if action == "ack" {
-        let _ = store.ack_incident(id, now).await;
-        return json_response(
-            200,
-            json!({"id": id, "monitorId": monitor_id, "status": "acked"}),
-        );
-    }
-    let mut minutes = 60_i64;
-    if !body.is_empty() {
-        let Ok(value) = serde_json::from_slice::<Value>(body) else {
-            return json_response(400, json!({"error": "bad_request"}));
-        };
-        if let Some(parsed) = value.get("minutes").and_then(Value::as_i64) {
-            if !(1..=10_080).contains(&parsed) {
+    let silence_until = if action == "ack" {
+        None
+    } else {
+        let mut minutes = 60_i64;
+        if !body.is_empty() {
+            let Ok(value) = serde_json::from_slice::<Value>(body) else {
                 return json_response(400, json!({"error": "bad_request"}));
+            };
+            if let Some(parsed) = value.get("minutes").and_then(Value::as_i64) {
+                if !(1..=10_080).contains(&parsed) {
+                    return json_response(400, json!({"error": "bad_request"}));
+                }
+                minutes = parsed;
             }
-            minutes = parsed;
         }
+        Some(now.saturating_add(minutes * 60_000))
+    };
+    let write = match silence_until {
+        Some(until) => store.silence_incident(id, until, now).await,
+        None => store.ack_incident(id, now).await,
+    };
+    if write.is_err() {
+        return json_response(503, json!({"error": "incident_store_unavailable"}));
     }
-    let _ = store
-        .silence_incident(id, now + minutes * 60_000, now)
-        .await;
-    json_response(
-        200,
-        json!({"id": id, "monitorId": monitor_id, "status": "silenced"}),
-    )
+    match store.open_incident_control(id, silence_until).await {
+        Ok(Some((monitor_id, true))) => json_response(
+            200,
+            json!({
+                "id": id, "monitorId": monitor_id,
+                "status": if silence_until.is_some() { "silenced" } else { "acked" },
+            }),
+        ),
+        Ok(None) => json_response(404, json!({"error": "not_found"})),
+        Ok(Some((_, false))) => json_response(409, json!({"error": "incident_action_not_applied"})),
+        Err(_) => json_response(503, json!({"error": "incident_store_unavailable"})),
+    }
 }
 
 fn valid_project_identity(

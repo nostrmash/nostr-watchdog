@@ -51,6 +51,8 @@ curl -sS -X POST https://watchdog.example/v1/diagnostics/test-alert \
   -d '{"projectId":"PROJECT_ID"}'
 ```
 
+After a test alert is accepted, the response includes its `alertId` and the observed outbox state in `delivery`. If the row is missing or its state cannot be read, the response reports `delivery: "unknown"` and `queued: null`. Keep the alert ID when investigating. Repeating the POST creates a new test alert.
+
 `delivery: "relay_accepted"` means at least one inbox relay returned `OK`. Repeat for each project. The sends use different keys and should appear as different chats. Then lock the phone and see whether that client actually pushes. Relay acceptance is not that test.
 
 The Rust status response lists enabled projects with critical monitors and no configured critical route in `delivery.projectsWithoutCriticalRoute`. With alerts enabled, a nonempty list makes status `misconfigured` and readiness returns 503. Telegram in fallback mode needs a selected primary route to create the incident notification that can trigger fallback.
@@ -77,6 +79,8 @@ Use the [production runbook](deployment.md#cloudflare-production) for Cloudflare
 
 Ack when a person has seen a critical incident and further reminders would only add noise. Silence when the service is in a known window. Neither closes the incident. Recovery still sends one recovery message after the success threshold, including to Telegram when dual critical delivery is on.
 
+Both actions return 200 after the watchdog confirms the requested state on the open incident. Repeating an acknowledgement preserves its original time. A shorter silence preserves a longer one already in effect. A missing or closed incident returns 404, an open incident whose control could not be confirmed returns 409, and unavailable storage returns 503.
+
 ## Checklist before enabling a project
 
 1. Publish kind `10050` from the recipient account with at least one `wss` inbox relay. Confirm the relay diagnostic lists those relays and no others.
@@ -87,6 +91,8 @@ Ack when a person has seen a critical incident and further reminders would only 
 6. Retry a failed relay publish and confirm the incident id and gift-wrap id do not change.
 7. Confirm production monitors use the intended URLs and the fixtures use separate credentials.
 8. From a network that is not Cloudflare, poll `/healthz` or signed `/v1/status` on a schedule. That checker is what pages you if Cloudflare itself is down.
+
+If the hourly vendor cycle skips checks, `scheduler.updates.lastError` reports `budget_exhausted` or `lease_lost` and `lastSuccessfulUpdateAt` keeps the previous successful time. The next cycle checks never-attempted vendors first, followed by those with the oldest attempt. The signed `securityChecks` and `delivery.recentErrors` fields expose the same evidence on Cloudflare and native deployments.
 
 ## Limits
 

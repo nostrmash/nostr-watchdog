@@ -4,6 +4,17 @@
 //! the files under `migrations/` with the Wrangler D1 migrator, or the native
 //! process applies them inside a transaction when it opens a database.
 
+pub const CHECK_SUCCESS_SQL: &str =
+    "SELECT last_success_at FROM scheduler_runs WHERE job_name = 'checks'";
+
+pub const DELIVERY_ERRORS_SQL: &str = "SELECT monitor_id, last_error, COUNT(*) AS count
+    FROM alert_outbox WHERE state IN ('retrying', 'failed') AND last_error IS NOT NULL
+    GROUP BY monitor_id, last_error";
+
+pub const INCIDENT_CONTROL_SQL: &str = "SELECT monitor_id,
+    CASE WHEN ?2 IS NULL THEN acked_at IS NOT NULL ELSE COALESCE(silenced_until >= ?2, 0) END AS applied
+    FROM incidents WHERE id = ?1 AND status = 'open'";
+
 pub const OUTBOX_STATUS_SQL: &str = "SELECT monitor_id, state, COUNT(*) AS count,
        CASE WHEN alert_class = 'transport_health' THEN project_id END AS transport_project,
        MIN(CASE WHEN state IN ('queued', 'retrying') AND severity = 'critical'

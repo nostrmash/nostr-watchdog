@@ -6,7 +6,9 @@ export default tseslint.config(
     ignores: [
       "node_modules/**",
       "dist/**",
-      ".wrangler/**",
+      "**/.wrangler/**",
+      "crates/watchdog-worker/build/**",
+      "crates/watchdog-marmot-worker/worker/build/**",
       "coverage/**",
       "worker-configuration.d.ts",
     ],

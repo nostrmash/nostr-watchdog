@@ -25,6 +25,29 @@ function operator(path: string, method = "GET", body?: string): Request {
 }
 
 describe("operator routes", () => {
+  it.each([
+    ["DELETE FROM alert_outbox WHERE id = NEW.id", "unknown", null],
+    ["UPDATE alert_outbox SET state = 'relay_accepted' WHERE id = NEW.id", "relay_accepted", false],
+  ] as const)(
+    "reads the test alert state after dispatch for %s",
+    async (action, delivery, queued) => {
+      await env.DB.exec(
+        `CREATE TRIGGER change_test_row AFTER INSERT ON alert_outbox BEGIN ${action}; END;`,
+      );
+      const response = await handleFetch(
+        operator("/v1/diagnostics/test-alert", "POST", JSON.stringify({ projectId: "nostrmash" })),
+        env,
+      );
+      await env.DB.exec("DROP TRIGGER change_test_row");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        alertId: expect.stringMatching(/^alt_/),
+        delivery,
+        queued,
+      });
+    },
+  );
+
   it("acks and silences an open incident, and rejects a bad silence window", async () => {
     await env.DB.prepare(
       `INSERT INTO incidents (
@@ -50,6 +73,17 @@ describe("operator routes", () => {
       env,
     );
     expect(stillDenied.status).toBe(401);
+    await env.DB.exec(
+      "CREATE TRIGGER reject_control BEFORE UPDATE ON incidents BEGIN SELECT RAISE(FAIL, 'fixture'); END;",
+    );
+    for (const action of ["ack", "silence"]) {
+      const failed = await handleFetch(
+        operator(`/v1/incidents/${INCIDENT}/${action}`, "POST"),
+        env,
+      );
+      expect(failed.status).toBe(503);
+    }
+    await env.DB.exec("DROP TRIGGER reject_control");
     const acked = await handleFetch(operator(`/v1/incidents/${INCIDENT}/ack`, "POST"), env);
     expect(acked.status).toBe(200);
     expect(await acked.json()).toMatchObject({ status: "acked" });

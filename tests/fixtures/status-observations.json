@@ -1,0 +1,25 @@
+{
+  "securityChecks": [
+    {
+      "monitorId": "sfs-alby-hub",
+      "vendor": "getAlby/hub",
+      "attemptedAt": "1970-01-01T00:00:04.000Z",
+      "succeededAt": "1970-01-01T00:00:01.000Z",
+      "releasesCheckedAt": "1970-01-01T00:00:04.000Z",
+      "advisoriesCheckedAt": "1970-01-01T00:00:01.000Z",
+      "releasesStale": false,
+      "advisoriesStale": true,
+      "releasesState": "fresh",
+      "advisoriesState": "stale",
+      "coverage": "partial",
+      "errorCode": "rate_limited",
+      "consecutiveFailures": 2,
+      "releasesFailures": 0,
+      "advisoriesFailures": 3,
+      "partialSucceededAt": "1970-01-01T00:00:03.000Z"
+    }
+  ],
+  "recentErrors": {
+    "delivery_failed": 2
+  }
+}

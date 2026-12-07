@@ -18,8 +18,8 @@ pub use model::{
     UpstreamRow, VersionRow,
 };
 pub use schema::{
-    schema_status, MIGRATIONS, OUTBOX_STATUS_SQL, REQUIRED_COLUMNS, REQUIRED_INDEXES,
-    SCHEMA_VERSION, SETTLEMENT_PREDICATE,
+    schema_status, CHECK_SUCCESS_SQL, DELIVERY_ERRORS_SQL, INCIDENT_CONTROL_SQL, MIGRATIONS,
+    OUTBOX_STATUS_SQL, REQUIRED_COLUMNS, REQUIRED_INDEXES, SCHEMA_VERSION, SETTLEMENT_PREDICATE,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
