@@ -188,9 +188,18 @@ async fn due_monitors<S: OperationalStore>(
         .into_iter()
         .filter(|monitor| match last.get(monitor.id) {
             None | Some(None) => true,
-            Some(Some(at)) => now - at >= monitor.interval_seconds * 1000,
+            Some(Some(at)) => now - at >= due_after_ms(monitor.interval_seconds),
         })
         .collect())
+}
+
+/// How long after its last check a monitor is due again. A scheduler that
+/// fires once per interval never fires exactly one interval apart, so a cycle
+/// that starts slightly early must still count. The allowance is a tenth of
+/// the interval, between half a second and five seconds.
+fn due_after_ms(interval_seconds: i64) -> i64 {
+    let interval_ms = interval_seconds.saturating_mul(1_000);
+    interval_ms - (interval_ms / 10).clamp(500, 5_000)
 }
 
 async fn apply_probe<S: OperationalStore>(
