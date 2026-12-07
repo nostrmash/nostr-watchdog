@@ -1,0 +1,323 @@
+//! Worker fetch, scheduled monitoring, and notification I/O.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+
+use serde_json::Value;
+use watchdog_core::clock::SystemClock;
+use watchdog_core::settings::{config_alias, load_settings, marmot_enabled_for, CONFIG_KEYS};
+use watchdog_engine::{handle, run_update_cycle, ApiRequest, Engine};
+use worker::{console_log, Env, Method, Request, Response, Result, ScheduledEvent};
+
+use crate::d1_store::{self, D1Store};
+use crate::transport_health;
+
+mod api;
+mod cycle;
+mod http;
+mod marmot_client;
+mod marmot_routes;
+mod notifier;
+mod relay;
+
+use api::{api_request, exact_json, operator_authorized, runtime_fence, schema_error};
+use cycle::{drive_marmot_lifecycle, observe_transport_health, run_operational_cycle};
+use http::{encode_body, WorkerHttp};
+use marmot_routes::{cloudflare_migrate, cloudflare_onboard, inspect_marmot_operation};
+use notifier::WorkerNotifier;
+
+pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
+    let path = req.path();
+    if req.method() == Method::Get && path == "/healthz" {
+        return Response::from_json(&serde_json::json!({
+            "status": "ok",
+            "service": "nostr-watchdog",
+            "runtime": "cloudflare",
+            "live": true
+        }));
+    }
+    let Ok(db) = env.d1("DB") else {
+        if req.method() == Method::Get && path == "/readyz" {
+            return Ok(Response::from_json(&serde_json::json!({
+                "ready": false,
+                "database": "unconfigured"
+            }))?
+            .with_status(503));
+        }
+        return Response::error("database_unconfigured", 503);
+    };
+    if let Err(error) = d1_store::schema_ready(&db).await {
+        return Response::error(schema_error(&error), 503);
+    }
+    let vars = match read_config(&env) {
+        Ok(vars) => vars,
+        Err(_) => return Response::error("catalog_configuration_invalid", 503),
+    };
+    let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
+    let store = D1Store::new(&db);
+    let marmot = env.durable_object("MARMOT_SENDER").ok();
+    let marmot_supported = marmot.is_some()
+        && vars
+            .get("MARMOT_OPERATOR_TOKEN")
+            .is_some_and(|token| !token.is_empty());
+    let notifier = WorkerNotifier {
+        db: env.d1("DB")?,
+        vars: vars.clone(),
+        timeout_ms: settings.timeout_ms as u64,
+        deadline_ms: Cell::new(i64::MAX),
+        marmot,
+    };
+    let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+    if req.method() == Method::Get && path == "/v1/diagnostics/monitors" {
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        let Ok(observations) = store.monitor_observations().await else {
+            return Response::error("monitor_status_unavailable", 503);
+        };
+        return Response::from_json(&watchdog_engine::monitor_diagnostics(
+            &settings,
+            &get,
+            &observations,
+        ));
+    }
+    if req.method() == Method::Get && path == "/v1/status/transports" {
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        return match transport_health::status(&store, now_ms()).await {
+            Ok(view) => Response::from_json(&view),
+            Err(_) => Response::error("transport_status_unavailable", 503),
+        };
+    }
+    if let (Method::Get, ["", "v1", "outbox", id, "authority"]) =
+        (req.method(), path.split('/').collect::<Vec<_>>().as_slice())
+    {
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        return inspect_marmot_operation(&store, &notifier, id).await;
+    }
+    if req.method() == Method::Post && path == "/v1/diagnostics/runtime-fence" {
+        if get("ENVIRONMENT") != "test" {
+            return Response::error("not_found", 404);
+        }
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        return runtime_fence(&store, now_ms()).await;
+    }
+    if req.method() == Method::Get && path == "/readyz" {
+        let mut response = handle(
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &get,
+                notifier: &notifier,
+                clock: &SystemClock,
+            },
+            ApiRequest::Ready {
+                marmot_supported,
+                startup_grace: false,
+            },
+            now_ms(),
+        )
+        .await;
+        let observations = futures_util::future::join_all(
+            watchdog_core::catalog::projects()
+                .iter()
+                .filter(|project| marmot_enabled_for(&settings, &get, project.id))
+                .map(|project| notifier.marmot_evidence(project.id)),
+        )
+        .await;
+        if !observations.is_empty() {
+            let conversations_ready = observations
+                .iter()
+                .all(|view| view["conversationReady"] == true);
+            let connected = observations
+                .iter()
+                .all(|view| view["binding"] == "authenticated");
+            let tokens_ready = observations
+                .iter()
+                .all(|view| view["recipientTokenReady"] == true);
+            response.body["transports"]["marmot"] = serde_json::json!(if conversations_ready {
+                "ready"
+            } else if connected {
+                "waiting"
+            } else {
+                "unavailable"
+            });
+            response.body["pushTokens"] =
+                serde_json::json!(if tokens_ready { "ready" } else { "missing" });
+            if !conversations_ready {
+                response.status = 503;
+                response.body["ready"] = serde_json::json!(false);
+            }
+            response.body_bytes = encode_body(&response.body)?;
+        }
+        return exact_json(response);
+    }
+    let request = match api_request(&mut req, &get("OPERATOR_TOKEN"), marmot_supported).await {
+        Some(request) => request,
+        None => return Response::error("not_found", 404),
+    };
+    if let ApiRequest::Onboard {
+        authorization,
+        body,
+    } = &request
+    {
+        if operator_authorized(authorization, &get("OPERATOR_TOKEN")) {
+            if let Ok(value) = serde_json::from_slice::<Value>(body) {
+                if value.get("migration").is_some() {
+                    return cloudflare_migrate(&notifier, &value).await;
+                }
+            }
+        }
+    }
+    let mut response = handle(
+        &Engine {
+            store: &store,
+            settings: &settings,
+            get: &get,
+            notifier: &notifier,
+            clock: &SystemClock,
+        },
+        request.clone(),
+        now_ms(),
+    )
+    .await;
+    match request {
+        ApiRequest::Onboard { body, .. } if response.status == 202 => {
+            response = cloudflare_onboard(&store, &notifier, &body, response).await;
+            response.body_bytes = encode_body(&response.body)?;
+        }
+        ApiRequest::MarmotDiagnostic { project, .. } if response.status == 200 => {
+            response.body["authority"] = notifier.marmot_evidence(&project).await;
+            if let Ok(health) = transport_health::project_view(&store, &project, now_ms()).await {
+                response.body["transportHealth"] = health;
+            }
+            if response.body["authority"]["binding"] == "authenticated" {
+                response
+                    .body
+                    .as_object_mut()
+                    .expect("diagnostics object")
+                    .remove("dependency");
+            }
+            response.body_bytes = encode_body(&response.body)?;
+        }
+        _ => {}
+    }
+    exact_json(response)
+}
+
+pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
+    let db = env.d1("DB")?;
+    d1_store::schema_ready(&db)
+        .await
+        .map_err(|error| worker::Error::RustError(schema_error(&error).to_string()))?;
+    let vars = read_config(&env)?;
+    let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
+    let store = D1Store::new(&db);
+    let notifier = WorkerNotifier {
+        db: env.d1("DB")?,
+        vars: vars.clone(),
+        timeout_ms: settings.timeout_ms as u64,
+        deadline_ms: Cell::new(i64::MAX),
+        marmot: env.durable_object("MARMOT_SENDER").ok(),
+    };
+    let http = WorkerHttp;
+    let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+    let started = now_ms();
+    let hourly = event.cron().starts_with("0 ");
+    if hourly {
+        let deadline = started + 15_000;
+        if let Err(error) = run_update_cycle(
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &get,
+                notifier: &notifier,
+                clock: &SystemClock,
+            },
+            &http,
+            started,
+            deadline,
+        )
+        .await
+        {
+            console_log!("vendor cycle failed: {error}");
+        }
+        if now_ms() < deadline {
+            let _ = store.prune(now_ms()).await;
+        }
+        return Ok(());
+    }
+    futures_util::join!(
+        run_operational_cycle(&store, &notifier, &settings, &get, started),
+        drive_marmot_lifecycle(&store, &notifier, &settings, &get, started),
+        observe_transport_health(&store, &notifier, &settings, &get, started),
+    );
+    Ok(())
+}
+
+fn read_config(env: &Env) -> Result<HashMap<String, String>> {
+    let binding = js_sys::Reflect::get(env, &"WATCHDOG_CATALOG".into())?;
+    let source = if binding.is_undefined() {
+        None
+    } else if let Some(text) = binding.as_string() {
+        Some(text)
+    } else {
+        Some(env.object_var::<Value>("WATCHDOG_CATALOG")?.to_string())
+    };
+    watchdog_core::catalog::configure(source.as_deref()).map_err(worker::Error::RustError)?;
+    let mut vars = HashMap::new();
+    let mut keys: std::collections::BTreeSet<String> =
+        CONFIG_KEYS.iter().map(|s| s.to_string()).collect();
+    keys.extend(["STATUS_READER_TOKEN".into(), "STATUS_SIGNING_KEY".into()]);
+    if source.is_some() {
+        for p in watchdog_core::catalog::projects() {
+            keys.insert(p.sender_secret.into());
+            let project = p.id.to_ascii_uppercase().replace('-', "_");
+            for channel in ["MARMOT", "NIP17", "TELEGRAM"] {
+                keys.insert(format!("NOTIFY_{project}_{channel}"));
+            }
+            keys.insert(format!("MARMOT_{project}_GROUP_NAME"));
+            keys.insert(format!("MARMOT_{project}_CONVERSATION_MODE"));
+        }
+        for m in watchdog_core::catalog::monitors() {
+            keys.insert(m.enable_var.into());
+            if let Some(h) = m.http {
+                keys.insert(h.url_var.into());
+                keys.extend(h.bearer_secret.map(str::to_string));
+            }
+        }
+    }
+    for key in keys {
+        let value = if let Ok(secret) = env.secret(&key) {
+            secret.to_string()
+        } else if let Ok(value) = env.var(&key) {
+            value.to_string()
+        } else {
+            continue;
+        };
+        let canonical = config_alias(&key).unwrap_or(&key);
+        vars.entry(canonical.to_string()).or_insert(value);
+    }
+    Ok(vars)
+}
+
+fn now_ms() -> i64 {
+    js_sys::Date::now() as i64
+}
+
+/// The time left before `deadline_ms`, capped at the configured request timeout.
+fn remaining_timeout(deadline_ms: i64, configured_ms: u64) -> u64 {
+    deadline_ms
+        .saturating_sub(now_ms())
+        .max(0)
+        .min(configured_ms as i64) as u64
+}
