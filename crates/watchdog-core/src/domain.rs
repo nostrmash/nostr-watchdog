@@ -251,6 +251,22 @@ pub enum CheckKind {
     Btcpay,
 }
 
+impl CheckKind {
+    /// The name the catalog and the API use for this kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HttpJson => "http_json",
+            Self::Http => "http",
+            Self::Tcp => "tcp",
+            Self::Dns => "dns",
+            Self::TlsExpiry => "tls_expiry",
+            Self::SignedHeartbeat => "signed_heartbeat",
+            Self::AlbyHub => "alby_hub",
+            Self::Btcpay => "btcpay",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VendorId {
     AlbyHub,
@@ -616,6 +632,8 @@ pub struct MonitorDefinition {
     /// Set for the `tcp`, `dns` and `tls_expiry` kinds.
     pub net: Option<NetCheckSpec>,
     pub version_vendor: Option<VendorId>,
+    /// Whether the public status page may show this monitor.
+    pub public: bool,
 }
 
 #[derive(Clone, Debug)]

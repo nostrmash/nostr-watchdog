@@ -120,6 +120,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             http: None,
             net: None,
             version_vendor: Some(VendorId::AlbyHub),
+            public: false,
         },
         MonitorDefinition {
             id: "sfs-btcpay",
@@ -137,6 +138,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             http: None,
             net: None,
             version_vendor: Some(VendorId::BtcpayServer),
+            public: false,
         },
         http(HttpMonitor {
             kind: CheckKind::HttpJson,
@@ -275,6 +277,7 @@ fn heartbeat(
         http: None,
         net: None,
         version_vendor: None,
+        public: false,
     }
 }
 
@@ -368,6 +371,7 @@ fn http(spec: HttpMonitor<'_>) -> MonitorDefinition {
         }),
         net: None,
         version_vendor: None,
+        public: false,
     }
 }
 

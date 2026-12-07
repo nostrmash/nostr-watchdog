@@ -43,10 +43,29 @@ pub struct Settings {
     pub emergency_disable_webhook: bool,
     /// Whether each check is added to its monitor's history and daily totals.
     pub check_history: bool,
+    /// Whether `/dashboard` serves the operator page.
+    pub dashboard: bool,
+    /// Whether `/status` and `/v1/public/status` answer without a token.
+    pub public_status_page: bool,
+    /// The heading of the public status page.
+    pub public_status_title: String,
 }
 
 /// Answers the JSON form of DNS over HTTPS.
 pub const DEFAULT_DNS_RESOLVER: &str = "https://cloudflare-dns.com/dns-query";
+
+/// The heading the public status page shows when none is set.
+pub const DEFAULT_STATUS_TITLE: &str = "Service status";
+
+/// A heading of at most 80 characters with no control characters, or the default.
+fn page_title(raw: &str) -> String {
+    let title = raw.trim();
+    if title.is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control) {
+        DEFAULT_STATUS_TITLE.to_string()
+    } else {
+        title.to_string()
+    }
+}
 
 pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
     let failure = get("FAILURE_THRESHOLD");
@@ -142,6 +161,9 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
         emergency_disable_telegram: truthy(&get("EMERGENCY_DISABLE_TELEGRAM")),
         emergency_disable_webhook: truthy(&get("EMERGENCY_DISABLE_WEBHOOK")),
         check_history: get("CHECK_HISTORY") != "false",
+        dashboard: get("DASHBOARD_ENABLED") != "false",
+        public_status_page: get("PUBLIC_STATUS_PAGE") == "true",
+        public_status_title: page_title(&get("PUBLIC_STATUS_TITLE")),
     }
 }
 
@@ -226,6 +248,9 @@ pub const CONFIG_KEYS: &[&str] = &[
     "PRIVATE_NETWORK_PROFILE",
     "DNS_RESOLVER_URL",
     "CHECK_HISTORY",
+    "DASHBOARD_ENABLED",
+    "PUBLIC_STATUS_PAGE",
+    "PUBLIC_STATUS_TITLE",
     "RUNBOOK_BASE_URL",
     "ENVIRONMENT",
     "MARMOT_SYNC_SECONDS",

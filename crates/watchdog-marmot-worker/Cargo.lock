@@ -3188,6 +3188,7 @@ dependencies = [
 name = "watchdog-core"
 version = "0.3.0"
 dependencies = [
+ "base64",
  "chrono",
  "hex",
  "hmac 0.12.1",
