@@ -4,6 +4,7 @@ cd2bdb91f88d189134a25560927d137da433b980:tests/runtime/worker-scheduled.sh:curl-
 2278d2f6c11b297d3fc71eeb0e9c4c57511d7d4b:tests/runtime/worker-scheduled.sh:curl-auth-header:354
 014696c68ea0bdf9efd3e812200471b742f67bdd:tests/runtime/worker-scheduled.sh:curl-auth-header:257
 014696c68ea0bdf9efd3e812200471b742f67bdd:tests/runtime/worker-scheduled.sh:curl-auth-header:299
+9635a3809562af941a7337a25de633628ea753eb:tests/runtime/worker-scheduled.sh:curl-auth-header:259
 
 # Historical shared sample key in a local workerd fixture and its example.
 df4259b8cfcaf50a43a953b92b90f5009d5e1e0e:crates/watchdog-marmot-worker/interop/tests/workerd_conversation.rs:generic-api-key:538
