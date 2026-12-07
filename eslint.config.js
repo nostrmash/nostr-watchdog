@@ -26,6 +26,20 @@ export default tseslint.config(
       },
     },
   },
+  {
+    // The page script embedded in the Rust engine. It runs in a browser.
+    files: ["crates/watchdog-engine/src/ui/*.js"],
+    languageOptions: {
+      sourceType: "script",
+      globals: {
+        document: "readonly",
+        fetch: "readonly",
+        sessionStorage: "readonly",
+        setInterval: "readonly",
+        setTimeout: "readonly",
+      },
+    },
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {

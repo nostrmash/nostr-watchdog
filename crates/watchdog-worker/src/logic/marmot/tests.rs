@@ -330,6 +330,7 @@ fn an_onboarding_that_did_not_connect_says_so_and_keeps_the_operation_id() {
         body_bytes: Vec::new(),
         signature: None,
         content_type: watchdog_engine::JSON_CONTENT_TYPE,
+        headers: Vec::new(),
     };
 
     let noted = onboard_note(response, "marmot_timeout", false);
@@ -352,6 +353,7 @@ fn an_onboarding_that_did_not_connect_says_so_and_keeps_the_operation_id() {
             body_bytes: Vec::new(),
             signature: None,
             content_type: watchdog_engine::JSON_CONTENT_TYPE,
+            headers: Vec::new(),
         },
         "marmot_timeout",
         false,
