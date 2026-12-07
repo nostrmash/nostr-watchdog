@@ -1,11 +1,11 @@
 mod config;
-pub use config::configure;
+pub use config::{configure, LIVENESS_MAX_BYTES};
 
 use serde_json::{json, Value};
 
 use crate::domain::{
-    CheckKind, HttpCheckSpec, HttpStatusMap, JsonPredicate, MonitorDefinition, ProjectDefinition,
-    Severity, VendorId,
+    CheckKind, DependencyCheck, HttpCheckSpec, HttpStatusMap, JsonPredicate, LivenessFallback,
+    MonitorDefinition, ProjectDefinition, Severity, VendorId,
 };
 
 const COMMON_INTERVAL: i64 = 60;
@@ -69,7 +69,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             "ENABLE_SFS_WORKER",
             "/smartflowsocial/worker",
         ),
-        http(HttpMonitor {
+        blossom_readiness(http(HttpMonitor {
             id: "sfs-blossom",
             project_id: "smartflowsocial",
             display_name: "Blossom gateway readiness",
@@ -84,7 +84,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             max_bytes: 16_384,
             bearer_secret: None,
             status_from_body: None,
-        }),
+        })),
         http(HttpMonitor {
             id: "sfs-blastr",
             project_id: "smartflowsocial",
@@ -285,6 +285,18 @@ struct HttpMonitor<'a> {
     status_from_body: Option<HttpStatusMap>,
 }
 
+/// Longest extra time any enabled HTTP check may need beyond the default
+/// probe timeout. A runtime with a fixed cycle budget adds this to it.
+pub fn extra_probe_budget_ms(get: &impl Fn(&str) -> String, default_timeout_ms: i64) -> i64 {
+    monitors()
+        .iter()
+        .filter(|monitor| get(monitor.enable_var) == "true")
+        .filter_map(|monitor| monitor.http.as_ref())
+        .map(|spec| spec.extra_budget_ms(default_timeout_ms))
+        .max()
+        .unwrap_or(0)
+}
+
 fn http(spec: HttpMonitor<'_>) -> MonitorDefinition {
     let HttpMonitor {
         id,
@@ -323,9 +335,52 @@ fn http(spec: HttpMonitor<'_>) -> MonitorDefinition {
             max_bytes,
             bearer_secret,
             status_from_body,
+            timeout_ms: None,
+            liveness: None,
+            dependencies: Vec::new(),
+            service: None,
         }),
         version_vendor: None,
     }
+}
+
+/// Blossom's readiness can take ten seconds and names its failing
+/// dependencies; `/health` answers `OK` while the process is up.
+fn blossom_readiness(mut monitor: MonitorDefinition) -> MonitorDefinition {
+    let dependency = |name, label, errors: &[(&'static str, &'static str)]| DependencyCheck {
+        name,
+        label,
+        errors: errors.to_vec(),
+    };
+    if let Some(spec) = monitor.http.as_mut() {
+        spec.service = Some("Blossom");
+        spec.timeout_ms = Some(10_000);
+        spec.liveness = Some(LivenessFallback {
+            path: "/health",
+            expected_body: "OK",
+            timeout_ms: 1_000,
+        });
+        spec.dependencies = vec![
+            dependency("db", "database", &[]),
+            dependency(
+                "storage",
+                "R2 storage unavailable",
+                &[
+                    ("timeout", "R2 storage timed out"),
+                    ("access_denied", "R2 storage access denied"),
+                    ("network", "R2 storage network error"),
+                ],
+            ),
+            dependency(
+                "policy",
+                "upload policy unavailable",
+                &[("timeout", "upload policy timed out")],
+            ),
+            dependency("pending_commits", "pending commit backlog", &[]),
+            dependency("dead_letter_commits", "dead-letter commit backlog", &[]),
+        ];
+    }
+    monitor
 }
 
 pub fn project_by_id(id: &str) -> Option<&'static ProjectDefinition> {
@@ -378,4 +433,30 @@ pub fn telegram_chat(raw: &str, project_id: &str) -> Option<String> {
 
 pub fn known_project(id: &str) -> bool {
     project_by_id(id).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cycle_budget_grows_only_for_enabled_checks_that_need_it() {
+        let none = |_: &str| String::new();
+        assert_eq!(extra_probe_budget_ms(&none, 5_000), 0);
+
+        let plain = |key: &str| String::from(if key == "ENABLE_SFS_WEB" { "true" } else { "" });
+        assert_eq!(extra_probe_budget_ms(&plain, 5_000), 0);
+
+        // Ten seconds of readiness plus one of liveness, less the five the
+        // cycle already allows.
+        let blossom = |key: &str| {
+            String::from(if key == "ENABLE_SFS_BLOSSOM" {
+                "true"
+            } else {
+                ""
+            })
+        };
+        assert_eq!(extra_probe_budget_ms(&blossom, 5_000), 6_000);
+        assert_eq!(extra_probe_budget_ms(&blossom, 12_000), 0);
+    }
 }

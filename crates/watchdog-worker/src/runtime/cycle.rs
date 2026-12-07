@@ -52,12 +52,10 @@ pub(super) async fn run_operational_cycle(
     started: i64,
 ) {
     let http = WorkerHttp;
-    // Allow room for Blossom readiness and liveness without shortening later checks.
-    let health_budget_ms = if get("ENABLE_SFS_BLOSSOM") == "true" {
-        18_000
-    } else {
-        12_000
-    };
+    // A check with its own readiness timeout or a liveness fallback gets room
+    // for both without shortening later checks.
+    let health_budget_ms =
+        12_000 + watchdog_core::catalog::extra_probe_budget_ms(get, settings.timeout_ms).min(6_000);
     let health_deadline = started + health_budget_ms;
     notifier.deadline_ms.set(health_deadline);
     let engine = Engine {

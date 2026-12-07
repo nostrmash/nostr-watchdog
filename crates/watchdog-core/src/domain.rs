@@ -463,6 +463,48 @@ pub struct HttpCheckSpec {
     pub max_bytes: usize,
     pub bearer_secret: Option<&'static str>,
     pub status_from_body: Option<HttpStatusMap>,
+    /// How long readiness may take. `None` uses the runtime's probe timeout.
+    pub timeout_ms: Option<i64>,
+    /// Asks a second endpoint whether the service still answers when
+    /// readiness fails.
+    pub liveness: Option<LivenessFallback>,
+    /// The dependencies a 503 readiness body may name. Nothing else from that
+    /// body reaches an alert.
+    pub dependencies: Vec<DependencyCheck>,
+    /// The name probe summaries use for the service.
+    pub service: Option<&'static str>,
+}
+
+/// A cheap endpoint that tells a slow or failing service from one that is gone.
+#[derive(Clone, Debug)]
+pub struct LivenessFallback {
+    pub path: &'static str,
+    /// The trimmed response body that means the service is alive.
+    pub expected_body: &'static str,
+    pub timeout_ms: i64,
+}
+
+/// One dependency of a readiness endpoint. It has failed when the body lists
+/// `name` in `failedChecks`, or reports `checks.<name>` as `false` or
+/// `"unavailable"`.
+#[derive(Clone, Debug)]
+pub struct DependencyCheck {
+    pub name: &'static str,
+    pub label: &'static str,
+    /// Labels for known values of `checks.<name>Error`.
+    pub errors: Vec<(&'static str, &'static str)>,
+}
+
+impl HttpCheckSpec {
+    /// Time this check may need beyond the runtime's probe timeout.
+    pub fn extra_budget_ms(&self, default_timeout_ms: i64) -> i64 {
+        if self.timeout_ms.is_none() && self.liveness.is_none() {
+            return 0;
+        }
+        let readiness = self.timeout_ms.unwrap_or(default_timeout_ms);
+        let liveness = self.liveness.as_ref().map_or(0, |item| item.timeout_ms);
+        (readiness + liveness - default_timeout_ms).max(0)
+    }
 }
 
 #[derive(Clone, Debug)]

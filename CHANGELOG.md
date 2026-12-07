@@ -10,6 +10,7 @@
 - Fix update and security notices on Cloudflare. The Worker compared releases with a version only the update check itself wrote, so the installed BTCPay or Alby Hub version was never known. It now uses the version the health check reports, as the native binary does.
 - Apply the same retention on Cloudflare as on SQLite. The Worker now removes expired no-relay-list records, keeps a feed's cache row while its rate limit is active, and ages a closed incident from its close time.
 - Run the SQLite and D1 adapters from one copy of each shared SQL statement, and lint the Worker crate in CI.
+- Let any catalog HTTP check set `timeoutMs`, a `liveness` fallback, and the `dependencies` a 503 body may name. The bundled Blossom monitor now uses these fields instead of code written for its monitor id, and the Cloudflare cycle budget follows the enabled checks.
 
 ## 0.3.0 - 2026-12-07
 
