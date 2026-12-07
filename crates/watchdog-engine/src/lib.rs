@@ -1,14 +1,15 @@
 //! Shared monitoring loop. Platform crates supply HTTP and notification I/O.
 
 mod cycle;
+mod delivery;
 mod http_api;
 mod nip17;
 mod probes;
 mod updates;
 
-pub use cycle::{
-    dispatch_due, dispatch_transport, run_check_cycle, DeliveryOutcome, Dispatch, DispatchKind,
-    Engine, Notifier,
+pub use cycle::{run_check_cycle, Engine};
+pub use delivery::{
+    dispatch_due, dispatch_transport, settle_due, DeliveryOutcome, Dispatch, DispatchKind, Notifier,
 };
 pub use http_api::{
     handle, monitor_diagnostics, ApiError, ApiRequest, ApiResponse, MarmotControl,

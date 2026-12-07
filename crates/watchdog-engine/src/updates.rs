@@ -25,7 +25,8 @@ use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::status::VendorView;
 use watchdog_store::{OperationalStore, UpstreamRow, VendorCommit, VersionRow};
 
-use crate::cycle::{Engine, Notifier};
+use crate::cycle::Engine;
+use crate::delivery::Notifier;
 use crate::probes::{HttpClient, ProbeRequest, ProbeResponse};
 
 struct Feed<T> {
@@ -1086,7 +1087,7 @@ mod tests {
     use watchdog_store::{CheckCommit, OutboxRow, SqliteStore};
 
     use super::*;
-    use crate::cycle::DeliveryOutcome;
+    use crate::delivery::DeliveryOutcome;
     use crate::probes::{HttpClient, ProbeRequest, ProbeResponse};
 
     struct Scripted;

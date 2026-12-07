@@ -13,7 +13,8 @@ use watchdog_core::status::{derive_operational_status, DestinationFlags};
 use watchdog_notify::marmot_blocker;
 use watchdog_store::{HeartbeatReport, OperationalStore};
 
-use crate::cycle::{dispatch_transport, Dispatch, DispatchKind, Engine, Notifier};
+use crate::cycle::Engine;
+use crate::delivery::{dispatch_transport, Dispatch, DispatchKind, Notifier};
 
 #[derive(Clone, Debug)]
 pub enum ApiRequest {

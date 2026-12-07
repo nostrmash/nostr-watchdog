@@ -16,7 +16,7 @@ use watchdog_notify::{
 };
 use watchdog_store::{OperationalStore, OutboxRow};
 
-use crate::cycle::DeliveryOutcome;
+use crate::delivery::DeliveryOutcome;
 
 pub trait RelayIo {
     fn query_inbox(
