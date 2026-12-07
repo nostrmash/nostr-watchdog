@@ -376,6 +376,14 @@ async fn the_check_loop_runs_a_cycle_at_startup_and_stops_at_the_next_tick() {
         .unwrap();
 }
 
+#[test]
+fn the_check_loop_wakes_more_often_only_for_a_sub_minute_monitor() {
+    assert_eq!(loops::check_period([60, 300]), Duration::from_secs(60));
+    assert_eq!(loops::check_period([]), Duration::from_secs(60));
+    assert_eq!(loops::check_period([60, 59]), Duration::from_secs(10));
+    assert_eq!(loops::check_period([5]), Duration::from_secs(10));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_check_loop_that_is_already_stopped_never_runs_a_cycle() {
     let state = idle_state();
