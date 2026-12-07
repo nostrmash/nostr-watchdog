@@ -40,15 +40,15 @@ After state loss or a point-in-time restore, suspend Marmot delivery until the o
 
 ### Docker
 
-The [Orders walkthrough](../examples/orders/README.md) uses the versioned image, a mounted service catalog and an isolated fixture. To build the Linux amd64 image from source, run the following.
+The [Orders walkthrough](../examples/orders/README.md) uses the versioned image, a mounted service catalog and an isolated fixture. To build the image from source on a Linux amd64 or arm64 host, run the following.
 
 ```bash
-docker build --platform linux/amd64 -t nostr-watchdog:local .
+docker build -t nostr-watchdog:local .
 docker run --rm -p 127.0.0.1:8787:8787 -v watchdog-data:/data \
   --env-file /path/to/isolated-watchdog.env nostr-watchdog:local
 ```
 
-The shipped image supports Linux amd64. It runs as UID 10001 with `/data/watchdog.sqlite`, `/data/marmot`, and the helper at `/usr/local/bin/watchdog-marmot`. Keep the same volume when replacing a container. Keep these paths together for backup and recovery. Odin and the Rust toolchain stay in build stages. The optional `image-test-driver` stage builds the independent MDK qualification driver used in CI.
+The published image is Linux amd64. A source build produces an image for the architecture of the build host, and CI builds and tests both amd64 and arm64. The image runs as UID 10001 with `/data/watchdog.sqlite`, `/data/marmot`, and the helper at `/usr/local/bin/watchdog-marmot`. Keep the same volume when replacing a container. Keep these paths together for backup and recovery. Odin and the Rust toolchain stay in build stages. The optional `image-test-driver` stage builds the independent MDK qualification driver used in CI.
 
 ## Cloudflare install
 

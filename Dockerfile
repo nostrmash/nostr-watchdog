@@ -1,16 +1,20 @@
-# linux/amd64 only. The pinned Odin compiler is the official linux amd64 tarball.
-# A build for another architecture stops here instead of linking a binary that
-# cannot run.
-FROM --platform=linux/amd64 rust:1.100.0-bookworm AS build
-ARG TARGETARCH=amd64
-RUN test "$TARGETARCH" = "amd64" || (echo "unsupported architecture: $TARGETARCH (linux/amd64 only)" && exit 1)
+# Builds for the architecture of the build platform: linux/amd64 or linux/arm64.
+# Odin publishes a pinned compiler tarball for each. A build for any other
+# architecture stops here instead of linking a binary that cannot run.
+FROM rust:1.100.0-bookworm AS build
 WORKDIR /src
-RUN apt-get update \
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) odin_sha256=c3c8b095621fd0c75f7f73e3a0829f1b4d45324225f20ba11ed8dc4da310a8ab ;; \
+         arm64) odin_sha256=99c43e9670a285901d6cfee5f56197b74c7d6f7c537b35ecba0c1b44ac2e4df8 ;; \
+         *) echo "unsupported architecture: $arch (linux/amd64 and linux/arm64 only)" >&2; exit 1 ;; \
+       esac \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates clang curl \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL -o /tmp/odin.tar.gz \
-        https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-linux-amd64-dev-2026-10.tar.gz \
-    && echo "c3c8b095621fd0c75f7f73e3a0829f1b4d45324225f20ba11ed8dc4da310a8ab  /tmp/odin.tar.gz" | sha256sum -c - \
+        "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-linux-${arch}-dev-2026-10.tar.gz" \
+    && echo "${odin_sha256}  /tmp/odin.tar.gz" | sha256sum -c - \
     && mkdir -p /opt/odin \
     && tar -xzf /tmp/odin.tar.gz -C /opt/odin --strip-components=1 \
     && rm /tmp/odin.tar.gz \
@@ -39,7 +43,7 @@ FROM scratch AS image-test-driver
 COPY --from=image-test-driver-build /out/fixture_exchange /out/fixture_exchange
 ENTRYPOINT ["/out/fixture_exchange"]
 
-FROM --platform=linux/amd64 debian:bookworm-slim
+FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
