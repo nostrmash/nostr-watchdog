@@ -1450,7 +1450,7 @@ struct KillProcess(u32);
 impl Drop for KillProcess {
     fn drop(&mut self) {
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", self.0)])
+            .args(["-KILL", "--", &format!("-{}", self.0)])
             .status();
     }
 }
@@ -1531,7 +1531,7 @@ fn start_workerd(worker_dir: &Path, persist: &Path) -> Child {
 fn stop_child(child: &mut Child) {
     let pid = child.id();
     let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
+        .args(["-KILL", "--", &format!("-{pid}")])
         .status();
     let _ = child.kill();
     let _ = child.wait();
