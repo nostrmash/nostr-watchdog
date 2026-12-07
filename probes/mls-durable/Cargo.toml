@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Unlicense"
 publish = false
-rust-version = "1.91"
+rust-version = "1.94"
 description = "OpenMLS group persisted in a Durable Object SQLite database. Not the production Worker."
 
 [lib]

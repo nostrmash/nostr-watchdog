@@ -72,6 +72,56 @@ jobs:
           cargo audit --file crates/watchdog-marmot/Cargo.lock
           cargo audit --file crates/watchdog-marmot-worker/Cargo.lock
 
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: llvm-tools
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.4 --locked
+
+      # Host line coverage of the main workspace. The wasm32-only Worker
+      # handlers and D1 adapter are not compiled here; the workerd job runs
+      # them. Raise the floor when coverage rises and never lower it.
+      - name: Test coverage
+        run: cargo llvm-cov --locked --workspace --summary-only --fail-under-lines 80
+
+  minimum-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml, so each step builds
+      # with the rust-version its manifest declares.
+      - name: Install the declared minimum toolchains
+        run: |
+          rustup toolchain install 1.91.0 1.94.0 --profile minimal \
+            --target wasm32-unknown-unknown --component llvm-tools
+
+      - name: Main workspace on Rust 1.91
+        env:
+          RUSTUP_TOOLCHAIN: "1.91.0"
+        run: |
+          cargo check --locked --workspace --all-targets
+          cargo check --locked -p watchdog-worker --target wasm32-unknown-unknown
+
+      - name: Marmot Worker workspace on Rust 1.94
+        env:
+          RUSTUP_TOOLCHAIN: "1.94.0"
+        run: |
+          cargo check --locked --manifest-path crates/watchdog-marmot-worker/Cargo.toml --workspace --all-targets
+          cargo check --locked --manifest-path crates/watchdog-marmot-worker/worker/Cargo.toml --target wasm32-unknown-unknown
+
   wasm-worker:
     runs-on: ubuntu-latest
     timeout-minutes: 20

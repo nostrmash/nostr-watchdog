@@ -7,7 +7,7 @@ description = "Official MDK session for the native Nostr Watchdog."
 edition = "2021"
 license = "Unlicense"
 publish = false
-rust-version = "1.91"
+rust-version = "1.94"
 
 [[bin]]
 name = "watchdog-marmot"
