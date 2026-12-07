@@ -294,12 +294,12 @@ mod tests {
         );
         assert_eq!(
             target(
-                r#"{"orders": {"format": "pagerduty", "routingKey": "R0UTINGKEY0123456789abcdefghijkl"}}"#
+                r#"{"orders": {"format": "pagerduty", "routingKey": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}}"#
             ),
             Some(WebhookTarget {
                 url: PAGERDUTY_EVENTS_URL.into(),
                 format: WebhookFormat::PagerDuty,
-                routing_key: Some("R0UTINGKEY0123456789abcdefghijkl".into()),
+                routing_key: Some("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1".into()),
             })
         );
         assert_eq!(

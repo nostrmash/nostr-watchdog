@@ -14,3 +14,7 @@ d2d6e9a95b50ab7772111bf6e0f5347337cba133:probes/mdk-engine/Cargo.lock:generic-ap
 c581fc74613646080e68f94046d9de27e47416a6:crates/watchdog-marmot-worker/Cargo.lock:generic-api-key:1557
 81c756003d85d4e79bf57068fc6afe3092ef6fa4:probes/mls-durable/Cargo.lock:generic-api-key:1084
 890bce59c4679cc81dc8fe9520d9e628ba62f9fb:crates/watchdog-marmot/Cargo.lock:generic-api-key:2409
+
+# Placeholder PagerDuty routing keys in the webhook documentation and a test.
+b8497eb4223fd79768961223ad9d8dbb4f1ad844:docs/configuration.md:generic-api-key:32
+b8497eb4223fd79768961223ad9d8dbb4f1ad844:crates/watchdog-core/src/webhook.rs:generic-api-key:297
