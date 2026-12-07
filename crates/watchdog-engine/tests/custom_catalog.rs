@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use watchdog_core::{catalog, clock::ManualClock, settings::load_settings};
+use watchdog_core::{catalog, clock::ManualClock, domain::AlertClass, settings::load_settings};
 use watchdog_engine::{
     handle, run_check_cycle, ApiRequest, DeliveryOutcome, HttpClient, Notifier, ProbeRequest,
     ProbeResponse,
@@ -129,8 +129,8 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
         )
         .unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().any(|r| r.alert_class == "outage"));
-    assert!(rows.iter().any(|r| r.alert_class == "recovery"));
+    assert!(rows.iter().any(|r| r.alert_class == AlertClass::Outage));
+    assert!(rows.iter().any(|r| r.alert_class == AlertClass::Recovery));
     assert!(rows[0].incident_id.is_some());
     assert_eq!(rows[0].incident_id, rows[1].incident_id);
     assert!(rows.iter().all(|r| r.project_id == "orders"

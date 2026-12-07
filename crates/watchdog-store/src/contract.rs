@@ -4,7 +4,9 @@
 //! `Send` would reject D1 futures. The native process runs these calls on a
 //! current-thread local task.
 
-use watchdog_core::domain::{AlertDraft, CheckResult, DeliveryState, MonitorMemory, Notice};
+use watchdog_core::domain::{
+    AlertDraft, CheckResult, DeliveryState, Destination, MonitorMemory, Notice,
+};
 use watchdog_core::status::{StatusSnapshot, VendorView};
 
 use crate::model::{
@@ -213,7 +215,11 @@ pub trait OperationalStore {
         now: i64,
         fallback: Option<&AlertDraft>,
     ) -> Result<bool, StoreError>;
-    async fn expedite_destination(&self, destination: &str, now: i64) -> Result<usize, StoreError>;
+    async fn expedite_destination(
+        &self,
+        destination: Destination,
+        now: i64,
+    ) -> Result<usize, StoreError>;
     async fn record_onboarding(
         &self,
         project_id: &str,

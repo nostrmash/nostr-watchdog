@@ -1,4 +1,5 @@
-use crate::domain::clamp_i64;
+use crate::delivery::{MessageState, PushState};
+use crate::domain::{clamp_i64, AlertClass, Destination};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TelegramMode {
@@ -294,7 +295,7 @@ pub fn config_alias(key: &str) -> Option<&'static str> {
 pub fn logical_notification_key(dedupe_key: &str) -> &str {
     match dedupe_key.rsplit_once(':') {
         Some((head, tail))
-            if matches!(tail, "nostr" | "marmot" | "telegram") && !head.is_empty() =>
+            if crate::domain::Destination::parse(tail).is_some() && !head.is_empty() =>
         {
             head
         }
@@ -406,26 +407,20 @@ pub fn queued_transport(
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     project_id: &str,
-    destination: &str,
+    destination: Destination,
     severity: crate::domain::Severity,
-    alert_class: &str,
+    alert_class: AlertClass,
     availability: TransportAvailability,
 ) -> QueuedTransport {
-    let emergency = match destination {
-        "nostr" => settings.emergency_disable_nip17,
-        "marmot" => settings.emergency_disable_marmot,
-        "telegram" => settings.emergency_disable_telegram,
-        _ => true,
-    };
-    if alert_class == "test" {
+    let emergency = emergency_disabled(settings, destination);
+    if alert_class == AlertClass::Test {
         if emergency || explicitly_disabled(get, project_id, destination) {
             return QueuedTransport::Suppress;
         }
         let configured = match destination {
-            "nostr" => settings.nip17_enabled,
-            "marmot" => marmot_enabled_for(settings, get, project_id),
-            "telegram" => availability != TransportAvailability::NotConfigured,
-            _ => false,
+            Destination::Nostr => settings.nip17_enabled,
+            Destination::Marmot => marmot_enabled_for(settings, get, project_id),
+            Destination::Telegram => availability != TransportAvailability::NotConfigured,
         };
         if !configured || availability == TransportAvailability::NotConfigured {
             return QueuedTransport::Suppress;
@@ -449,11 +444,11 @@ pub fn queued_transport(
             QueuedTransport::Suppress
         };
     }
+    let route = route_for(settings, get, project_id, severity);
     let allowed = match destination {
-        "nostr" => route_for(settings, get, project_id, severity).nip17,
-        "marmot" => route_for(settings, get, project_id, severity).marmot,
-        "telegram" => route_for(settings, get, project_id, severity).telegram,
-        _ => false,
+        Destination::Nostr => route.nip17,
+        Destination::Marmot => route.marmot,
+        Destination::Telegram => route.telegram,
     };
     if !allowed {
         return if fallback_wanted(
@@ -476,13 +471,30 @@ pub fn queued_transport(
     }
 }
 
-fn explicitly_disabled(get: &impl Fn(&str) -> String, project_id: &str, destination: &str) -> bool {
-    let transport = match destination {
-        "nostr" => "NIP17",
-        "marmot" => "MARMOT",
-        "telegram" => "TELEGRAM",
-        _ => return true,
-    };
+/// The operator's emergency switch for one transport.
+pub fn emergency_disabled(settings: &Settings, destination: Destination) -> bool {
+    match destination {
+        Destination::Nostr => settings.emergency_disable_nip17,
+        Destination::Marmot => settings.emergency_disable_marmot,
+        Destination::Telegram => settings.emergency_disable_telegram,
+    }
+}
+
+/// The transport's name in `NOTIFY_<PROJECT>_<TRANSPORT>`.
+fn route_key(destination: Destination) -> &'static str {
+    match destination {
+        Destination::Nostr => "NIP17",
+        Destination::Marmot => "MARMOT",
+        Destination::Telegram => "TELEGRAM",
+    }
+}
+
+fn explicitly_disabled(
+    get: &impl Fn(&str) -> String,
+    project_id: &str,
+    destination: Destination,
+) -> bool {
+    let transport = route_key(destination);
     let project = project_id.to_ascii_uppercase().replace('-', "_");
     matches!(
         get(&format!("NOTIFY_{project}_{transport}"))
@@ -497,12 +509,12 @@ pub fn fallback_wanted(
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     project_id: &str,
-    destination: &str,
+    destination: Destination,
     severity: crate::domain::Severity,
-    alert_class: &str,
+    alert_class: AlertClass,
 ) -> bool {
-    !matches!(alert_class, "test" | "transport_health")
-        && matches!(destination, "nostr" | "marmot")
+    !matches!(alert_class, AlertClass::Test | AlertClass::TransportHealth)
+        && matches!(destination, Destination::Nostr | Destination::Marmot)
         && severity == crate::domain::Severity::Critical
         && settings.telegram_mode == TelegramMode::NostrFallback
         && !settings.emergency_disable_telegram
@@ -514,30 +526,39 @@ pub fn fallback_required(
     hold_attempt: bool,
     message_state: Option<&str>,
     push_state: Option<&str>,
-    destination: &str,
+    destination: Destination,
     severity: crate::domain::Severity,
 ) -> bool {
-    if destination == "telegram" || severity != crate::domain::Severity::Critical {
+    if destination == Destination::Telegram || severity != crate::domain::Severity::Critical {
         return false;
     }
-    let pending = matches!(message_state, Some("accepted_pending"));
-    let push_unknown = destination == "marmot"
+    let message = message_state.and_then(MessageState::parse);
+    let pending = message == Some(MessageState::AcceptedPending);
+    // An absent push state is unknown. A name the parser does not recognize
+    // is not treated as evidence either way.
+    let push_open = match push_state {
+        None => true,
+        Some(raw) => matches!(
+            PushState::parse(raw),
+            Some(
+                PushState::Unknown
+                    | PushState::Unobservable
+                    | PushState::Pending
+                    | PushState::Prepared
+                    | PushState::PublicationAttempted
+                    | PushState::Rejected
+                    | PushState::TerminalFailure
+                    | PushState::Expired
+                    | PushState::TokenUnavailable
+                    | PushState::NotAttempted
+            )
+        ),
+    };
+    let push_unknown = destination == Destination::Marmot
+        && push_open
         && matches!(
-            push_state,
-            None | Some("unknown")
-                | Some("unobservable")
-                | Some("pending")
-                | Some("prepared")
-                | Some("publication_attempted")
-                | Some("rejected")
-                | Some("terminal_failure")
-                | Some("expired")
-                | Some("token_unavailable")
-                | Some("not_attempted")
-        )
-        && matches!(
-            message_state,
-            Some("accepted" | "accepted_pending" | "relay_accepted")
+            message,
+            Some(MessageState::AcceptedPending | MessageState::RelayAccepted)
         );
     !outcome_accepted || pending || (hold_attempt && pending) || push_unknown
 }
@@ -585,6 +606,61 @@ mod tests {
         assert!(!smartflow.nip17);
         assert!(smartflow.marmot);
         assert!(nostrmash.nip17);
+    }
+
+    #[test]
+    fn a_critical_alert_needs_a_fallback_until_delivery_is_known() {
+        use crate::domain::Severity::{Critical, Warning};
+        use Destination::{Marmot, Nostr, Telegram};
+        let needs = |accepted, message, push, destination, severity| {
+            fallback_required(accepted, false, message, push, destination, severity)
+        };
+        let accepted = Some("relay_accepted");
+
+        assert!(needs(true, accepted, None, Marmot, Critical));
+        assert!(needs(
+            true,
+            accepted,
+            Some("token_unavailable"),
+            Marmot,
+            Critical
+        ));
+        assert!(needs(
+            true,
+            Some("accepted"),
+            Some("unknown"),
+            Marmot,
+            Critical
+        ));
+        assert!(!needs(
+            true,
+            accepted,
+            Some("relay_accepted"),
+            Marmot,
+            Critical
+        ));
+        assert!(!needs(
+            true,
+            accepted,
+            Some("not_required"),
+            Marmot,
+            Critical
+        ));
+        // A push name this build does not know is not evidence of a problem.
+        assert!(!needs(
+            true,
+            accepted,
+            Some("later_state"),
+            Marmot,
+            Critical
+        ));
+
+        assert!(!needs(true, accepted, None, Nostr, Critical));
+        assert!(needs(true, Some("accepted_pending"), None, Nostr, Critical));
+        assert!(needs(false, None, None, Nostr, Critical));
+
+        assert!(!needs(false, None, None, Telegram, Critical));
+        assert!(!needs(false, None, None, Marmot, Warning));
     }
 
     #[test]

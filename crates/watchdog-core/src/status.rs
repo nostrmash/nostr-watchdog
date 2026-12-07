@@ -364,7 +364,7 @@ fn delivery_counts(
             None => enabled_ids.contains(row.monitor_id.as_str()),
         };
         if !active {
-            if row.state == "failed" {
+            if row.state == crate::domain::DeliveryState::Failed.as_str() {
                 inactive += row.count;
             }
             continue;

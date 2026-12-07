@@ -7,6 +7,7 @@ use std::time::Duration;
 use futures_util::{future::Either, StreamExt};
 use serde_json::Value;
 use watchdog_core::clock::SystemClock;
+use watchdog_core::domain::Destination;
 use watchdog_core::marmot_conversation::{configured_recipient, ConversationConfig};
 use watchdog_core::marmot_failure::{Admission, Code, Failure, Stage};
 use watchdog_core::settings::{
@@ -220,7 +221,7 @@ async fn inspect_marmot_operation(
     id: &str,
 ) -> Result<Response> {
     let row = match store.read_alert(id).await {
-        Ok(Some(row)) if row.destination == "marmot" => row,
+        Ok(Some(row)) if row.destination == Destination::Marmot => row,
         Ok(_) => return Response::error("not_found", 404),
         Err(_) => return Response::error("outbox_unavailable", 503),
     };
@@ -614,9 +615,9 @@ async fn run_operational_cycle(
     let message_deadline = health_deadline + 5_000;
     notifier.deadline_ms.set(message_deadline);
     for (destination, critical, other) in [
-        ("telegram", 2_usize, 1_usize),
-        ("nostr", 2, 1),
-        ("marmot", 1, 1),
+        (Destination::Telegram, 2_usize, 1_usize),
+        (Destination::Nostr, 2, 1),
+        (Destination::Marmot, 1, 1),
     ] {
         if message_deadline.saturating_sub(now_ms()) < 1_500 {
             break;
@@ -647,7 +648,7 @@ async fn run_operational_cycle(
         get,
         notifier,
         &SystemClock,
-        "telegram",
+        Destination::Telegram,
         1,
         0,
         push_deadline,
@@ -665,7 +666,7 @@ async fn run_operational_cycle(
             get,
             notifier,
             &SystemClock,
-            "marmot",
+            Destination::Marmot,
             1,
             0,
             push_deadline,

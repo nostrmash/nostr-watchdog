@@ -1,7 +1,7 @@
 use nostr::prelude::Keys;
 use rusqlite::Connection;
 use serde_json::json;
-use watchdog_core::{clock::ManualClock, settings::load_settings};
+use watchdog_core::{clock::ManualClock, domain::AlertClass, settings::load_settings};
 use watchdog_engine::{
     handle, run_check_cycle, ApiRequest, ApiResponse, DeliveryOutcome, HttpClient, Notifier,
     ProbeRequest, ProbeResponse,
@@ -186,7 +186,7 @@ async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
         )
         .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].alert_class, "escalation");
+    assert_eq!(rows[0].alert_class, AlertClass::Escalation);
     assert_eq!(rows[0].payload_text, format!("🔴 Escalated to critical · SmartFlowSocial worker loop\nSmartFlowSocial\nIncident · {}", warning.id));
     assert_eq!(
         rows[0].dedupe_key,
@@ -213,9 +213,10 @@ async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
             "test",
         )
         .unwrap();
-    assert!(recovery.iter().any(
-        |r| r.alert_class == "recovery" && r.incident_id.as_deref() == Some(outage.id.as_str())
-    ));
+    assert!(recovery
+        .iter()
+        .any(|r| r.alert_class == AlertClass::Recovery
+            && r.incident_id.as_deref() == Some(outage.id.as_str())));
 }
 
 #[tokio::test]

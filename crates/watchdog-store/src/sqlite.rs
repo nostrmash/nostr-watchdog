@@ -17,7 +17,8 @@ const UPSTREAM_RETENTION_MS: i64 = 7 * 86_400_000;
 
 use crate::model::{
     ClaimOwnership, CommitOutcome, FailedAlert, HeartbeatStored, HeartbeatWrite, LoadedMemory,
-    MarmotProjectRow, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
+    MarmotProjectRow, OnboardReceipt, OutboxLabels, OutboxRow, RetryMode, StoreError, UpstreamRow,
+    VersionRow,
 };
 use crate::{incident_sql, OperationalStore};
 
@@ -700,11 +701,18 @@ impl SqliteStore {
                 params![claim_until, token, runtime_id, now, id],
             )?;
             if changed > 0 {
-                if let Some(mut row) = read_outbox(&conn, &id)? {
-                    row.claim_token = Some(token);
-                    row.claim_until = Some(claim_until);
-                    row.state = DeliveryState::Retrying.as_str().to_string();
-                    claimed.push(row);
+                match read_outbox(&conn, &id) {
+                    Ok(Some(mut row)) => {
+                        row.claim_token = Some(token);
+                        row.claim_until = Some(claim_until);
+                        row.state = DeliveryState::Retrying;
+                        claimed.push(row);
+                    }
+                    Ok(None) => {}
+                    Err(StoreError::Invalid) => {
+                        conn.execute(crate::FAIL_INVALID_ROW, params![now, id, token])?;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -877,25 +885,17 @@ impl SqliteStore {
 
     pub fn retry_dead_letter(&self, id: &str, now: i64) -> Result<RetryMode, StoreError> {
         let conn = self.lock()?;
-        let existing: Option<(String, Option<String>, Option<String>)> = conn
+        let existing: Option<(String, Option<String>)> = conn
             .query_row(
-                "SELECT destination, envelope_json, message_state FROM alert_outbox WHERE id = ?1 AND state = 'failed'",
+                "SELECT destination, envelope_json FROM alert_outbox WHERE id = ?1 AND state = 'failed'",
                 params![id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some((destination, envelope, message_state)) = existing else {
+        let Some((destination, envelope)) = existing else {
             return Ok(RetryMode::Missing);
         };
-        let mode = match destination.as_str() {
-            "marmot" => RetryMode::Reconcile,
-            "telegram" => RetryMode::SameOperation,
-            "nostr" if envelope.is_some() => RetryMode::SameOperation,
-            "nostr" => RetryMode::NewSubmission,
-            _ if envelope.is_some() => RetryMode::SameOperation,
-            _ => RetryMode::NewSubmission,
-        };
-        let _ = message_state;
+        let mode = RetryMode::for_failed(Destination::parse(&destination), envelope.is_some());
         conn.execute(
             "UPDATE alert_outbox
              SET state = 'queued', next_attempt_at = ?1, claim_until = NULL, claim_token = NULL,
@@ -1790,13 +1790,17 @@ impl SqliteStore {
         Ok(true)
     }
 
-    pub fn expedite_destination(&self, destination: &str, now: i64) -> Result<usize, StoreError> {
+    pub fn expedite_destination(
+        &self,
+        destination: Destination,
+        now: i64,
+    ) -> Result<usize, StoreError> {
         Ok(self.lock()?.execute(
             "UPDATE alert_outbox SET next_attempt_at = ?1, updated_at = ?1
              WHERE destination = ?2 AND state IN ('queued', 'retrying')
                AND (claim_until IS NULL OR claim_until < ?1)
                AND next_attempt_at > ?1",
-            params![now, destination],
+            params![now, destination.as_str()],
         )?)
     }
 
@@ -2065,16 +2069,24 @@ fn read_outbox(conn: &Connection, id: &str) -> Result<Option<OutboxRow>, StoreEr
          FROM alert_outbox WHERE id = ?1",
         params![id],
         |row| {
-            Ok(OutboxRow {
+            let Some(labels) = OutboxLabels::parse(
+                &row.get::<_, String>(1)?,
+                &row.get::<_, String>(6)?,
+                &row.get::<_, String>(7)?,
+                &row.get::<_, String>(8)?,
+            ) else {
+                return Ok(None);
+            };
+            Ok(Some(OutboxRow {
                 id: row.get(0)?,
-                alert_class: row.get(1)?,
+                alert_class: labels.alert_class,
                 incident_id: row.get(2)?,
                 monitor_id: row.get(3)?,
                 project_id: row.get(4)?,
                 dedupe_key: row.get(5)?,
-                destination: row.get(6)?,
-                severity: row.get(7)?,
-                state: row.get(8)?,
+                destination: labels.destination,
+                severity: labels.severity,
+                state: labels.state,
                 payload_text: row.get(9)?,
                 envelope_json: row.get(10)?,
                 attempt_count: row.get(11)?,
@@ -2124,16 +2136,12 @@ fn read_outbox(conn: &Connection, id: &str) -> Result<Option<OutboxRow>, StoreEr
                 evidence: row.get(55)?,
                 transport_disposition: row.get(56)?,
                 transport_updated_at: row.get(57)?,
-            })
+            }))
         },
     )
-    .optional()
-    .map_err(StoreError::from)
-}
-
-#[allow(dead_code)]
-fn _enum_markers(class: AlertClass, destination: Destination) -> (&'static str, &'static str) {
-    (class.as_str(), destination.as_str())
+    .optional()?
+    .map(|row| row.ok_or(StoreError::Invalid))
+    .transpose()
 }
 
 impl OperationalStore for SqliteStore {
@@ -2528,7 +2536,11 @@ impl OperationalStore for SqliteStore {
     ) -> Result<bool, StoreError> {
         SqliteStore::settle_one(self, id, now, fallback)
     }
-    async fn expedite_destination(&self, destination: &str, now: i64) -> Result<usize, StoreError> {
+    async fn expedite_destination(
+        &self,
+        destination: Destination,
+        now: i64,
+    ) -> Result<usize, StoreError> {
         SqliteStore::expedite_destination(self, destination, now)
     }
     async fn record_onboarding(
@@ -3012,6 +3024,56 @@ mod tests {
             severity: Severity::Critical,
             text: "down".to_string(),
         }
+    }
+
+    #[test]
+    fn a_row_with_an_unknown_name_fails_alone_and_does_not_block_the_queue() {
+        let store = SqliteStore::memory().unwrap();
+        store
+            .insert_alert(&draft("bad", Destination::Telegram, "bad"), 10)
+            .unwrap();
+        store
+            .insert_alert(&draft("good", Destination::Telegram, "good"), 11)
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE alert_outbox SET severity = 'urgent' WHERE id = 'bad'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.read_outbox_row("bad"),
+            Err(StoreError::Invalid)
+        ));
+
+        let claimed = store
+            .claim_outbox(20, 1_000, Some("telegram"), 5, "delivery", 0, "runtime-a")
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, "good");
+        assert_eq!(claimed[0].destination, Destination::Telegram);
+        assert_eq!(claimed[0].severity, Severity::Critical);
+        assert_eq!(claimed[0].alert_class, AlertClass::Outage);
+        assert_eq!(claimed[0].state, DeliveryState::Retrying);
+
+        let (state, error, token): (String, Option<String>, Option<String>) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state, last_error, claim_token FROM alert_outbox WHERE id = 'bad'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert_eq!(error.as_deref(), Some(crate::INVALID_ROW_ERROR));
+        assert_eq!(token, None);
+        assert!(store
+            .claim_outbox(30, 1_000, Some("telegram"), 5, "delivery", 0, "runtime-b")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -3675,7 +3737,7 @@ mod tests {
             )
             .unwrap());
         let row = store.read_outbox_row("alt_block").unwrap().unwrap();
-        assert_eq!(row.state, "retrying");
+        assert_eq!(row.state, DeliveryState::Retrying);
         assert!(row.claim_token.is_some());
         assert!(store.read_outbox_row("alt_block_tg").unwrap().is_none());
     }
@@ -3710,7 +3772,7 @@ mod tests {
         );
         assert!(store.settle_one("alt_age", now, Some(&fallback)).unwrap());
         let row = store.read_outbox_row("alt_age").unwrap().unwrap();
-        assert_eq!(row.state, "failed");
+        assert_eq!(row.state, DeliveryState::Failed);
         assert_eq!(row.message_state.as_deref(), Some("completion_unknown"));
         assert!(row.claim_token.is_none());
         assert!(row.settled_at.is_some());

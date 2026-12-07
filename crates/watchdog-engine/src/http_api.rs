@@ -449,7 +449,6 @@ async fn test_alert<S: OperationalStore, N: Notifier, C: Clock>(
         Err(_) => return json_response(500, json!({"error": "internal_error"})),
         Ok(true) => {}
     }
-    let destination = alert.destination.as_str();
     // Scheduled mode qualifies the ordinary outbox dispatcher without an
     // inline send hiding scheduler or claim failures.
     let scheduled = alert.destination == Destination::Marmot
@@ -461,7 +460,7 @@ async fn test_alert<S: OperationalStore, N: Notifier, C: Clock>(
             get,
             notifier,
             clock,
-            destination,
+            alert.destination,
             1,
             1,
             now.saturating_add(4_000),
@@ -625,8 +624,8 @@ async fn alert_status<S: OperationalStore>(
         json!({
             "id": row.id,
             "projectId": row.project_id,
-            "transport": row.destination,
-            "status": row.state,
+            "transport": row.destination.as_str(),
+            "status": row.state.as_str(),
             "messageState": row.message_state,
             "pushState": row.push_state,
             "attempts": row.attempt_count,

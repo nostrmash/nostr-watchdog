@@ -8,8 +8,8 @@
 use serde_json::Value;
 use wasm_bindgen::JsValue;
 use watchdog_core::domain::{
-    AlertDraft, CheckResult, DeliveryState, IncidentKind, MonitorMemory, MonitorStatus, Notice,
-    NoticeEvent, OpenIncident, Severity,
+    AlertDraft, CheckResult, DeliveryState, Destination, IncidentKind, MonitorMemory,
+    MonitorStatus, Notice, NoticeEvent, OpenIncident, Severity,
 };
 use watchdog_core::status::{
     ErrorCount, HeartbeatView, OutboxCount, RunView, StateView, StatusSnapshot, VendorView,
@@ -845,11 +845,22 @@ impl OperationalStore for D1Store<'_> {
                 )
                 .await?;
             if changed > 0 {
-                if let Some(mut row) = self.read_outbox(&id).await? {
-                    row.claim_token = Some(token);
-                    row.claim_until = Some(claim_until);
-                    row.state = DeliveryState::Retrying.as_str().to_string();
-                    claimed.push(row);
+                match self.read_outbox(&id).await {
+                    Ok(Some(mut row)) => {
+                        row.claim_token = Some(token);
+                        row.claim_until = Some(claim_until);
+                        row.state = DeliveryState::Retrying;
+                        claimed.push(row);
+                    }
+                    Ok(None) => {}
+                    Err(StoreError::Invalid) => {
+                        self.run(
+                            watchdog_store::FAIL_INVALID_ROW,
+                            &[number(now), text(&id), text(&token)],
+                        )
+                        .await?;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -978,23 +989,17 @@ impl OperationalStore for D1Store<'_> {
     ) -> Result<watchdog_store::RetryMode, StoreError> {
         let existing = self
             .first(
-                "SELECT destination, envelope_json, message_state FROM alert_outbox WHERE id = ?1 AND state = 'failed'",
+                "SELECT destination, envelope_json FROM alert_outbox WHERE id = ?1 AND state = 'failed'",
                 &[text(id)],
             )
             .await?;
         let Some(row) = existing else {
             return Ok(watchdog_store::RetryMode::Missing);
         };
-        let destination = as_text(&row["destination"]);
-        let envelope = row["envelope_json"].as_str().is_some();
-        let mode = match destination.as_str() {
-            "marmot" => watchdog_store::RetryMode::Reconcile,
-            "telegram" => watchdog_store::RetryMode::SameOperation,
-            "nostr" if envelope => watchdog_store::RetryMode::SameOperation,
-            "nostr" => watchdog_store::RetryMode::NewSubmission,
-            _ if envelope => watchdog_store::RetryMode::SameOperation,
-            _ => watchdog_store::RetryMode::NewSubmission,
-        };
+        let mode = watchdog_store::RetryMode::for_failed(
+            row["destination"].as_str().and_then(Destination::parse),
+            row["envelope_json"].as_str().is_some(),
+        );
         self.run(
             "UPDATE alert_outbox
              SET state = 'queued', next_attempt_at = ?1, claim_until = NULL, claim_token = NULL,
@@ -1980,12 +1985,16 @@ impl OperationalStore for D1Store<'_> {
         Ok(won)
     }
 
-    async fn expedite_destination(&self, destination: &str, now: i64) -> Result<usize, StoreError> {
+    async fn expedite_destination(
+        &self,
+        destination: Destination,
+        now: i64,
+    ) -> Result<usize, StoreError> {
         self.run(
             "UPDATE alert_outbox SET next_attempt_at = ?1, updated_at = ?1
              WHERE destination = ?2 AND state IN ('queued', 'retrying')
                AND (claim_until IS NULL OR claim_until < ?1) AND next_attempt_at > ?1",
-            &[number(now), text(destination)],
+            &[number(now), text(destination.as_str())],
         )
         .await
     }
@@ -2156,10 +2165,10 @@ pub async fn schema_ready(db: &D1Database) -> Result<(), StoreError> {
 
 impl D1Store<'_> {
     async fn read_outbox(&self, id: &str) -> Result<Option<OutboxRow>, StoreError> {
-        Ok(self
-            .first("SELECT * FROM alert_outbox WHERE id = ?1", &[text(id)])
+        self.first("SELECT * FROM alert_outbox WHERE id = ?1", &[text(id)])
             .await?
-            .map(outbox_row))
+            .map(outbox_row)
+            .transpose()
     }
 }
 
@@ -2463,17 +2472,24 @@ fn fence_alert(id: &str, dedupe: &str, destination: &str) -> AlertDraft {
     }
 }
 
-fn outbox_row(row: Value) -> OutboxRow {
-    OutboxRow {
+fn outbox_row(row: Value) -> Result<OutboxRow, StoreError> {
+    let labels = watchdog_store::OutboxLabels::parse(
+        row["alert_class"].as_str().unwrap_or_default(),
+        row["destination"].as_str().unwrap_or_default(),
+        row["severity"].as_str().unwrap_or_default(),
+        row["state"].as_str().unwrap_or_default(),
+    )
+    .ok_or(StoreError::Invalid)?;
+    Ok(OutboxRow {
         id: as_text(&row["id"]),
-        alert_class: as_text(&row["alert_class"]),
+        alert_class: labels.alert_class,
         incident_id: row["incident_id"].as_str().map(str::to_string),
         monitor_id: as_text(&row["monitor_id"]),
         project_id: as_text(&row["project_id"]),
         dedupe_key: as_text(&row["dedupe_key"]),
-        destination: as_text(&row["destination"]),
-        severity: as_text(&row["severity"]),
-        state: as_text(&row["state"]),
+        destination: labels.destination,
+        severity: labels.severity,
+        state: labels.state,
         payload_text: as_text(&row["payload_text"]),
         attempt_count: as_i64(&row["attempt_count"]),
         next_attempt_at: as_i64(&row["next_attempt_at"]),
@@ -2523,5 +2539,5 @@ fn outbox_row(row: Value) -> OutboxRow {
         evidence: row["evidence"].as_str().map(str::to_string),
         transport_disposition: row["transport_disposition"].as_str().map(str::to_string),
         transport_updated_at: as_opt_i64(&row["transport_updated_at"]),
-    }
+    })
 }

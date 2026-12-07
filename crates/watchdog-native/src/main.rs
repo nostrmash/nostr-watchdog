@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 use tracing::info;
 use watchdog_core::catalog::telegram_chat;
 use watchdog_core::clock::SystemClock;
+use watchdog_core::domain::Destination;
 use watchdog_core::settings::load_settings;
 use watchdog_engine::{
     handle, run_update_cycle, ApiRequest, ApiResponse, DeliveryOutcome, HttpClient, Notifier,
@@ -217,7 +218,7 @@ async fn main() {
         state.clone(),
         stop.clone(),
         runtime_id.clone(),
-        "telegram",
+        Destination::Telegram,
         15,
         2,
         1,
@@ -226,7 +227,7 @@ async fn main() {
         state.clone(),
         stop.clone(),
         runtime_id.clone(),
-        "nostr",
+        Destination::Nostr,
         15,
         2,
         1,
@@ -235,7 +236,7 @@ async fn main() {
         state.clone(),
         stop.clone(),
         runtime_id.clone(),
-        "marmot",
+        Destination::Marmot,
         15,
         1,
         1,
@@ -324,7 +325,7 @@ async fn transport_loop(
     state: Arc<AppState>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     runtime_id: Arc<String>,
-    destination: &'static str,
+    destination: Destination,
     every_seconds: u64,
     critical: usize,
     other: usize,
@@ -359,7 +360,7 @@ async fn transport_loop(
         )
         .await
         {
-            tracing::error!(%error, %destination, "dispatch failed");
+            tracing::error!(%error, destination = destination.as_str(), "dispatch failed");
         }
     }
 }
@@ -390,7 +391,7 @@ async fn push_loop(
             &get,
             &notifier,
             &SystemClock,
-            "marmot",
+            Destination::Marmot,
             1,
             0,
             deadline,
