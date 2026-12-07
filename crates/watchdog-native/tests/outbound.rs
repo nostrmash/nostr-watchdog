@@ -1,0 +1,392 @@
+//! Outbound HTTP from the native runtime: the probe client and Telegram
+//! delivery, each against a local server, and the background check loop.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use watchdog_core::domain::{AlertClass, AlertDraft, Destination, Severity};
+use watchdog_engine::{HttpClient, ProbeRequest, ProbeResponse};
+use watchdog_native::http_client::ReqwestClient;
+use watchdog_native::notifier::deliver_telegram;
+use watchdog_native::{loops, AppState};
+use watchdog_store::{ClaimKind, OperationalStore, OutboxClaim, OutboxRow, SqliteStore};
+
+/// Serves `app` on a loopback port and returns its base URL.
+async fn serve(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
+fn probe(url: String, max_bytes: usize, allow_private: bool) -> ProbeRequest {
+    ProbeRequest {
+        method: "GET",
+        url,
+        headers: HashMap::from([("accept".to_string(), "application/json".to_string())]),
+        timeout: Duration::from_secs(5),
+        max_bytes,
+        allow_private,
+    }
+}
+
+async fn send(request: ProbeRequest) -> Result<ProbeResponse, String> {
+    ReqwestClient.send(request).await
+}
+
+fn target_app() -> Router {
+    Router::new()
+        .route(
+            "/ready",
+            get(|| async {
+                (
+                    [
+                        (header::ETAG, "\"v1\""),
+                        (header::RETRY_AFTER, "30"),
+                        (header::SET_COOKIE, "session=secret"),
+                        (header::SERVER, "fixture"),
+                    ],
+                    Json(json!({"status": "ready"})),
+                )
+            }),
+        )
+        .route(
+            "/moved",
+            get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/ready")]) }),
+        )
+        .route("/large", get(|| async { "x".repeat(4096) }))
+        .route(
+            "/stream",
+            get(|| async {
+                // No content length: the limit must hold while reading.
+                let chunks = (0..8).map(|_| Ok::<_, std::io::Error>("x".repeat(1024)));
+                Response::new(Body::from_stream(futures_util::stream::iter(chunks)))
+            }),
+        )
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "late"
+            }),
+        )
+}
+
+#[tokio::test]
+async fn a_probe_returns_the_status_the_body_and_only_the_headers_checks_use() {
+    let base = serve(target_app()).await;
+
+    let response = send(probe(format!("{base}/ready"), 1024, true))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, 200);
+    assert!(!response.too_large);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response.body).unwrap(),
+        json!({"status": "ready"})
+    );
+    assert_eq!(
+        response.headers.get("etag").map(String::as_str),
+        Some("\"v1\"")
+    );
+    assert_eq!(
+        response.headers.get("retry-after").map(String::as_str),
+        Some("30")
+    );
+    assert!(!response.headers.contains_key("set-cookie"));
+    assert!(!response.headers.contains_key("server"));
+}
+
+#[tokio::test]
+async fn a_probe_reports_a_redirect_and_does_not_follow_it() {
+    let base = serve(target_app()).await;
+
+    let response = send(probe(format!("{base}/moved"), 1024, true))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, 302);
+    assert_eq!(
+        response.headers.get("location").map(String::as_str),
+        Some("/ready")
+    );
+    assert!(response.body.is_empty());
+}
+
+#[tokio::test]
+async fn a_probe_discards_a_body_above_the_limit_whether_or_not_its_length_is_declared() {
+    let base = serve(target_app()).await;
+    for path in ["/large", "/stream"] {
+        let response = send(probe(format!("{base}{path}"), 1024, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200, "{path}");
+        assert!(response.too_large, "{path}");
+        assert!(response.body.is_empty(), "{path}");
+    }
+    // A body exactly at the limit is kept.
+    let response = send(probe(format!("{base}/large"), 4096, true))
+        .await
+        .unwrap();
+    assert!(!response.too_large);
+    assert_eq!(response.body.len(), 4096);
+}
+
+#[tokio::test]
+async fn a_probe_refuses_a_private_address_unless_private_networks_are_allowed() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let base = serve(Router::new().route(
+        "/ready",
+        get(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { "ok" }
+        }),
+    ))
+    .await;
+
+    let refused = send(probe(format!("{base}/ready"), 1024, false)).await;
+
+    assert_eq!(refused.unwrap_err(), "destination_blocked");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the request was sent");
+    assert!(send(probe(format!("{base}/ready"), 1024, true))
+        .await
+        .is_ok());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_probe_names_timeouts_refused_connections_and_invalid_requests() {
+    let base = serve(target_app()).await;
+
+    let mut slow = probe(format!("{base}/slow"), 1024, true);
+    slow.timeout = Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    assert_eq!(send(slow).await.unwrap_err(), "probe_timeout");
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // A port that was just released refuses the connection.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    assert_eq!(
+        send(probe(format!("http://{address}/ready"), 1024, true))
+            .await
+            .unwrap_err(),
+        "probe_connect_failed"
+    );
+
+    assert_eq!(
+        send(probe("not a url".to_string(), 1024, true))
+            .await
+            .unwrap_err(),
+        "probe_url_invalid"
+    );
+    let mut expired = probe(format!("{base}/ready"), 1024, true);
+    expired.timeout = Duration::ZERO;
+    assert!(send(expired).await.is_err());
+}
+
+/// One claimed Telegram alert, as the delivery loop would hand it over.
+fn telegram_alert() -> OutboxRow {
+    let store = SqliteStore::memory().unwrap();
+    let now = watchdog_native::now_ms();
+    store
+        .insert_alert(
+            &AlertDraft {
+                id: "alt_telegram".to_string(),
+                alert_class: AlertClass::Test,
+                incident_id: None,
+                monitor_id: "acceptance".to_string(),
+                project_id: "smartflowsocial".to_string(),
+                dedupe_key: "telegram".to_string(),
+                destination: Destination::Telegram,
+                severity: Severity::Critical,
+                text: "The service is down.".to_string(),
+            },
+            now,
+        )
+        .unwrap();
+    let mut rows = store
+        .claim_outbox(&OutboxClaim {
+            now,
+            claim_until: now + 60_000,
+            destination: Some(Destination::Telegram),
+            limit: 1,
+            kind: ClaimKind::Delivery,
+            oldest: 0,
+            runtime_id: "test",
+        })
+        .unwrap();
+    rows.pop().expect("claimed row")
+}
+
+type Seen = Arc<Mutex<Vec<Value>>>;
+
+/// A Telegram stand-in that records each request and answers with `reply`.
+async fn telegram(status: StatusCode, reply: Value) -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let app = Router::new()
+        .route(
+            "/telegram",
+            post(
+                move |State(seen): State<Seen>, Json(request): Json<Value>| async move {
+                    seen.lock().unwrap().push(request);
+                    (status, Json(reply)).into_response()
+                },
+            ),
+        )
+        .with_state(seen.clone());
+    (format!("{}/telegram", serve(app).await), seen)
+}
+
+fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect()
+}
+
+fn configured(endpoint: &str, chats: &str) -> HashMap<String, String> {
+    vars(&[
+        ("ENVIRONMENT", "test"),
+        ("WATCHDOG_TEST_TELEGRAM_ENDPOINT", endpoint),
+        ("TELEGRAM_BOT_TOKEN", "bot-token"),
+        ("TELEGRAM_CHAT_IDS", chats),
+    ])
+}
+
+#[tokio::test]
+async fn a_telegram_page_is_accepted_only_when_the_api_confirms_it() {
+    let row = telegram_alert();
+    let chats = json!({"smartflowsocial": "-100123"}).to_string();
+
+    let (endpoint, seen) = telegram(StatusCode::OK, json!({"ok": true})).await;
+    let outcome = deliver_telegram(&configured(&endpoint, &chats), &row, 5_000).await;
+    assert!(outcome.accepted, "{:?}", outcome.error);
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [json!({
+            "chat_id": "-100123",
+            "text": "The service is down.",
+            "disable_web_page_preview": true
+        })]
+    );
+
+    for (status, reply) in [
+        (
+            StatusCode::OK,
+            json!({"ok": false, "description": "chat not found"}),
+        ),
+        (StatusCode::TOO_MANY_REQUESTS, json!({"ok": false})),
+        (StatusCode::OK, json!(["unexpected"])),
+    ] {
+        let (endpoint, _) = telegram(status, reply).await;
+        let outcome = deliver_telegram(&configured(&endpoint, &chats), &row, 5_000).await;
+        // The page may be retried: Telegram did not confirm it.
+        assert!(!outcome.accepted && !outcome.terminal);
+        assert_eq!(outcome.error.as_deref(), Some("telegram_failed"));
+    }
+}
+
+#[tokio::test]
+async fn a_telegram_page_without_a_token_a_chat_or_a_valid_fixture_is_terminal() {
+    let row = telegram_alert();
+    let chats = json!({"smartflowsocial": "-100123"}).to_string();
+    let (endpoint, seen) = telegram(StatusCode::OK, json!({"ok": true})).await;
+    // Outside the test environment the fixture endpoint is ignored, and a
+    // misconfigured page must not fall through to it.
+    let ignored = ("WATCHDOG_TEST_TELEGRAM_ENDPOINT", endpoint.as_str());
+
+    for (pairs, error) in [
+        (
+            vec![ignored, ("TELEGRAM_CHAT_IDS", chats.as_str())],
+            "telegram_unavailable",
+        ),
+        (
+            vec![ignored, ("TELEGRAM_BOT_TOKEN", "bot-token")],
+            "telegram_unavailable",
+        ),
+        (
+            vec![
+                ignored,
+                ("TELEGRAM_BOT_TOKEN", "bot-token"),
+                ("TELEGRAM_CHAT_IDS", r#"{"nostrmash": "-100999"}"#),
+            ],
+            "telegram_unavailable",
+        ),
+        (
+            // The fixture must be a loopback /telegram URL.
+            vec![
+                ("ENVIRONMENT", "test"),
+                (
+                    "WATCHDOG_TEST_TELEGRAM_ENDPOINT",
+                    "http://example.com/telegram",
+                ),
+                ("TELEGRAM_BOT_TOKEN", "bot-token"),
+                ("TELEGRAM_CHAT_IDS", chats.as_str()),
+            ],
+            "telegram_fixture_unavailable",
+        ),
+    ] {
+        let outcome = deliver_telegram(&vars(&pairs), &row, 5_000).await;
+        assert!(!outcome.accepted && outcome.terminal, "{error}");
+        assert_eq!(outcome.error.as_deref(), Some(error));
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+fn idle_state() -> Arc<AppState> {
+    Arc::new(AppState {
+        store: SqliteStore::memory().unwrap(),
+        vars: HashMap::new(),
+        http: ReqwestClient,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_check_loop_runs_a_cycle_at_startup_and_stops_at_the_next_tick() {
+    let state = idle_state();
+    let stop = Arc::new(AtomicBool::new(false));
+    assert_eq!(state.store.last_check_success().await.unwrap(), None);
+
+    let job = tokio::spawn(loops::check_loop(state.clone(), stop.clone()));
+    // The first tick fires at once, so the cycle runs without waiting a minute.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(state.store.last_check_success().await.unwrap().is_some());
+    assert!(!job.is_finished());
+
+    stop.store(true, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(61), job)
+        .await
+        .expect("the loop outlived its next tick")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_loop_that_is_already_stopped_never_runs_a_cycle() {
+    let state = idle_state();
+    let stop = Arc::new(AtomicBool::new(true));
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        loops::check_loop(state.clone(), stop),
+    )
+    .await
+    .expect("a stopped loop kept running");
+
+    assert_eq!(state.store.last_check_success().await.unwrap(), None);
+}

@@ -27,3 +27,6 @@ watchdog-core = { workspace = true }
 watchdog-engine = { workspace = true }
 watchdog-notify = { workspace = true }
 watchdog-store = { workspace = true, features = ["sqlite"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
