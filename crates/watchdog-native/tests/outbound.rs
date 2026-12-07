@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use watchdog_core::domain::{AlertClass, AlertDraft, Destination, Severity};
+use watchdog_core::domain::{AlertClass, AlertDraft, DeliveryState, Destination, Severity};
 use watchdog_engine::{HttpClient, ProbeRequest, ProbeResponse};
 use watchdog_native::http_client::ReqwestClient;
 use watchdog_native::notifier::deliver_telegram;
@@ -389,4 +389,93 @@ async fn a_check_loop_that_is_already_stopped_never_runs_a_cycle() {
     .expect("a stopped loop kept running");
 
     assert_eq!(state.store.last_check_success().await.unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_background_loop_stops_within_one_of_its_own_ticks() {
+    let state = idle_state();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let mut jobs = loops::spawn_all(&state, &stop, &Arc::new("test-runtime".to_string()));
+    // Checks, vendor updates, three transports, push and sync.
+    assert_eq!(jobs.len(), 7);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(state.store.last_check_success().await.unwrap().is_some());
+
+    stop.store(true, Ordering::Relaxed);
+    // The slowest loop, vendor updates, wakes once an hour.
+    tokio::time::timeout(Duration::from_secs(3_601), async {
+        while let Some(job) = jobs.join_next().await {
+            job.expect("a loop panicked");
+        }
+    })
+    .await
+    .expect("a loop outlived its tick");
+}
+
+#[tokio::test]
+async fn the_telegram_loop_delivers_a_queued_page_and_records_it() {
+    let (endpoint, seen) = telegram(StatusCode::OK, json!({"ok": true})).await;
+    let store = SqliteStore::memory().unwrap();
+    let now = watchdog_native::now_ms();
+    store
+        .insert_alert(
+            &AlertDraft {
+                id: "alt_page".to_string(),
+                alert_class: AlertClass::Outage,
+                incident_id: Some("inc_1".to_string()),
+                monitor_id: "sfs-web".to_string(),
+                project_id: "smartflowsocial".to_string(),
+                dedupe_key: "incident:inc_1:open:telegram".to_string(),
+                destination: Destination::Telegram,
+                severity: Severity::Critical,
+                text: "The service is down.".to_string(),
+            },
+            now,
+        )
+        .unwrap();
+    let chats = json!({"smartflowsocial": "-100123"}).to_string();
+    let state = Arc::new(AppState {
+        store: store.clone(),
+        vars: configured(&endpoint, &chats),
+        http: ReqwestClient,
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let job = tokio::spawn(loops::transport_loop(
+        state,
+        stop.clone(),
+        Arc::new("test-runtime".to_string()),
+        Destination::Telegram,
+        15,
+        2,
+        1,
+    ));
+    let started = std::time::Instant::now();
+    let delivered = loop {
+        let row = store.read_outbox_row("alt_page").unwrap().unwrap();
+        if row.state == DeliveryState::RelayAccepted {
+            break row;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the page was not delivered: {:?} {:?}",
+            row.state,
+            row.last_error
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    stop.store(true, Ordering::Relaxed);
+    job.abort();
+
+    assert_eq!(delivered.attempt_count, 1);
+    assert_eq!(delivered.claim_token, None);
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [json!({
+            "chat_id": "-100123",
+            "text": "The service is down.",
+            "disable_web_page_preview": true
+        })]
+    );
 }
