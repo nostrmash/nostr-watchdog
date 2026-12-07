@@ -4,6 +4,10 @@
 //! Monitoring uses the shared engine and a D1 store. Marmot sessions stay on
 //! the native MDK crate; this Worker does not invent MLS ciphertext.
 
+// Only the Worker calls into `logic`, so on the host it is used by its tests alone.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod logic;
+
 #[cfg(target_arch = "wasm32")]
 mod d1_store;
 #[cfg(target_arch = "wasm32")]

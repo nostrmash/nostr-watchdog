@@ -11,6 +11,7 @@ use crate::d1_store::D1Store;
 use super::marmot_client::{post_marmot, MarmotCall};
 use super::notifier::WorkerNotifier;
 use super::now_ms;
+use crate::logic::marmot::onboard_note;
 
 pub(super) async fn inspect_marmot_operation(
     store: &D1Store<'_>,
@@ -288,19 +289,4 @@ pub(super) async fn cloudflare_onboard(
             onboard_note(response, "marmot_transport_error", false)
         }
     }
-}
-
-pub(super) fn onboard_note(mut response: ApiResponse, error: &str, connected: bool) -> ApiResponse {
-    if let Some(object) = response.body.as_object_mut() {
-        object.insert("status".to_string(), serde_json::json!("unavailable"));
-        object.insert("connected".to_string(), serde_json::json!(connected));
-        object.insert("error".to_string(), serde_json::json!(error));
-        object.insert(
-            "note".to_string(),
-            serde_json::json!(
-                "The operation id is stored. The Marmot transport did not establish the conversation."
-            ),
-        );
-    }
-    response
 }

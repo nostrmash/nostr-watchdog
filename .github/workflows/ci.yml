@@ -45,11 +45,11 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --locked --workspace --exclude watchdog-worker --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test
         run: |
-          cargo test --locked --workspace --exclude watchdog-worker
+          cargo test --locked --workspace
           cargo test --locked -p watchdog-store --features sqlite --lib
 
       - name: Release binary

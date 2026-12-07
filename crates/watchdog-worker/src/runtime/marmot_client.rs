@@ -4,43 +4,13 @@ use std::time::Duration;
 
 use futures_util::{future::Either, StreamExt};
 use serde_json::Value;
-use watchdog_core::marmot_failure::{Admission, Code, Failure, Stage};
+use watchdog_core::marmot_failure::Failure;
 use watchdog_engine::DeliveryOutcome;
 use worker::{console_log, Delay, Headers, Method, ObjectNamespace, Request, RequestInit};
 
 use super::now_ms;
-
-pub(super) enum MarmotCall {
-    Response(u16, Value),
-    Timeout,
-    Invocation,
-    Request,
-    Malformed(Option<u16>),
-}
-
-impl MarmotCall {
-    pub(super) fn failure(&self, project: &str, operation: Option<&str>) -> Failure {
-        let (code, stage, status) = match self {
-            Self::Response(status, value) => {
-                return Failure::from_response(*status, value, project, operation)
-            }
-            Self::Timeout => (Code::RuntimeDeadlineExceeded, Stage::Invoke, None),
-            Self::Invocation => (Code::InvocationFailed, Stage::Invoke, None),
-            Self::Request => (Code::InvalidRequest, Stage::Request, None),
-            Self::Malformed(status) => {
-                (Code::InvalidResponseContract, Stage::ReadResponse, *status)
-            }
-        };
-        let mut failure = Failure::new(
-            code,
-            stage,
-            code != Code::InvalidRequest,
-            Admission::Unknown,
-        );
-        failure.http_status = status;
-        failure
-    }
-}
+use crate::logic::marmot::{marmot_hold, sender_outcome};
+pub(super) use crate::logic::marmot::{marmot_unavailable, MarmotCall};
 
 pub(super) async fn post_marmot(
     namespace: &ObjectNamespace,
@@ -119,38 +89,6 @@ pub(super) async fn post_marmot(
     }
 }
 
-pub(super) fn marmot_unavailable(error: &str) -> DeliveryOutcome {
-    DeliveryOutcome {
-        accepted: false,
-        terminal: true,
-        hold_attempt: false,
-        error: Some(error.to_string()),
-        accepted_relays: Vec::new(),
-        failed_relays: Vec::new(),
-        message_phase: None,
-        push_phase: None,
-        message_event_id: None,
-        push_envelope: None,
-        operation: None,
-    }
-}
-
-pub(super) fn marmot_hold(error: &str) -> DeliveryOutcome {
-    DeliveryOutcome {
-        accepted: false,
-        terminal: false,
-        hold_attempt: true,
-        error: Some(error.to_string()),
-        accepted_relays: Vec::new(),
-        failed_relays: Vec::new(),
-        message_phase: Some("completion_unknown".to_owned()),
-        push_phase: None,
-        message_event_id: None,
-        push_envelope: None,
-        operation: None,
-    }
-}
-
 pub(super) fn log_marmot_failure(project: &str, operation: Option<&str>, failure: Failure) {
     console_log!(
         "{}",
@@ -178,58 +116,9 @@ pub(super) fn cloudflare_outcome(
     project: &str,
     operation_id: &str,
 ) -> DeliveryOutcome {
-    if !(200..300).contains(&status) || value["ok"] != true {
-        return delivery_failure(
-            project,
-            operation_id,
-            Failure::from_response(status, value, project, Some(operation_id)),
-        );
+    let (outcome, failure) = sender_outcome(status, value, project, operation_id);
+    if let Some(failure) = failure {
+        log_marmot_failure(project, Some(operation_id), failure);
     }
-    let mut operation = watchdog_core::delivery::operation_from_transport(
-        value,
-        watchdog_core::delivery::TransportOrigin::CloudflareObject,
-    );
-    operation.error = operation
-        .error
-        .filter(|error| matches!(error.as_str(), "publication_timeout" | "push_unobservable"));
-    if !watchdog_core::delivery::transport_identity_matches(&operation, project, operation_id)
-        || (operation.message.is_none() && value["admission"] != "absent")
-    {
-        let failure = Failure::new(
-            Code::InvalidResponseContract,
-            Stage::ReadResponse,
-            true,
-            Admission::Unknown,
-        )
-        .with_status(status);
-        return delivery_failure(project, operation_id, failure);
-    }
-    let accepted = operation.message == Some(watchdog_core::delivery::MessageState::RelayAccepted);
-    let settled = operation.disposition == watchdog_core::delivery::OperationDisposition::Settled;
-    if let Ok(failure) = serde_json::from_value::<Failure>(value["failure"].clone()) {
-        if failure.admission == Admission::Admitted && failure.http_status.is_none() {
-            let failure = failure.with_status(status);
-            log_marmot_failure(project, Some(operation_id), failure);
-            operation.error = Some(failure.stored());
-        }
-    }
-    DeliveryOutcome {
-        accepted,
-        terminal: settled && !accepted,
-        hold_attempt: !settled,
-        error: operation.error.clone(),
-        accepted_relays: Vec::new(),
-        failed_relays: Vec::new(),
-        message_phase: operation
-            .message
-            .map(watchdog_core::delivery::MessageState::as_str)
-            .map(str::to_string),
-        push_phase: operation
-            .push
-            .map(watchdog_core::delivery::PushState::as_str)
-            .map(str::to_string),
-        message_event_id: operation.message_event_id.clone(),
-        push_envelope: None,
-        operation: Some(operation),
-    }
+    outcome
 }

@@ -26,7 +26,7 @@
   "scripts": {
     "dev": "pnpm migrate:local && wrangler dev --local",
     "start": "pnpm dev",
-    "test": "cargo test --locked --workspace --exclude watchdog-worker && pnpm test:tools",
+    "test": "cargo test --locked --workspace && pnpm test:tools",
     "test:tools": "node --test tests/heartbeat-client.mjs tests/operator.mjs tests/score-whitenoise.mjs",
     "test:integration": "sh tests/runtime/worker-scheduled.sh",
     "lint": "eslint .",

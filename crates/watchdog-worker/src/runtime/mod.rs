@@ -316,8 +316,5 @@ fn now_ms() -> i64 {
 
 /// The time left before `deadline_ms`, capped at the configured request timeout.
 fn remaining_timeout(deadline_ms: i64, configured_ms: u64) -> u64 {
-    deadline_ms
-        .saturating_sub(now_ms())
-        .max(0)
-        .min(configured_ms as i64) as u64
+    crate::logic::remaining_ms(deadline_ms, now_ms(), configured_ms)
 }

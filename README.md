@@ -82,11 +82,11 @@ Every monitor stays off until its `ENABLE_*` flag is `true` and its URL or key i
 
 `cargo fmt --all -- --check`
 
-`cargo clippy --workspace --exclude watchdog-worker --all-targets -- -D warnings`
+`cargo clippy --workspace --all-targets -- -D warnings`
 
-`cargo test --workspace --exclude watchdog-worker`
+`cargo test --workspace`
 
-The Worker crate is excluded from host tests because its fetch handler is `wasm32` only:
+The Worker's handlers and D1 adapter build only for `wasm32`. The host commands above cover its decision logic in `crates/watchdog-worker/src/logic`. Lint the rest with:
 
 `cargo clippy -p watchdog-worker --target wasm32-unknown-unknown -- -D warnings`
 
