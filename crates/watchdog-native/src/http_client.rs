@@ -2,11 +2,31 @@
 
 use std::collections::HashMap;
 
-use watchdog_engine::{HttpClient, ProbeRequest, ProbeResponse};
+use watchdog_engine::{ConnectRequest, HttpClient, ProbeRequest, ProbeResponse};
 
-use crate::net;
+use crate::{net, tls};
 
 pub struct ReqwestClient;
+
+/// Resolves the destination under the same rules as an HTTP probe and
+/// returns the address with what is left of the request's time.
+async fn pinned(
+    request: &ConnectRequest,
+) -> Result<(std::net::SocketAddr, std::time::Duration), String> {
+    let started = std::time::Instant::now();
+    let address = net::resolve_pinned(
+        &request.host,
+        request.port,
+        request.allow_private,
+        request.timeout,
+    )
+    .await?;
+    let remaining = request.timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err("probe_timeout".to_string());
+    }
+    Ok((address, remaining))
+}
 
 impl HttpClient for ReqwestClient {
     async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
@@ -93,6 +113,20 @@ impl HttpClient for ReqwestClient {
             body,
             too_large: false,
         })
+    }
+
+    async fn connect(&self, request: ConnectRequest) -> Result<(), String> {
+        let (address, remaining) = pinned(&request).await?;
+        match tokio::time::timeout(remaining, tokio::net::TcpStream::connect(address)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err("probe_connect_failed".to_string()),
+            Err(_) => Err("probe_timeout".to_string()),
+        }
+    }
+
+    async fn certificate_expiry(&self, request: ConnectRequest) -> Result<i64, String> {
+        let (address, remaining) = pinned(&request).await?;
+        tls::certificate_not_after(&request.host, address, tls::public_roots(), remaining).await
     }
 }
 

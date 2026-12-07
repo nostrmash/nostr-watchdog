@@ -12,6 +12,7 @@ pub mod net;
 pub mod notifier;
 pub mod relay;
 pub mod routes;
+pub mod tls;
 
 use http_client::ReqwestClient;
 

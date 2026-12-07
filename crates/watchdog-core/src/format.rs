@@ -68,6 +68,10 @@ fn first_check(kind: IncidentKind, probe: CheckKind) -> &'static str {
         (IncidentKind::Inconclusive, _) => "Check whether the watchdog can reach the probe target.",
         (_, CheckKind::SignedHeartbeat) => "Check the worker loop and its last heartbeat.",
         (_, CheckKind::HttpJson) => "Check the readiness endpoint and the dependencies it reports.",
+        (_, CheckKind::Http) => "Check that the endpoint answers and what it returns.",
+        (_, CheckKind::Tcp) => "Check that the service is running and its port is reachable.",
+        (_, CheckKind::Dns) => "Check the DNS records for the name.",
+        (_, CheckKind::TlsExpiry) => "Check the certificate and its renewal.",
         (_, CheckKind::AlbyHub) => "Check Alby Hub status and its node connection.",
         (_, CheckKind::Btcpay) => "Check BTCPay Server health and node synchronization.",
     }

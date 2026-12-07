@@ -29,6 +29,8 @@ pub struct Settings {
     pub bootstrap: Vec<String>,
     pub github_api: String,
     pub private_network: bool,
+    /// The DNS-over-HTTPS resolver that `dns` checks query.
+    pub dns_resolver: String,
     pub runbook_base: Option<String>,
     pub environment: String,
     pub marmot_enabled: bool,
@@ -39,6 +41,9 @@ pub struct Settings {
     pub emergency_disable_marmot: bool,
     pub emergency_disable_telegram: bool,
 }
+
+/// Answers the JSON form of DNS over HTTPS.
+pub const DEFAULT_DNS_RESOLVER: &str = "https://cloudflare-dns.com/dns-query";
 
 pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
     let failure = get("FAILURE_THRESHOLD");
@@ -109,6 +114,14 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
             }
         },
         private_network: get("PRIVATE_NETWORK_PROFILE") == "true",
+        dns_resolver: {
+            let value = get("DNS_RESOLVER_URL");
+            if value.is_empty() {
+                DEFAULT_DNS_RESOLVER.to_string()
+            } else {
+                value
+            }
+        },
         runbook_base: https_origin(&get("RUNBOOK_BASE_URL")),
         environment: {
             let value = get("ENVIRONMENT");
@@ -203,6 +216,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "GITHUB_API_BASE",
     "GITHUB_TOKEN",
     "PRIVATE_NETWORK_PROFILE",
+    "DNS_RESOLVER_URL",
     "RUNBOOK_BASE_URL",
     "ENVIRONMENT",
     "MARMOT_SYNC_SECONDS",

@@ -9,34 +9,66 @@ use crate::json_pointer::read_pointer;
 pub struct HttpObservation {
     pub status: u16,
     pub body: Option<Value>,
+    /// The body as text. Only a check that looks for a keyword needs it.
+    pub text: Option<String>,
     pub too_large: bool,
     pub not_json: bool,
     pub latency_ms: i64,
 }
 
 pub fn judge_http(spec: &HttpCheckSpec, observation: &HttpObservation) -> CheckResult {
+    let result = judge_response(spec, observation);
+    match spec.max_latency_ms {
+        Some(limit)
+            if result.status == MonitorStatus::Healthy && observation.latency_ms > limit =>
+        {
+            check_result(
+                MonitorStatus::Degraded,
+                Some("slow"),
+                format!(
+                    "The endpoint answered in {} ms. The limit is {limit} ms.",
+                    observation.latency_ms
+                ),
+                Some(observation.latency_ms),
+                None,
+            )
+        }
+        _ => result,
+    }
+}
+
+fn judge_response(spec: &HttpCheckSpec, observation: &HttpObservation) -> CheckResult {
     let latency = Some(observation.latency_ms);
-    if observation.too_large {
+    let expected = spec.expected_statuses.contains(&observation.status);
+    // A check that names no predicate, status map or keyword passes on its
+    // status alone, whatever the body holds and however long it is.
+    let reads_json = !spec.predicates.is_empty() || spec.status_from_body.is_some();
+    let reads_body = reads_json || spec.body_contains.is_some();
+    if observation.too_large && reads_body {
         return unknown_result(
             "The readiness response exceeded the size limit.",
             "schema",
             latency,
         );
     }
-    if matches!(observation.status, 401 | 403) {
-        return misconfigured("The readiness endpoint rejected the request.", latency);
+    // These statuses say the probe is wrong, not the service, unless the
+    // catalog lists them as expected.
+    if !expected {
+        if matches!(observation.status, 401 | 403) {
+            return misconfigured("The readiness endpoint rejected the request.", latency);
+        }
+        if observation.status == 404 {
+            return misconfigured("The readiness endpoint was not found.", latency);
+        }
+        if observation.status == 429 {
+            return unknown_result(
+                "The readiness endpoint was rate limited.",
+                "rate_limit",
+                latency,
+            );
+        }
     }
-    if observation.status == 404 {
-        return misconfigured("The readiness endpoint was not found.", latency);
-    }
-    if observation.status == 429 {
-        return unknown_result(
-            "The readiness endpoint was rate limited.",
-            "rate_limit",
-            latency,
-        );
-    }
-    if observation.not_json {
+    if observation.not_json && reads_json {
         return unknown_result("The readiness response was not JSON.", "schema", latency);
     }
     if let Some(map) = &spec.status_from_body {
@@ -50,7 +82,7 @@ pub fn judge_http(spec: &HttpCheckSpec, observation: &HttpObservation) -> CheckR
             )
         });
     }
-    if !spec.expected_statuses.contains(&observation.status) {
+    if !expected {
         return check_result(
             MonitorStatus::Down,
             Some("http_status"),
@@ -66,6 +98,21 @@ pub fn judge_http(spec: &HttpCheckSpec, observation: &HttpObservation) -> CheckR
                 MonitorStatus::Down,
                 Some("predicate"),
                 "The readiness response did not match its success contract.",
+                latency,
+                None,
+            );
+        }
+    }
+    if let Some(keyword) = spec.body_contains {
+        let found = observation
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains(keyword));
+        if !found {
+            return check_result(
+                MonitorStatus::Down,
+                Some("keyword"),
+                "The response did not contain the expected text.",
                 latency,
                 None,
             );
@@ -147,6 +194,8 @@ mod tests {
             liveness: None,
             dependencies: Vec::new(),
             service: None,
+            body_contains: None,
+            max_latency_ms: None,
         }
     }
 
@@ -170,6 +219,7 @@ mod tests {
         HttpObservation {
             status,
             body: Some(body),
+            text: None,
             too_large: false,
             not_json: false,
             latency_ms: 42,
@@ -246,16 +296,6 @@ mod tests {
                 "{status}"
             );
         }
-        // Even a spec that expects the status does not turn a refusal into health.
-        let lenient = HttpCheckSpec {
-            expected_statuses: vec![200, 401],
-            predicates: Vec::new(),
-            ..spec()
-        };
-        assert_eq!(
-            judged(&lenient, &seen(401, json!(null))).0,
-            MonitorStatus::Misconfigured
-        );
     }
 
     #[test]
@@ -338,5 +378,135 @@ mod tests {
                 "{state}"
             );
         }
+    }
+
+    /// A page check: no JSON contract, only a status, a keyword and a time limit.
+    fn page() -> HttpCheckSpec {
+        HttpCheckSpec {
+            predicates: Vec::new(),
+            ..spec()
+        }
+    }
+
+    fn page_seen(status: u16, text: &str) -> HttpObservation {
+        HttpObservation {
+            status,
+            body: None,
+            text: Some(text.to_string()),
+            too_large: false,
+            not_json: true,
+            latency_ms: 42,
+        }
+    }
+
+    #[test]
+    fn a_check_without_predicates_passes_on_its_status_alone() {
+        let spec = page();
+
+        assert_eq!(
+            judged(&spec, &page_seen(200, "<html>Welcome</html>")),
+            (MonitorStatus::Healthy, String::new())
+        );
+        // The body is not read, so its size does not matter either.
+        let mut huge = page_seen(200, "");
+        huge.too_large = true;
+        assert_eq!(judged(&spec, &huge).0, MonitorStatus::Healthy);
+        assert_eq!(
+            judged(&spec, &page_seen(500, "<html>error</html>")),
+            (MonitorStatus::Down, "http_status".to_string())
+        );
+    }
+
+    #[test]
+    fn a_keyword_must_appear_in_the_body() {
+        let spec = HttpCheckSpec {
+            body_contains: Some("Welcome"),
+            ..page()
+        };
+
+        assert_eq!(
+            judged(&spec, &page_seen(200, "<h1>Welcome back</h1>")).0,
+            MonitorStatus::Healthy
+        );
+        // The match is exact, case included.
+        for text in ["<h1>welcome</h1>", "Maintenance", ""] {
+            assert_eq!(
+                judged(&spec, &page_seen(200, text)),
+                (MonitorStatus::Down, "keyword".to_string()),
+                "{text}"
+            );
+        }
+        let mut missing = page_seen(200, "");
+        missing.text = None;
+        assert_eq!(judged(&spec, &missing).1, "keyword");
+        // A body cut off at the size limit cannot be searched.
+        let mut huge = page_seen(200, "");
+        huge.too_large = true;
+        assert_eq!(
+            judged(&spec, &huge),
+            (MonitorStatus::Unknown, "schema".to_string())
+        );
+        // The status is still checked first.
+        assert_eq!(judged(&spec, &page_seen(503, "Welcome")).1, "http_status");
+    }
+
+    #[test]
+    fn a_status_the_catalog_expects_is_not_treated_as_a_probe_fault() {
+        let spec = HttpCheckSpec {
+            expected_statuses: vec![401, 404, 429, 301],
+            ..page()
+        };
+
+        for status in [401, 404, 429, 301] {
+            assert_eq!(
+                judged(&spec, &page_seen(status, "")),
+                (MonitorStatus::Healthy, String::new()),
+                "{status}"
+            );
+        }
+        // 403 is not listed, so it still says the probe was rejected.
+        assert_eq!(
+            judged(&spec, &page_seen(403, "")),
+            (MonitorStatus::Misconfigured, "misconfigured".to_string())
+        );
+        assert_eq!(judged(&spec, &page_seen(200, "")).1, "http_status");
+    }
+
+    #[test]
+    fn a_passing_response_slower_than_the_limit_is_degraded() {
+        let spec = HttpCheckSpec {
+            max_latency_ms: Some(40),
+            ..spec()
+        };
+        let ready = seen(200, json!({"status": "ready"}));
+
+        let slow = judge_http(&spec, &ready);
+        assert_eq!(slow.status, MonitorStatus::Degraded);
+        assert_eq!(slow.error_class.as_deref(), Some("slow"));
+        assert_eq!(
+            slow.summary,
+            "The endpoint answered in 42 ms. The limit is 40 ms."
+        );
+        assert_eq!(slow.latency_ms, Some(42));
+
+        let at_limit = HttpCheckSpec {
+            max_latency_ms: Some(42),
+            ..spec.clone()
+        };
+        assert_eq!(judge_http(&at_limit, &ready).status, MonitorStatus::Healthy);
+        // A failing response stays down however slow it was.
+        assert_eq!(
+            judged(&spec, &seen(200, json!({"status": "starting"}))),
+            (MonitorStatus::Down, "predicate".to_string())
+        );
+        // The limit also applies when the body names the status.
+        let mapped_slow = HttpCheckSpec {
+            max_latency_ms: Some(10),
+            ..mapped()
+        };
+        assert_eq!(
+            judged(&mapped_slow, &seen(200, json!({"state": "ok"}))),
+            (MonitorStatus::Degraded, "slow".to_string())
+        );
     }
 }

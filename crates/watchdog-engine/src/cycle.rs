@@ -130,6 +130,7 @@ where
                         stale_seconds: settings.stale_seconds,
                         progress_seconds: settings.progress_seconds,
                         heartbeat: heartbeat.as_ref(),
+                        dns_resolver: &settings.dns_resolver,
                     },
                     http,
                 )

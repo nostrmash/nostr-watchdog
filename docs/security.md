@@ -6,6 +6,8 @@ Nostr Watchdog sends operational alerts. Treat the sender keys, operator token, 
 
 - Probe URLs must be `https`, or `http` only when `PRIVATE_NETWORK_PROFILE=true`, on the host that was configured. Credentials, non-default ports, localhost, `.local`, `.internal`, `.home.arpa`, and private, link-local, metadata, CGNAT, and documentation addresses are rejected. Decimal and hex IPv4 literals are rejected.
 - Redirects are limited to two hops and the original host. An authenticated probe does not follow a redirect.
+- A `tcp` or `tls_expiry` check connects only to a host that passes the same host rules. The native process resolves the name first and refuses a private result unless `PRIVATE_NETWORK_PROFILE=true`. A `tls_expiry` check verifies the certificate against the public authorities and the host name before it reads the expiry.
+- A `dns` check sends the configured name to `DNS_RESOLVER_URL` over HTTPS. The catalog cannot point a TCP, TLS or DNS target at a setting the watchdog reads for itself or at a sender secret, so a credential cannot be sent as a lookup or a connection target.
 - Relay URLs must be `wss` on port 443 and must not be a private address. `ws://` is rejected. Inbox relays that fail that check are dropped before use.
 - GitHub requests are limited to `https` hosts `api.github.com` or `*.github.com`. Other bases are treated as unavailable. Redirects are not followed.
 - Heartbeats use HMAC-SHA256. The current key and, on failure, the previous key are checked. Nonces are stored and a repeat is `401`. A valid older observation is `409` and does not replace newer progress. Equal timestamps keep the first committed row.

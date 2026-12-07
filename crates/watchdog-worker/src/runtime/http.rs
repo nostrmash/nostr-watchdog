@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use futures_util::{future::Either, StreamExt};
 use serde_json::Value;
-use watchdog_engine::{HttpClient, ProbeRequest, ProbeResponse};
+use watchdog_engine::{ConnectRequest, HttpClient, ProbeRequest, ProbeResponse};
 use worker::{
     AbortController, Delay, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Result,
+    Socket,
 };
 
 use super::now_ms;
@@ -25,6 +26,36 @@ impl HttpClient for WorkerHttp {
             request.max_bytes,
         )
         .await
+    }
+
+    /// Workers open TCP sockets with `connect()`. The caller has already
+    /// refused a literal private address, and a name resolves on Cloudflare's
+    /// network, not the operator's, so `allow_private` is not consulted.
+    /// `certificate_expiry` keeps its default: a Worker cannot read the
+    /// certificate of a socket it opens.
+    async fn connect(&self, request: ConnectRequest) -> std::result::Result<(), String> {
+        let mut socket = Socket::builder()
+            .connect(request.host, request.port)
+            .map_err(|_| "probe_connect_failed".to_string())?;
+        let outcome = {
+            let opened = socket.opened();
+            futures_util::pin_mut!(opened);
+            match futures_util::future::select(
+                opened,
+                Delay::from(request.timeout.max(Duration::from_millis(1))),
+            )
+            .await
+            {
+                Either::Left((Ok(_), _)) => Ok(()),
+                Either::Left((Err(_), _)) => Err("probe_connect_failed".to_string()),
+                Either::Right(_) => Err("probe_timeout".to_string()),
+            }
+        };
+        // A socket that never opened may never report that it closed.
+        let close = socket.close();
+        futures_util::pin_mut!(close);
+        let _ = futures_util::future::select(close, Delay::from(Duration::from_millis(250))).await;
+        outcome
     }
 }
 

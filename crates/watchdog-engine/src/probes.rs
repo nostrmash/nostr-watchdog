@@ -9,7 +9,7 @@ use watchdog_core::classify::{
 use watchdog_core::clock::system_unix_ms;
 use watchdog_core::domain::{
     check_result, misconfigured, network_failure, unknown_result, CheckResult, HttpCheckSpec,
-    MonitorDefinition, MonitorStatus,
+    MonitorDefinition, MonitorStatus, NetCheckSpec,
 };
 use watchdog_core::heartbeat::{evaluate_heartbeat, HeartbeatRow};
 use watchdog_core::http_judge::{judge_http, HttpObservation};
@@ -17,11 +17,50 @@ use watchdog_core::redact::safe_version;
 use watchdog_core::url_policy::{assert_probe_url, UrlPolicy};
 use watchdog_store::HeartbeatStored;
 
+use crate::net_probes::{run_dns, run_tcp, run_tls};
+
+/// The error a runtime returns for a kind of probe it cannot make.
+pub const UNSUPPORTED: &str = "probe_unsupported";
+
+/// The outbound network a probe may use. Every runtime sends HTTP requests.
+/// A runtime that can also open sockets overrides `connect`, and one that
+/// can read a server certificate overrides `certificate_expiry`.
 pub trait HttpClient {
     fn send(
         &self,
         request: ProbeRequest,
     ) -> impl std::future::Future<Output = Result<ProbeResponse, String>>;
+
+    /// Opens one TCP connection and closes it.
+    fn connect(
+        &self,
+        request: ConnectRequest,
+    ) -> impl std::future::Future<Output = Result<(), String>> {
+        let _ = request;
+        async { Err(UNSUPPORTED.to_string()) }
+    }
+
+    /// Completes a verified TLS handshake and returns when the server's
+    /// certificate expires, as a Unix time in seconds. A certificate that
+    /// fails validation is an error that starts with `certificate_`.
+    fn certificate_expiry(
+        &self,
+        request: ConnectRequest,
+    ) -> impl std::future::Future<Output = Result<i64, String>> {
+        let _ = request;
+        async { Err(UNSUPPORTED.to_string()) }
+    }
+}
+
+/// One connection to open, after the destination rules passed.
+#[derive(Clone, Debug)]
+pub struct ConnectRequest {
+    /// A DNS name or an IP literal.
+    pub host: String,
+    pub port: u16,
+    pub timeout: Duration,
+    /// Whether a private address is an acceptable destination.
+    pub allow_private: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +105,8 @@ pub(crate) struct ProbeContext<'a> {
     pub stale_seconds: i64,
     pub progress_seconds: i64,
     pub heartbeat: Option<&'a HeartbeatStored>,
+    /// The DNS-over-HTTPS resolver for `dns` checks.
+    pub dns_resolver: &'a str,
 }
 
 /// Where an Alby Hub is and how to authenticate to it.
@@ -91,10 +132,41 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
         stale_seconds,
         progress_seconds,
         heartbeat,
+        dns_resolver,
     } = *context;
     let timeout_ms = budget.default_timeout_ms;
     match monitor.kind {
-        watchdog_core::CheckKind::HttpJson => {
+        watchdog_core::CheckKind::Tcp
+        | watchdog_core::CheckKind::Dns
+        | watchdog_core::CheckKind::TlsExpiry => match &monitor.net {
+            Some(NetCheckSpec::Tcp(spec)) => {
+                run_tcp(spec, &get(spec.address_var), private_network, budget, http).await
+            }
+            Some(NetCheckSpec::Dns(spec)) => {
+                run_dns(
+                    spec,
+                    &get(spec.name_var),
+                    dns_resolver,
+                    private_network,
+                    timeout_ms,
+                    http,
+                )
+                .await
+            }
+            Some(NetCheckSpec::TlsExpiry(spec)) => {
+                run_tls(
+                    spec,
+                    &get(spec.address_var),
+                    private_network,
+                    budget,
+                    now,
+                    http,
+                )
+                .await
+            }
+            None => unknown_result("This monitor kind is not implemented.", "schema", None),
+        },
+        watchdog_core::CheckKind::HttpJson | watchdog_core::CheckKind::Http => {
             let Some(spec) = &monitor.http else {
                 return unknown_result("This monitor kind is not implemented.", "schema", None);
             };
@@ -368,7 +440,8 @@ async fn fetch_checked<H: HttpClient>(
         }
     };
     let latency = watchdog_core::clock::system_unix_ms().saturating_sub(started);
-    if (300..400).contains(&response.status) {
+    // A redirect is followed unless the catalog expects that status itself.
+    if (300..400).contains(&response.status) && !spec.expected_statuses.contains(&response.status) {
         if !bearer.is_empty() {
             return misconfigured(
                 "The readiness endpoint redirected. The authenticated probe did not follow it.",
@@ -426,6 +499,7 @@ async fn fetch_checked<H: HttpClient>(
             &HttpObservation {
                 status: response.status,
                 body: None,
+                text: None,
                 too_large: true,
                 not_json: false,
                 latency_ms: latency,
@@ -446,6 +520,7 @@ async fn fetch_checked<H: HttpClient>(
         &HttpObservation {
             status: response.status,
             body,
+            text: spec.body_contains.map(|_| text.to_string()),
             too_large: false,
             not_json,
             latency_ms: latency,
@@ -1238,6 +1313,7 @@ mod tests {
                 stale_seconds: 0,
                 progress_seconds: 0,
                 heartbeat: None,
+                dns_resolver: "",
             },
             &http,
         )

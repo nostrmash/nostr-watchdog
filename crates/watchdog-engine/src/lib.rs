@@ -3,6 +3,7 @@
 mod cycle;
 mod delivery;
 mod http_api;
+mod net_probes;
 mod nip17;
 mod probes;
 mod updates;
@@ -16,5 +17,5 @@ pub use http_api::{
     UnconnectedMarmot,
 };
 pub use nip17::{deliver_nip17, InboxFrames, RelayIo};
-pub use probes::{HttpClient, ProbeRequest, ProbeResponse};
+pub use probes::{ConnectRequest, HttpClient, ProbeRequest, ProbeResponse, UNSUPPORTED};
 pub use updates::run_update_cycle;

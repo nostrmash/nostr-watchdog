@@ -20,6 +20,7 @@ pub mod json_pointer;
 pub mod marmot_conversation;
 pub mod marmot_failure;
 pub mod marmot_recovery;
+pub mod net_judge;
 pub mod readiness;
 pub mod redact;
 pub mod security_feed;

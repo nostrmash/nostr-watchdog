@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use watchdog_core::catalog::Runtime;
 use watchdog_core::domain::{AlertClass, Destination};
 use watchdog_core::{catalog, clock::ManualClock, settings::load_settings};
 use watchdog_engine::{
@@ -51,11 +52,11 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
         &EXAMPLE.replace("\"project\": \"orders\"", "\"project\": \"missing\""),
         &EXAMPLE.replace("\"enableVar\"", "\"enableTypo\""),
     ] {
-        assert!(catalog::configure(Some(bad)).is_err());
+        assert!(catalog::configure(Some(bad), Runtime::Native).is_err());
     }
-    catalog::configure(Some(EXAMPLE)).unwrap();
-    catalog::configure(Some(EXAMPLE)).unwrap();
-    assert!(catalog::configure(None).is_err());
+    catalog::configure(Some(EXAMPLE), Runtime::Native).unwrap();
+    catalog::configure(Some(EXAMPLE), Runtime::Native).unwrap();
+    assert!(catalog::configure(None, Runtime::Native).is_err());
     assert_eq!(catalog::projects().len(), 1);
     assert!(!catalog::known_project("smartflowsocial"));
 
