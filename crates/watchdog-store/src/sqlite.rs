@@ -24,7 +24,7 @@ use crate::request::{
     CheckCommit, Completion, DeliveryFinish, HeartbeatReport, OutboxClaim, TransportReport,
     VendorCommit,
 };
-use crate::{incident_sql, OperationalStore};
+use crate::{sql, OperationalStore};
 
 impl From<rusqlite::Error> for StoreError {
     fn from(value: rusqlite::Error) -> Self {
@@ -79,7 +79,7 @@ impl SqliteStore {
 
     pub fn monitor_observations(&self) -> Result<Vec<serde_json::Value>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(crate::MONITOR_OBSERVATIONS_SQL)?;
+        let mut stmt = conn.prepare(sql::status::MONITOR_OBSERVATIONS)?;
         let rows = stmt.query_map([], |r| Ok(serde_json::json!({
             "monitor_id": r.get::<_, String>(0)?, "status": r.get::<_, Option<String>>(1)?,
             "last_check_at": r.get::<_, Option<i64>>(2)?, "last_error_class": r.get::<_, Option<String>>(3)?,
@@ -132,9 +132,7 @@ impl SqliteStore {
 
     fn migrate(&self) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);",
-        )?;
+        conn.execute_batch(sql::migration::CREATE_LEDGER)?;
         for (id, sql) in crate::schema::MIGRATIONS {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let exists: bool = tx
@@ -165,23 +163,19 @@ impl SqliteStore {
     pub fn load_memory(&self, monitor_id: &str) -> Result<LoadedMemory, StoreError> {
         let conn = self.lock()?;
         let state = conn
-            .query_row(
-                "SELECT status, consecutive_successes, consecutive_failures, failure_kind, observed_version, generation, consecutive_unknowns, unknown_since, last_unknown_reason FROM monitor_state WHERE monitor_id = ?1",
-                params![monitor_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, Option<i64>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                    ))
-                },
-            )
+            .query_row(sql::monitor::LOAD_STATE, params![monitor_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ))
+            })
             .optional()?;
         let Some((
             status,
@@ -209,9 +203,7 @@ impl SqliteStore {
         memory.consecutive_unknowns = unknowns;
         memory.unknown_since = unknown_since;
         memory.last_unknown_reason = unknown_reason;
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, severity, opened_at, reminder_count, last_reminder_at, silenced_until, acked_at, decision_generation FROM incidents WHERE monitor_id = ?1 AND status = 'open'",
-        )?;
+        let mut stmt = conn.prepare(sql::incident::LOAD_OPEN)?;
         let rows = stmt.query_map(params![monitor_id], |row| {
             Ok(OpenIncident {
                 id: row.get(0)?,
@@ -259,32 +251,7 @@ impl SqliteStore {
         )
         .then_some(now);
         let changed = tx.execute(
-            "INSERT INTO monitor_state (
-                monitor_id, project_id, status, consecutive_successes, consecutive_failures, failure_kind,
-                last_check_at, last_success_at, last_failure_at, last_error_class, last_latency_ms, last_summary,
-                observed_version, generation, updated_at, consecutive_unknowns, unknown_since, last_unknown_reason,
-                commit_token
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-            ON CONFLICT(monitor_id) DO UPDATE SET
-                project_id = excluded.project_id,
-                status = excluded.status,
-                consecutive_successes = excluded.consecutive_successes,
-                consecutive_failures = excluded.consecutive_failures,
-                failure_kind = excluded.failure_kind,
-                last_check_at = excluded.last_check_at,
-                last_success_at = COALESCE(excluded.last_success_at, monitor_state.last_success_at),
-                last_failure_at = COALESCE(excluded.last_failure_at, monitor_state.last_failure_at),
-                last_error_class = excluded.last_error_class,
-                last_latency_ms = excluded.last_latency_ms,
-                last_summary = excluded.last_summary,
-                observed_version = COALESCE(excluded.observed_version, monitor_state.observed_version),
-                generation = monitor_state.generation + 1,
-                updated_at = excluded.updated_at,
-                consecutive_unknowns = excluded.consecutive_unknowns,
-                unknown_since = excluded.unknown_since,
-                last_unknown_reason = excluded.last_unknown_reason,
-                commit_token = excluded.commit_token
-            WHERE monitor_state.generation = ?20",
+            sql::monitor::COMMIT_STATE,
             params![
                 monitor_id,
                 project_id,
@@ -316,7 +283,7 @@ impl SqliteStore {
             match item.event {
                 NoticeEvent::Open => {
                     tx.execute(
-                        incident_sql::OPEN,
+                        sql::incident::OPEN,
                         params![
                             item.incident_id,
                             monitor_id,
@@ -333,7 +300,7 @@ impl SqliteStore {
                 }
                 NoticeEvent::Escalate => {
                     tx.execute(
-                        incident_sql::ESCALATE,
+                        sql::incident::ESCALATE,
                         params![
                             now,
                             item.incident_id,
@@ -345,7 +312,7 @@ impl SqliteStore {
                 }
                 NoticeEvent::Close => {
                     tx.execute(
-                        incident_sql::CLOSE,
+                        sql::incident::CLOSE,
                         params![
                             now,
                             item.reason,
@@ -358,7 +325,7 @@ impl SqliteStore {
                 }
                 NoticeEvent::Remind => {
                     tx.execute(
-                        incident_sql::REMIND,
+                        sql::incident::REMIND,
                         params![
                             now,
                             item.incident_id,
@@ -388,7 +355,7 @@ impl SqliteStore {
                 None => (0, 0, 0, ""),
             };
             tx.execute(
-                incident_sql::ENQUEUE,
+                sql::incident::ENQUEUE,
                 params![
                     alert.id,
                     alert.alert_class.as_str(),
@@ -422,20 +389,13 @@ impl SqliteStore {
         now: i64,
     ) -> Result<bool, StoreError> {
         let conn = self.lock()?;
-        let changed = conn.execute(
-            "INSERT INTO scheduler_leases (job_name, owner, lease_until) VALUES (?1, ?2, ?3)
-             ON CONFLICT(job_name) DO UPDATE SET owner = excluded.owner, lease_until = excluded.lease_until
-             WHERE scheduler_leases.lease_until <= ?4",
-            params![name, owner, until, now],
-        )?;
+        let changed = conn.execute(sql::lease::ACQUIRE, params![name, owner, until, now])?;
         Ok(changed > 0)
     }
 
     pub fn release_lease(&self, name: &str, owner: &str, now: i64) -> Result<(), StoreError> {
-        self.lock()?.execute(
-            "UPDATE scheduler_leases SET lease_until = ?1 WHERE job_name = ?2 AND owner = ?3",
-            params![now, name, owner],
-        )?;
+        self.lock()?
+            .execute(sql::lease::RELEASE, params![now, name, owner])?;
         Ok(())
     }
 
@@ -446,12 +406,9 @@ impl SqliteStore {
         until: i64,
         now: i64,
     ) -> Result<bool, StoreError> {
-        let changed = self.lock()?.execute(
-            "UPDATE scheduler_leases
-             SET lease_until = CASE WHEN ?1 > lease_until THEN ?1 ELSE lease_until END
-             WHERE job_name = ?2 AND owner = ?3 AND lease_until >= ?4",
-            params![until, name, owner, now],
-        )?;
+        let changed = self
+            .lock()?
+            .execute(sql::lease::RENEW, params![until, name, owner, now])?;
         Ok(changed > 0)
     }
 
@@ -465,26 +422,7 @@ impl SqliteStore {
         success_at: Option<i64>,
     ) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "INSERT INTO scheduler_runs (
-                job_name, last_started_at, last_finished_at, last_error, last_success_at, run_owner
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(job_name) DO UPDATE SET
-               last_started_at = excluded.last_started_at,
-               last_finished_at = excluded.last_finished_at,
-               last_error = excluded.last_error,
-               last_success_at = CASE
-                 WHEN excluded.last_error IS NULL AND excluded.last_success_at IS NOT NULL
-                   THEN excluded.last_success_at
-                 ELSE scheduler_runs.last_success_at
-               END,
-               run_owner = excluded.run_owner
-             WHERE scheduler_runs.last_started_at IS NULL
-                OR excluded.last_started_at > scheduler_runs.last_started_at
-                OR (
-                  excluded.last_started_at = scheduler_runs.last_started_at
-                  AND excluded.run_owner = scheduler_runs.run_owner
-                  AND COALESCE(excluded.last_finished_at, 0) >= COALESCE(scheduler_runs.last_finished_at, 0)
-                )",
+            sql::lease::MARK_RUN,
             params![name, started_at, finished_at, error, success_at, owner],
         )?;
         Ok(())
@@ -492,7 +430,7 @@ impl SqliteStore {
 
     pub fn last_checks(&self) -> Result<Vec<(String, Option<i64>)>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT monitor_id, last_check_at FROM monitor_state")?;
+        let mut stmt = conn.prepare(sql::monitor::LAST_CHECKS)?;
         let rows = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -501,19 +439,15 @@ impl SqliteStore {
 
     pub fn read_heartbeat(&self, monitor_id: &str) -> Result<Option<HeartbeatStored>, StoreError> {
         let conn = self.lock()?;
-        conn.query_row(
-            "SELECT received_at, progress_token, progress_changed_at, idle, loop_at FROM heartbeats WHERE monitor_id = ?1",
-            params![monitor_id],
-            |row| {
-                Ok(HeartbeatStored {
-                    received_at: row.get(0)?,
-                    progress_token: row.get(1)?,
-                    progress_changed_at: row.get(2)?,
-                    idle: row.get::<_, i64>(3)? == 1,
-                    loop_at: row.get(4)?,
-                })
-            },
-        )
+        conn.query_row(sql::heartbeat::READ, params![monitor_id], |row| {
+            Ok(HeartbeatStored {
+                received_at: row.get(0)?,
+                progress_token: row.get(1)?,
+                progress_changed_at: row.get(2)?,
+                idle: row.get::<_, i64>(3)? == 1,
+                loop_at: row.get(4)?,
+            })
+        })
         .optional()
         .map_err(StoreError::from)
     }
@@ -535,12 +469,9 @@ impl SqliteStore {
         } = *report;
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM heartbeat_nonces WHERE expires_at < ?1",
-            params![now],
-        )?;
+        tx.execute(sql::heartbeat::PRUNE_NONCES, params![now])?;
         let inserted = tx.execute(
-            "INSERT INTO heartbeat_nonces (monitor_id, nonce, expires_at) VALUES (?1, ?2, ?3)",
+            sql::heartbeat::INSERT_NONCE,
             params![monitor_id, nonce, nonce_expires_at],
         );
         if let Err(error) = inserted {
@@ -668,30 +599,7 @@ impl SqliteStore {
             runtime_id,
         } = *claim;
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id FROM alert_outbox
-             WHERE state IN ('queued', 'retrying') AND next_attempt_at <= ?1
-               AND settled_at IS NULL
-               AND (claim_until IS NULL OR claim_until < ?1)
-               AND (?2 IS NULL OR destination = ?2)
-               AND (
-                 ((?3 = 'delivery' OR ?3 = 'delivery-critical' OR ?3 = 'delivery-other')
-                    AND NOT (
-                      destination = 'marmot'
-                      AND COALESCE(message_state, '') IN ('relay_accepted', 'accepted', 'accepted_pending')
-                      AND (transport_disposition = 'reconcile' OR (transport_disposition IS NULL AND COALESCE(push_state, 'unknown') IN ('unknown', 'pending', 'unobservable', 'not_attempted', 'token_unavailable', 'prepared', 'publication_attempted', '')))
-                    )
-                    AND (?3 != 'delivery-critical' OR severity = 'critical')
-                    AND (?3 != 'delivery-other' OR severity != 'critical'))
-                 OR (?3 = 'push'
-                    AND destination = 'marmot'
-                    AND COALESCE(message_state, '') IN ('relay_accepted', 'accepted', 'accepted_pending')
-                    AND (transport_disposition = 'reconcile' OR (transport_disposition IS NULL AND COALESCE(push_state, 'unknown') IN ('unknown', 'pending', 'unobservable', 'not_attempted', 'token_unavailable', 'prepared', 'publication_attempted', '')))
-                    AND COALESCE(operation_started_at, created_at) >= ?4)
-               )
-             ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, created_at
-             LIMIT ?5",
-        )?;
+        let mut stmt = conn.prepare(sql::outbox::CLAIM_CANDIDATES)?;
         let ids: Vec<String> = stmt
             .query_map(
                 params![
@@ -709,9 +617,7 @@ impl SqliteStore {
         for id in ids {
             let token = uuid::Uuid::new_v4().to_string();
             let changed = conn.execute(
-                "UPDATE alert_outbox SET claim_until = ?1, claim_token = ?2, claim_owner = ?3, state = 'retrying', updated_at = ?4
-                 WHERE id = ?5 AND state IN ('queued', 'retrying') AND settled_at IS NULL
-                   AND (claim_until IS NULL OR claim_until < ?4)",
+                sql::outbox::CLAIM,
                 params![claim_until, token, runtime_id, now, id],
             )?;
             if changed > 0 {
@@ -724,7 +630,7 @@ impl SqliteStore {
                     }
                     Ok(None) => {}
                     Err(StoreError::Invalid) => {
-                        conn.execute(crate::FAIL_INVALID_ROW, params![now, id, token])?;
+                        conn.execute(sql::outbox::FAIL_INVALID_ROW, params![now, id, token])?;
                     }
                     Err(error) => return Err(error),
                 }
@@ -756,10 +662,7 @@ impl SqliteStore {
         now: i64,
     ) -> Result<bool, StoreError> {
         let changed = self.lock()?.execute(
-            "UPDATE alert_outbox SET claim_until = ?1
-             WHERE id = ?2 AND claim_token = ?3 AND state = 'retrying'
-               AND claim_until IS NOT NULL AND claim_until >= ?4
-               AND ?1 > ?4 AND ?1 <= ?4 + 300000",
+            sql::outbox::EXTEND_CLAIM,
             params![claim_until, id, token, now],
         )?;
         Ok(changed > 0)
@@ -767,11 +670,7 @@ impl SqliteStore {
 
     pub fn outbox_state(&self, id: &str) -> Result<Option<String>, StoreError> {
         self.lock()?
-            .query_row(
-                "SELECT state FROM alert_outbox WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
+            .query_row(sql::outbox::STATE, params![id], |row| row.get(0))
             .optional()
             .map_err(StoreError::from)
     }
@@ -785,20 +684,14 @@ impl SqliteStore {
     ) -> Result<&'static str, StoreError> {
         let conn = self.lock()?;
         let changed = conn.execute(
-            "UPDATE alert_outbox SET envelope_json = ?1, updated_at = ?2
-             WHERE id = ?3 AND claim_token = ?4 AND envelope_json IS NULL
-               AND claim_until IS NOT NULL AND claim_until >= ?2",
+            sql::outbox::SAVE_ENVELOPE,
             params![envelope, now, id, token],
         )?;
         if changed > 0 {
             return Ok("saved");
         }
         let existing: Option<Option<String>> = conn
-            .query_row(
-                "SELECT envelope_json FROM alert_outbox WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
+            .query_row(sql::outbox::READ_ENVELOPE, params![id], |row| row.get(0))
             .optional()?;
         Ok(if existing.flatten().is_some() {
             "exists"
@@ -809,11 +702,7 @@ impl SqliteStore {
 
     pub fn read_envelope(&self, id: &str) -> Result<Option<String>, StoreError> {
         self.lock()?
-            .query_row(
-                "SELECT envelope_json FROM alert_outbox WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
+            .query_row(sql::outbox::READ_ENVELOPE, params![id], |row| row.get(0))
             .optional()
             .map(|value| value.flatten())
             .map_err(StoreError::from)
@@ -903,47 +792,27 @@ impl SqliteStore {
     pub fn retry_dead_letter(&self, id: &str, now: i64) -> Result<RetryMode, StoreError> {
         let conn = self.lock()?;
         let existing: Option<(String, Option<String>)> = conn
-            .query_row(
-                "SELECT destination, envelope_json FROM alert_outbox WHERE id = ?1 AND state = 'failed'",
-                params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row(sql::outbox::DEAD_LETTER, params![id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
         let Some((destination, envelope)) = existing else {
             return Ok(RetryMode::Missing);
         };
         let mode = RetryMode::for_failed(Destination::parse(&destination), envelope.is_some());
-        conn.execute(
-            "UPDATE alert_outbox
-             SET state = 'queued', next_attempt_at = ?1, claim_until = NULL, claim_token = NULL,
-                 claim_owner = NULL, settled_at = NULL, updated_at = ?1,
-                 attempt_count = CASE
-                   WHEN destination = 'nostr' AND envelope_json IS NULL THEN 0
-                   ELSE attempt_count END,
-                 submission_generation = CASE
-                   WHEN destination = 'nostr' AND envelope_json IS NULL THEN submission_generation + 1
-                   ELSE submission_generation END
-             WHERE id = ?2 AND state = 'failed'",
-            params![now, id],
-        )?;
+        conn.execute(sql::outbox::REQUEUE_DEAD_LETTER, params![now, id])?;
         Ok(mode)
     }
 
     pub fn ack_incident(&self, id: &str, now: i64) -> Result<bool, StoreError> {
-        let changed = self.lock()?.execute(
-            "UPDATE incidents SET acked_at = ?1, updated_at = ?1, decision_generation = decision_generation + 1
-             WHERE id = ?2 AND status = 'open' AND acked_at IS NULL",
-            params![now, id],
-        )?;
+        let changed = self.lock()?.execute(sql::incident::ACK, params![now, id])?;
         Ok(changed > 0)
     }
 
     pub fn silence_incident(&self, id: &str, until: i64, now: i64) -> Result<bool, StoreError> {
-        let changed = self.lock()?.execute(
-            "UPDATE incidents SET silenced_until = ?1, updated_at = ?2, decision_generation = decision_generation + 1
-             WHERE id = ?3 AND status = 'open' AND (silenced_until IS NULL OR silenced_until < ?1)",
-            params![until, now, id],
-        )?;
+        let changed = self
+            .lock()?
+            .execute(sql::incident::SILENCE, params![until, now, id])?;
         Ok(changed > 0)
     }
 
@@ -953,20 +822,16 @@ impl SqliteStore {
         silence_until: Option<i64>,
     ) -> Result<Option<(String, bool)>, StoreError> {
         self.lock()?
-            .query_row(
-                crate::INCIDENT_CONTROL_SQL,
-                params![id, silence_until],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row(sql::incident::CONTROL, params![id, silence_until], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()
             .map_err(StoreError::from)
     }
 
     pub fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, monitor_id, destination, last_error FROM alert_outbox WHERE state = 'failed' ORDER BY updated_at DESC LIMIT 50",
-        )?;
+        let mut stmt = conn.prepare(sql::outbox::LIST_FAILED)?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(FailedAlert {
@@ -989,13 +854,7 @@ impl SqliteStore {
         expires_at: i64,
     ) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "INSERT INTO relay_list_cache (pubkey, relays_json, fetched_at, expires_at, negative)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(pubkey) DO UPDATE SET
-               relays_json = excluded.relays_json,
-               fetched_at = excluded.fetched_at,
-               expires_at = excluded.expires_at,
-               negative = excluded.negative",
+            sql::relay_cache::SAVE,
             params![
                 pubkey,
                 relays_json,
@@ -1013,11 +872,9 @@ impl SqliteStore {
         now: i64,
     ) -> Result<Option<(String, bool)>, StoreError> {
         self.lock()?
-            .query_row(
-                "SELECT relays_json, negative FROM relay_list_cache WHERE pubkey = ?1 AND expires_at > ?2",
-                params![pubkey, now],
-                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? == 1)),
-            )
+            .query_row(sql::relay_cache::FRESH, params![pubkey, now], |row| {
+                Ok((row.get(0)?, row.get::<_, i64>(1)? == 1))
+            })
             .optional()
             .map_err(StoreError::from)
     }
@@ -1025,11 +882,9 @@ impl SqliteStore {
     pub fn remembered_inbox(&self, pubkey: &str) -> Result<Vec<String>, StoreError> {
         let json: Option<String> = self
             .lock()?
-            .query_row(
-                "SELECT relays_json FROM relay_list_cache WHERE pubkey = ?1 AND negative = 0",
-                params![pubkey],
-                |row| row.get(0),
-            )
+            .query_row(sql::relay_cache::REMEMBERED, params![pubkey], |row| {
+                row.get(0)
+            })
             .optional()?;
         let Some(json) = json else {
             return Ok(Vec::new());
@@ -1039,20 +894,17 @@ impl SqliteStore {
 
     pub fn prune(&self, now: i64) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM heartbeat_nonces WHERE expires_at < ?1",
-            params![now],
-        )?;
+        conn.execute(sql::heartbeat::PRUNE_NONCES, params![now])?;
         conn.execute(
             "DELETE FROM relay_list_cache WHERE negative = 1 AND expires_at < ?1",
             params![now],
         )?;
         conn.execute(
-            "DELETE FROM alert_outbox WHERE state = 'relay_accepted' AND updated_at < ?1",
+            sql::outbox::PRUNE_ACCEPTED,
             params![now - ACCEPTED_RETENTION_MS],
         )?;
         conn.execute(
-            "DELETE FROM alert_outbox WHERE state = 'failed' AND updated_at < ?1",
+            sql::outbox::PRUNE_FAILED,
             params![now - DEAD_LETTER_RETENTION_MS],
         )?;
         conn.execute(
@@ -1069,8 +921,7 @@ impl SqliteStore {
     pub fn snapshot(&self) -> Result<StatusSnapshot, StoreError> {
         let conn = self.lock()?;
         let mut states = Vec::new();
-        let mut stmt =
-            conn.prepare("SELECT monitor_id, status, last_check_at FROM monitor_state")?;
+        let mut stmt = conn.prepare(sql::status::MONITOR_STATES)?;
         for row in stmt.query_map([], |row| {
             Ok(StateView {
                 monitor_id: row.get(0)?,
@@ -1088,7 +939,7 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut outbox_by_monitor = Vec::new();
-        let mut stmt = conn.prepare(crate::OUTBOX_STATUS_SQL)?;
+        let mut stmt = conn.prepare(sql::status::OUTBOX)?;
         for row in stmt.query_map([], |row| {
             Ok(OutboxCount {
                 monitor_id: row.get(0)?,
@@ -1102,7 +953,7 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut errors_by_monitor = Vec::new();
-        let mut stmt = conn.prepare(crate::DELIVERY_ERRORS_SQL)?;
+        let mut stmt = conn.prepare(sql::status::DELIVERY_ERRORS)?;
         for row in stmt.query_map([], |row| {
             Ok(ErrorCount {
                 monitor_id: row.get(0)?,
@@ -1114,9 +965,7 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut runs = Vec::new();
-        let mut stmt = conn.prepare(
-            "SELECT job_name, last_started_at, last_finished_at, last_success_at, last_error FROM scheduler_runs",
-        )?;
+        let mut stmt = conn.prepare(sql::status::SCHEDULER_RUNS)?;
         for row in stmt.query_map([], |row| {
             Ok(RunView {
                 name: row.get(0)?,
@@ -1130,7 +979,7 @@ impl SqliteStore {
         }
         drop(stmt);
         let mut heartbeats = Vec::new();
-        let mut stmt = conn.prepare("SELECT monitor_id, received_at FROM heartbeats")?;
+        let mut stmt = conn.prepare(sql::status::HEARTBEAT_TIMES)?;
         for row in stmt.query_map([], |row| {
             Ok(HeartbeatView {
                 monitor_id: row.get(0)?,
@@ -1334,14 +1183,14 @@ impl SqliteStore {
 
     pub fn write_upstream(&self, key: &str, row: &UpstreamRow) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "INSERT INTO upstream_cache (source_key, etag, payload_json, fetched_at, rate_limited_until)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(source_key) DO UPDATE SET
-               etag = excluded.etag,
-               payload_json = excluded.payload_json,
-               fetched_at = excluded.fetched_at,
-               rate_limited_until = excluded.rate_limited_until",
-            params![key, row.etag, row.payload_json, row.fetched_at, row.rate_limited_until],
+            sql::vendor::WRITE_UPSTREAM,
+            params![
+                key,
+                row.etag,
+                row.payload_json,
+                row.fetched_at,
+                row.rate_limited_until
+            ],
         )?;
         Ok(())
     }
@@ -1382,28 +1231,7 @@ impl SqliteStore {
 
     pub fn write_vendor(&self, row: &VendorView, now: i64) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "INSERT INTO vendor_checks (
-                monitor_id, vendor, attempted_at, succeeded_at, partial_succeeded_at, releases_checked_at,
-                advisories_checked_at, releases_stale, advisories_stale, releases_state, advisories_state,
-                coverage, error_code, consecutive_failures, releases_failures, advisories_failures, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-            ON CONFLICT(monitor_id) DO UPDATE SET
-                vendor = excluded.vendor,
-                attempted_at = COALESCE(excluded.attempted_at, vendor_checks.attempted_at),
-                succeeded_at = COALESCE(excluded.succeeded_at, vendor_checks.succeeded_at),
-                partial_succeeded_at = COALESCE(excluded.partial_succeeded_at, vendor_checks.partial_succeeded_at),
-                releases_checked_at = COALESCE(excluded.releases_checked_at, vendor_checks.releases_checked_at),
-                advisories_checked_at = COALESCE(excluded.advisories_checked_at, vendor_checks.advisories_checked_at),
-                releases_stale = excluded.releases_stale,
-                advisories_stale = excluded.advisories_stale,
-                releases_state = excluded.releases_state,
-                advisories_state = excluded.advisories_state,
-                coverage = excluded.coverage,
-                error_code = excluded.error_code,
-                consecutive_failures = excluded.consecutive_failures,
-                releases_failures = excluded.releases_failures,
-                advisories_failures = excluded.advisories_failures,
-                updated_at = excluded.updated_at",
+            sql::vendor::WRITE_VENDOR,
             params![
                 row.monitor_id,
                 row.vendor,
@@ -1639,16 +1467,14 @@ impl SqliteStore {
         token: &str,
         now: i64,
     ) -> Result<ClaimOwnership, StoreError> {
-        let row = self.lock()?.query_row(
-            "SELECT claim_token, claim_until FROM alert_outbox WHERE id = ?1",
-            params![id],
-            |row| {
+        let row = self
+            .lock()?
+            .query_row(sql::outbox::CLAIM_OWNERSHIP, params![id], |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<i64>>(1)?,
                 ))
-            },
-        );
+            });
         match row {
             Ok((Some(stored), Some(until))) if stored == token && until >= now => {
                 Ok(ClaimOwnership::Active { until })
@@ -1665,12 +1491,9 @@ impl SqliteStore {
         if runtime_id.is_empty() {
             return Ok(0);
         }
-        Ok(self.lock()?.execute(
-            "UPDATE alert_outbox
-             SET claim_until = NULL, claim_token = NULL, claim_owner = NULL, state = 'retrying', updated_at = ?1
-             WHERE state = 'retrying' AND claim_owner = ?2",
-            params![now, runtime_id],
-        )?)
+        Ok(self
+            .lock()?
+            .execute(sql::outbox::RELEASE_OPEN_CLAIMS, params![now, runtime_id])?)
     }
 
     pub fn settle_expired(&self, now: i64) -> Result<usize, StoreError> {
@@ -1685,12 +1508,8 @@ impl SqliteStore {
     }
 
     pub fn settlement_ids(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        let sql = format!(
-            "SELECT id FROM alert_outbox WHERE {} ORDER BY created_at LIMIT 16",
-            crate::schema::SETTLEMENT_PREDICATE
-        );
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare(sql::outbox::SETTLEMENT_IDS)?;
         let rows = stmt.query_map(params![now], |row| row.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
@@ -1703,29 +1522,9 @@ impl SqliteStore {
         fallback: Option<&AlertDraft>,
     ) -> Result<bool, StoreError> {
         let completion = uuid::Uuid::new_v4().to_string();
-        let sql = format!(
-            "UPDATE alert_outbox
-             SET state = CASE
-                   WHEN COALESCE(message_state, '') IN ('relay_accepted', 'accepted') THEN 'relay_accepted'
-                   ELSE 'failed' END,
-                 settled_at = ?1,
-                 terminal_reason = COALESCE(terminal_reason, 'reconciliation_window'),
-                 push_state = CASE
-                   WHEN COALESCE(push_state, '') IN ('publication_attempted', 'prepared', 'pending', 'unknown', 'not_attempted')
-                     THEN 'unobservable'
-                   ELSE push_state END,
-                 claim_token = NULL,
-                 claim_until = NULL,
-                 claim_owner = NULL,
-                 completion_token = ?3,
-                 operation_started_at = COALESCE(operation_started_at, created_at),
-                 updated_at = ?1
-             WHERE id = ?2 AND {predicate}",
-            predicate = crate::schema::SETTLEMENT_PREDICATE
-        );
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
-        let changed = tx.execute(&sql, params![now, id, completion])?;
+        let changed = tx.execute(sql::outbox::SETTLE, params![now, id, completion])?;
         if changed == 0 {
             tx.rollback()?;
             return Ok(false);
@@ -1781,21 +1580,16 @@ impl SqliteStore {
         destination: Destination,
         now: i64,
     ) -> Result<usize, StoreError> {
-        Ok(self.lock()?.execute(
-            "UPDATE alert_outbox SET next_attempt_at = ?1, updated_at = ?1
-             WHERE destination = ?2 AND state IN ('queued', 'retrying')
-               AND (claim_until IS NULL OR claim_until < ?1)
-               AND next_attempt_at > ?1",
-            params![now, destination.as_str()],
-        )?)
+        Ok(self
+            .lock()?
+            .execute(sql::outbox::EXPEDITE, params![now, destination.as_str()])?)
     }
 
     pub fn acknowledge_alert(&self, id: &str, now: i64) -> Result<bool, StoreError> {
-        Ok(self.lock()?.execute(
-            "UPDATE alert_outbox SET operator_ack_at = ?1, updated_at = ?1
-             WHERE id = ?2 AND operator_ack_at IS NULL",
-            params![now, id],
-        )? > 0)
+        Ok(self
+            .lock()?
+            .execute(sql::outbox::ACKNOWLEDGE, params![now, id])?
+            > 0)
     }
 
     pub fn count_delivery_pressure(&self, now: i64) -> Result<(i64, i64), StoreError> {
@@ -1880,22 +1674,16 @@ impl SqliteStore {
             params![project_id, now, operation_id, i64::from(replace)],
         )?;
         self.lock()?.execute(
-            "INSERT OR IGNORE INTO marmot_onboard_history (
-                project_id, operation_id, replace_requested, requested_at, engine_status
-             ) VALUES (?1, ?2, ?3, ?4, 'onboard_requested')",
+            sql::marmot::RECORD_ONBOARD_HISTORY,
             params![project_id, operation_id, i64::from(replace), now],
         )?;
         self.lock()?
-            .query_row(
-                "SELECT engine_status, onboard_idempotency_key FROM marmot_projects WHERE project_id = ?1",
-                params![project_id],
-                |row| {
-                    Ok(OnboardReceipt {
-                        engine_status: row.get(0)?,
-                        idempotency_key: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    })
-                },
-            )
+            .query_row(sql::marmot::ONBOARD_STATE, params![project_id], |row| {
+                Ok(OnboardReceipt {
+                    engine_status: row.get(0)?,
+                    idempotency_key: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                })
+            })
             .optional()
             .map_err(StoreError::from)
     }
@@ -1918,23 +1706,7 @@ impl SqliteStore {
         let token = uuid::Uuid::new_v4().to_string();
         if let (Some(generation), Some(version)) = (version_generation, version) {
             let changed = tx.execute(
-                "INSERT INTO observed_versions (
-                    monitor_id, installed_version, latest_version, latest_url, security_status,
-                    advisory_fingerprint, notice_fingerprint, updated_at, security_reminded_at,
-                    generation, commit_token
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(monitor_id) DO UPDATE SET
-                    installed_version = excluded.installed_version,
-                    latest_version = excluded.latest_version,
-                    latest_url = excluded.latest_url,
-                    security_status = excluded.security_status,
-                    advisory_fingerprint = excluded.advisory_fingerprint,
-                    notice_fingerprint = excluded.notice_fingerprint,
-                    updated_at = excluded.updated_at,
-                    security_reminded_at = excluded.security_reminded_at,
-                    generation = excluded.generation,
-                    commit_token = excluded.commit_token
-                 WHERE observed_versions.generation = ?12",
+                sql::vendor::COMMIT_VERSION,
                 params![
                     monitor_id,
                     version.installed,
@@ -2011,12 +1783,7 @@ impl SqliteStore {
         }
         for alert in alerts {
             tx.execute(
-                "INSERT OR IGNORE INTO alert_outbox (
-                    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-                    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
-                 )
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11
-                 FROM vendor_checks WHERE monitor_id = ?4 AND generation = ?12 AND commit_token = ?13",
+                sql::vendor::ENQUEUE_ALERT,
                 params![
                     alert.id,
                     alert.alert_class.as_str(),
@@ -2183,7 +1950,7 @@ impl OperationalStore for SqliteStore {
     async fn last_check_success(&self) -> Result<Option<i64>, StoreError> {
         Ok(self
             .lock()?
-            .query_row(crate::CHECK_SUCCESS_SQL, [], |row| {
+            .query_row(sql::status::CHECK_SUCCESS, [], |row| {
                 row.get::<_, Option<i64>>(0)
             })
             .optional()?
@@ -2451,7 +2218,7 @@ fn validate_open_schema(conn: &Connection) -> Result<(), StoreError> {
             missing.push(format!("index:{index}"));
         }
     }
-    let mut stmt = conn.prepare("SELECT id FROM schema_migrations")?;
+    let mut stmt = conn.prepare(sql::migration::APPLIED)?;
     let applied = stmt
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;

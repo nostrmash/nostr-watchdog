@@ -14,7 +14,7 @@ use watchdog_core::domain::{
 use watchdog_core::status::{
     ErrorCount, HeartbeatView, OutboxCount, RunView, StateView, StatusSnapshot, VendorView,
 };
-use watchdog_store::incident_sql;
+use watchdog_store::sql;
 use watchdog_store::{
     CheckCommit, CommitOutcome, Completion, DeliveryFinish, FailedAlert, HeartbeatReport,
     HeartbeatStored, LoadedMemory, MarmotProjectRow, OperationalStore, OutboxClaim, OutboxRow,
@@ -144,8 +144,7 @@ impl<'a> D1Store<'a> {
     }
 
     pub(crate) async fn monitor_observations(&self) -> Result<Vec<Value>, StoreError> {
-        self.all(watchdog_store::MONITOR_OBSERVATIONS_SQL, &[])
-            .await
+        self.all(sql::status::MONITOR_OBSERVATIONS, &[]).await
     }
 
     pub(crate) async fn record_transport_observation(
@@ -285,10 +284,7 @@ fn as_text(value: &Value) -> String {
 impl OperationalStore for D1Store<'_> {
     async fn load_memory(&self, monitor_id: &str) -> Result<LoadedMemory, StoreError> {
         let Some(row) = self
-            .first(
-                "SELECT status, consecutive_successes, consecutive_failures, failure_kind, observed_version, generation, consecutive_unknowns, unknown_since, last_unknown_reason FROM monitor_state WHERE monitor_id = ?1",
-                &[text(monitor_id)],
-            )
+            .first(sql::monitor::LOAD_STATE, &[text(monitor_id)])
             .await?
         else {
             return Ok(LoadedMemory {
@@ -307,10 +303,7 @@ impl OperationalStore for D1Store<'_> {
         memory.unknown_since = as_opt_i64(&row["unknown_since"]);
         memory.last_unknown_reason = row["last_unknown_reason"].as_str().map(str::to_string);
         let incidents = self
-            .all(
-                "SELECT id, kind, severity, opened_at, reminder_count, last_reminder_at, silenced_until, acked_at, decision_generation FROM incidents WHERE monitor_id = ?1 AND status = 'open'",
-                &[text(monitor_id)],
-            )
+            .all(sql::incident::LOAD_OPEN, &[text(monitor_id)])
             .await?;
         for incident in incidents {
             let open = OpenIncident {
@@ -358,27 +351,7 @@ impl OperationalStore for D1Store<'_> {
         )
         .then_some(now);
         let state = self.prepare(
-            "INSERT INTO monitor_state (
-                monitor_id, project_id, status, consecutive_successes, consecutive_failures, failure_kind,
-                last_check_at, last_success_at, last_failure_at, last_error_class, last_latency_ms, last_summary,
-                observed_version, generation, updated_at, consecutive_unknowns, unknown_since, last_unknown_reason,
-                commit_token
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-            ON CONFLICT(monitor_id) DO UPDATE SET
-                project_id = excluded.project_id, status = excluded.status,
-                consecutive_successes = excluded.consecutive_successes,
-                consecutive_failures = excluded.consecutive_failures,
-                failure_kind = excluded.failure_kind, last_check_at = excluded.last_check_at,
-                last_success_at = COALESCE(excluded.last_success_at, monitor_state.last_success_at),
-                last_failure_at = COALESCE(excluded.last_failure_at, monitor_state.last_failure_at),
-                last_error_class = excluded.last_error_class, last_latency_ms = excluded.last_latency_ms,
-                last_summary = excluded.last_summary,
-                observed_version = COALESCE(excluded.observed_version, monitor_state.observed_version),
-                generation = monitor_state.generation + 1, updated_at = excluded.updated_at,
-                consecutive_unknowns = excluded.consecutive_unknowns,
-                unknown_since = excluded.unknown_since, last_unknown_reason = excluded.last_unknown_reason,
-                commit_token = excluded.commit_token
-            WHERE monitor_state.generation = ?20",
+            sql::monitor::COMMIT_STATE,
             &[
                 text(monitor_id),
                 text(project_id),
@@ -406,7 +379,7 @@ impl OperationalStore for D1Store<'_> {
         for item in notices {
             let statement = match item.event {
                 NoticeEvent::Open => self.prepare(
-                    incident_sql::OPEN,
+                    sql::incident::OPEN,
                     &[
                         text(&item.incident_id),
                         text(monitor_id),
@@ -421,7 +394,7 @@ impl OperationalStore for D1Store<'_> {
                     ],
                 )?,
                 NoticeEvent::Escalate => self.prepare(
-                    incident_sql::ESCALATE,
+                    sql::incident::ESCALATE,
                     &[
                         number(now),
                         text(&item.incident_id),
@@ -431,7 +404,7 @@ impl OperationalStore for D1Store<'_> {
                     ],
                 )?,
                 NoticeEvent::Close => self.prepare(
-                    incident_sql::CLOSE,
+                    sql::incident::CLOSE,
                     &[
                         number(now),
                         text(&item.reason),
@@ -442,7 +415,7 @@ impl OperationalStore for D1Store<'_> {
                     ],
                 )?,
                 NoticeEvent::Remind => self.prepare(
-                    incident_sql::REMIND,
+                    sql::incident::REMIND,
                     &[
                         number(now),
                         text(&item.incident_id),
@@ -472,7 +445,7 @@ impl OperationalStore for D1Store<'_> {
                 None => (0, 0, 0, String::new()),
             };
             statements.push(self.prepare(
-                incident_sql::ENQUEUE,
+                sql::incident::ENQUEUE,
                 &[
                     text(&alert.id),
                     text(alert.alert_class.as_str()),
@@ -520,9 +493,7 @@ impl OperationalStore for D1Store<'_> {
     ) -> Result<bool, StoreError> {
         let changed = self
             .run(
-                "INSERT INTO scheduler_leases (job_name, owner, lease_until) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(job_name) DO UPDATE SET owner = excluded.owner, lease_until = excluded.lease_until
-                 WHERE scheduler_leases.lease_until <= ?4",
+                sql::lease::ACQUIRE,
                 &[text(name), text(owner), number(until), number(now)],
             )
             .await?;
@@ -530,11 +501,8 @@ impl OperationalStore for D1Store<'_> {
     }
 
     async fn release_lease(&self, name: &str, owner: &str, now: i64) -> Result<(), StoreError> {
-        self.run(
-            "UPDATE scheduler_leases SET lease_until = ?1 WHERE job_name = ?2 AND owner = ?3",
-            &[number(now), text(name), text(owner)],
-        )
-        .await?;
+        self.run(sql::lease::RELEASE, &[number(now), text(name), text(owner)])
+            .await?;
         Ok(())
     }
 
@@ -547,9 +515,7 @@ impl OperationalStore for D1Store<'_> {
     ) -> Result<bool, StoreError> {
         Ok(self
             .run(
-                "UPDATE scheduler_leases
-                 SET lease_until = CASE WHEN ?1 > lease_until THEN ?1 ELSE lease_until END
-                 WHERE job_name = ?2 AND owner = ?3 AND lease_until >= ?4",
+                sql::lease::RENEW,
                 &[number(until), text(name), text(owner), number(now)],
             )
             .await?
@@ -566,25 +532,7 @@ impl OperationalStore for D1Store<'_> {
         success_at: Option<i64>,
     ) -> Result<(), StoreError> {
         self.run(
-            "INSERT INTO scheduler_runs (
-                job_name, last_started_at, last_finished_at, last_error, last_success_at, run_owner
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(job_name) DO UPDATE SET
-               last_started_at = excluded.last_started_at,
-               last_finished_at = excluded.last_finished_at,
-               last_error = excluded.last_error,
-               last_success_at = CASE
-                 WHEN excluded.last_error IS NULL AND excluded.last_success_at IS NOT NULL
-                   THEN excluded.last_success_at
-                 ELSE scheduler_runs.last_success_at END,
-               run_owner = excluded.run_owner
-             WHERE scheduler_runs.last_started_at IS NULL
-                OR excluded.last_started_at > scheduler_runs.last_started_at
-                OR (
-                  excluded.last_started_at = scheduler_runs.last_started_at
-                  AND excluded.run_owner = scheduler_runs.run_owner
-                  AND COALESCE(excluded.last_finished_at, 0) >= COALESCE(scheduler_runs.last_finished_at, 0)
-                )",
+            sql::lease::MARK_RUN,
             &[
                 text(name),
                 optional_number(started_at),
@@ -600,15 +548,13 @@ impl OperationalStore for D1Store<'_> {
 
     async fn last_check_success(&self) -> Result<Option<i64>, StoreError> {
         Ok(self
-            .first(watchdog_store::CHECK_SUCCESS_SQL, &[])
+            .first(sql::status::CHECK_SUCCESS, &[])
             .await?
             .and_then(|row| as_opt_i64(&row["last_success_at"])))
     }
 
     async fn last_checks(&self) -> Result<Vec<(String, Option<i64>)>, StoreError> {
-        let rows = self
-            .all("SELECT monitor_id, last_check_at FROM monitor_state", &[])
-            .await?;
+        let rows = self.all(sql::monitor::LAST_CHECKS, &[]).await?;
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -625,10 +571,7 @@ impl OperationalStore for D1Store<'_> {
         monitor_id: &str,
     ) -> Result<Option<HeartbeatStored>, StoreError> {
         let Some(row) = self
-            .first(
-                "SELECT received_at, progress_token, progress_changed_at, idle, loop_at FROM heartbeats WHERE monitor_id = ?1",
-                &[text(monitor_id)],
-            )
+            .first(sql::heartbeat::READ, &[text(monitor_id)])
             .await?
         else {
             return Ok(None);
@@ -659,11 +602,11 @@ impl OperationalStore for D1Store<'_> {
         } = *report;
         let statements = vec![
             self.prepare(
-                "DELETE FROM heartbeat_nonces WHERE expires_at < ?1",
+                sql::heartbeat::PRUNE_NONCES,
                 &[number(now)],
             )?,
             self.prepare(
-                "INSERT INTO heartbeat_nonces (monitor_id, nonce, expires_at) VALUES (?1, ?2, ?3)",
+                sql::heartbeat::INSERT_NONCE,
                 &[text(monitor_id), text(nonce), number(nonce_expires_at)],
             )?,
             self.prepare(
@@ -799,28 +742,7 @@ impl OperationalStore for D1Store<'_> {
         } = *claim;
         let ids = self
             .all(
-                "SELECT id FROM alert_outbox
-                 WHERE state IN ('queued', 'retrying') AND next_attempt_at <= ?1
-                   AND settled_at IS NULL
-                   AND (claim_until IS NULL OR claim_until < ?1)
-                   AND (?2 IS NULL OR destination = ?2)
-                   AND (
-                     ((?3 = 'delivery' OR ?3 = 'delivery-critical' OR ?3 = 'delivery-other')
-                        AND NOT (
-                          destination = 'marmot'
-                          AND COALESCE(message_state, '') IN ('relay_accepted', 'accepted', 'accepted_pending')
-                          AND (transport_disposition = 'reconcile' OR (transport_disposition IS NULL AND COALESCE(push_state, 'unknown') IN ('unknown', 'pending', 'unobservable', 'not_attempted', 'token_unavailable', 'prepared', 'publication_attempted', '')))
-                        )
-                        AND (?3 != 'delivery-critical' OR severity = 'critical')
-                        AND (?3 != 'delivery-other' OR severity != 'critical'))
-                     OR (?3 = 'push'
-                        AND destination = 'marmot'
-                        AND COALESCE(message_state, '') IN ('relay_accepted', 'accepted', 'accepted_pending')
-                        AND (transport_disposition = 'reconcile' OR (transport_disposition IS NULL AND COALESCE(push_state, 'unknown') IN ('unknown', 'pending', 'unobservable', 'not_attempted', 'token_unavailable', 'prepared', 'publication_attempted', '')))
-                        AND COALESCE(operation_started_at, created_at) >= ?4)
-                   )
-                 ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, created_at
-                 LIMIT ?5",
+                sql::outbox::CLAIM_CANDIDATES,
                 &[
                     number(now),
                     optional_text(destination.map(Destination::as_str)),
@@ -836,9 +758,7 @@ impl OperationalStore for D1Store<'_> {
             let token = uuid::Uuid::new_v4().to_string();
             let changed = self
                 .run(
-                    "UPDATE alert_outbox SET claim_until = ?1, claim_token = ?2, claim_owner = ?3, state = 'retrying', updated_at = ?4
-                     WHERE id = ?5 AND state IN ('queued', 'retrying') AND settled_at IS NULL
-                       AND (claim_until IS NULL OR claim_until < ?4)",
+                    sql::outbox::CLAIM,
                     &[
                         number(claim_until),
                         text(&token),
@@ -859,7 +779,7 @@ impl OperationalStore for D1Store<'_> {
                     Ok(None) => {}
                     Err(StoreError::Invalid) => {
                         self.run(
-                            watchdog_store::FAIL_INVALID_ROW,
+                            sql::outbox::FAIL_INVALID_ROW,
                             &[number(now), text(&id), text(&token)],
                         )
                         .await?;
@@ -880,10 +800,7 @@ impl OperationalStore for D1Store<'_> {
     ) -> Result<bool, StoreError> {
         Ok(self
             .run(
-                "UPDATE alert_outbox SET claim_until = ?1
-                 WHERE id = ?2 AND claim_token = ?3 AND state = 'retrying'
-                   AND claim_until IS NOT NULL AND claim_until >= ?4
-                   AND ?1 > ?4 AND ?1 <= ?4 + 300000",
+                sql::outbox::EXTEND_CLAIM,
                 &[number(claim_until), text(id), text(token), number(now)],
             )
             .await?
@@ -892,7 +809,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn outbox_state(&self, id: &str) -> Result<Option<String>, StoreError> {
         Ok(self
-            .first("SELECT state FROM alert_outbox WHERE id = ?1", &[text(id)])
+            .first(sql::outbox::STATE, &[text(id)])
             .await?
             .map(|row| as_text(&row["state"])))
     }
@@ -906,9 +823,7 @@ impl OperationalStore for D1Store<'_> {
     ) -> Result<&'static str, StoreError> {
         let changed = self
             .run(
-                "UPDATE alert_outbox SET envelope_json = ?1, updated_at = ?2
-                 WHERE id = ?3 AND claim_token = ?4 AND envelope_json IS NULL
-                   AND claim_until IS NOT NULL AND claim_until >= ?2",
+                sql::outbox::SAVE_ENVELOPE,
                 &[text(envelope), number(now), text(id), text(token)],
             )
             .await?;
@@ -924,10 +839,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn read_envelope(&self, id: &str) -> Result<Option<String>, StoreError> {
         Ok(self
-            .first(
-                "SELECT envelope_json FROM alert_outbox WHERE id = ?1",
-                &[text(id)],
-            )
+            .first(sql::outbox::READ_ENVELOPE, &[text(id)])
             .await?
             .and_then(|row| row["envelope_json"].as_str().map(str::to_string)))
     }
@@ -994,12 +906,7 @@ impl OperationalStore for D1Store<'_> {
         id: &str,
         now: i64,
     ) -> Result<watchdog_store::RetryMode, StoreError> {
-        let existing = self
-            .first(
-                "SELECT destination, envelope_json FROM alert_outbox WHERE id = ?1 AND state = 'failed'",
-                &[text(id)],
-            )
-            .await?;
+        let existing = self.first(sql::outbox::DEAD_LETTER, &[text(id)]).await?;
         let Some(row) = existing else {
             return Ok(watchdog_store::RetryMode::Missing);
         };
@@ -1007,29 +914,14 @@ impl OperationalStore for D1Store<'_> {
             row["destination"].as_str().and_then(Destination::parse),
             row["envelope_json"].as_str().is_some(),
         );
-        self.run(
-            "UPDATE alert_outbox
-             SET state = 'queued', next_attempt_at = ?1, claim_until = NULL, claim_token = NULL,
-                 claim_owner = NULL, settled_at = NULL, updated_at = ?1,
-                 attempt_count = CASE
-                   WHEN destination = 'nostr' AND envelope_json IS NULL THEN 0
-                   ELSE attempt_count END,
-                 submission_generation = CASE
-                   WHEN destination = 'nostr' AND envelope_json IS NULL THEN submission_generation + 1
-                   ELSE submission_generation END
-             WHERE id = ?2 AND state = 'failed'",
-            &[number(now), text(id)],
-        )
-        .await?;
+        self.run(sql::outbox::REQUEUE_DEAD_LETTER, &[number(now), text(id)])
+            .await?;
         Ok(mode)
     }
 
     async fn ack_incident(&self, id: &str, now: i64) -> Result<bool, StoreError> {
         Ok(self
-            .run(
-                "UPDATE incidents SET acked_at = ?1, updated_at = ?1, decision_generation = decision_generation + 1 WHERE id = ?2 AND status = 'open' AND acked_at IS NULL",
-                &[number(now), text(id)],
-            )
+            .run(sql::incident::ACK, &[number(now), text(id)])
             .await?
             > 0)
     }
@@ -1037,7 +929,7 @@ impl OperationalStore for D1Store<'_> {
     async fn silence_incident(&self, id: &str, until: i64, now: i64) -> Result<bool, StoreError> {
         Ok(self
             .run(
-                "UPDATE incidents SET silenced_until = ?1, updated_at = ?2, decision_generation = decision_generation + 1 WHERE id = ?3 AND status = 'open' AND (silenced_until IS NULL OR silenced_until < ?1)",
+                sql::incident::SILENCE,
                 &[number(until), number(now), text(id)],
             )
             .await?
@@ -1051,7 +943,7 @@ impl OperationalStore for D1Store<'_> {
     ) -> Result<Option<(String, bool)>, StoreError> {
         Ok(self
             .first(
-                watchdog_store::INCIDENT_CONTROL_SQL,
+                sql::incident::CONTROL,
                 &[text(id), optional_number(silence_until)],
             )
             .await?
@@ -1059,12 +951,7 @@ impl OperationalStore for D1Store<'_> {
     }
 
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
-        let rows = self
-            .all(
-                "SELECT id, monitor_id, destination, last_error FROM alert_outbox WHERE state = 'failed' ORDER BY updated_at DESC LIMIT 50",
-                &[],
-            )
-            .await?;
+        let rows = self.all(sql::outbox::LIST_FAILED, &[]).await?;
         Ok(rows
             .into_iter()
             .map(|row| FailedAlert {
@@ -1085,10 +972,7 @@ impl OperationalStore for D1Store<'_> {
         expires_at: i64,
     ) -> Result<(), StoreError> {
         self.run(
-            "INSERT INTO relay_list_cache (pubkey, relays_json, fetched_at, expires_at, negative)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(pubkey) DO UPDATE SET relays_json = excluded.relays_json, fetched_at = excluded.fetched_at,
-               expires_at = excluded.expires_at, negative = excluded.negative",
+            sql::relay_cache::SAVE,
             &[
                 text(pubkey),
                 text(relays_json),
@@ -1107,20 +991,14 @@ impl OperationalStore for D1Store<'_> {
         now: i64,
     ) -> Result<Option<(String, bool)>, StoreError> {
         Ok(self
-            .first(
-                "SELECT relays_json, negative FROM relay_list_cache WHERE pubkey = ?1 AND expires_at > ?2",
-                &[text(pubkey), number(now)],
-            )
+            .first(sql::relay_cache::FRESH, &[text(pubkey), number(now)])
             .await?
             .map(|row| (as_text(&row["relays_json"]), as_i64(&row["negative"]) == 1)))
     }
 
     async fn remembered_inbox(&self, pubkey: &str) -> Result<Vec<String>, StoreError> {
         let Some(row) = self
-            .first(
-                "SELECT relays_json FROM relay_list_cache WHERE pubkey = ?1 AND negative = 0",
-                &[text(pubkey)],
-            )
+            .first(sql::relay_cache::REMEMBERED, &[text(pubkey)])
             .await?
         else {
             return Ok(Vec::new());
@@ -1130,14 +1008,8 @@ impl OperationalStore for D1Store<'_> {
 
     async fn prune(&self, now: i64) -> Result<(), StoreError> {
         for (sql, cutoff) in [
-            (
-                "DELETE FROM alert_outbox WHERE state = 'relay_accepted' AND updated_at < ?1",
-                now - 14 * 86_400_000,
-            ),
-            (
-                "DELETE FROM alert_outbox WHERE state = 'failed' AND updated_at < ?1",
-                now - 30 * 86_400_000,
-            ),
+            (sql::outbox::PRUNE_ACCEPTED, now - 14 * 86_400_000),
+            (sql::outbox::PRUNE_FAILED, now - 30 * 86_400_000),
             (
                 "DELETE FROM incidents WHERE status = 'closed' AND updated_at < ?1",
                 now - 90 * 86_400_000,
@@ -1154,10 +1026,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn snapshot(&self) -> Result<StatusSnapshot, StoreError> {
         let states = self
-            .all(
-                "SELECT monitor_id, status, last_check_at FROM monitor_state",
-                &[],
-            )
+            .all(sql::status::MONITOR_STATES, &[])
             .await?
             .into_iter()
             .map(|row| StateView {
@@ -1167,7 +1036,7 @@ impl OperationalStore for D1Store<'_> {
             })
             .collect();
         let heartbeats = self
-            .all("SELECT monitor_id, received_at FROM heartbeats", &[])
+            .all(sql::status::HEARTBEAT_TIMES, &[])
             .await?
             .into_iter()
             .map(|row| HeartbeatView {
@@ -1176,10 +1045,7 @@ impl OperationalStore for D1Store<'_> {
             })
             .collect();
         let runs = self
-            .all(
-                "SELECT job_name, last_started_at, last_finished_at, last_success_at, last_error FROM scheduler_runs",
-                &[],
-            )
+            .all(sql::status::SCHEDULER_RUNS, &[])
             .await?
             .into_iter()
             .map(|row| RunView {
@@ -1191,7 +1057,7 @@ impl OperationalStore for D1Store<'_> {
             })
             .collect();
         let outbox_by_monitor = self
-            .all(watchdog_store::OUTBOX_STATUS_SQL, &[])
+            .all(sql::status::OUTBOX, &[])
             .await?
             .into_iter()
             .map(|row| OutboxCount {
@@ -1224,7 +1090,7 @@ impl OperationalStore for D1Store<'_> {
             outbox_by_monitor,
             open_incident_monitor_ids,
             errors_by_monitor: self
-                .all(watchdog_store::DELIVERY_ERRORS_SQL, &[])
+                .all(sql::status::DELIVERY_ERRORS, &[])
                 .await?
                 .into_iter()
                 .map(|row| ErrorCount {
@@ -1362,10 +1228,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn write_upstream(&self, key: &str, row: &UpstreamRow) -> Result<(), StoreError> {
         self.run(
-            "INSERT INTO upstream_cache (source_key, etag, payload_json, fetched_at, rate_limited_until)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(source_key) DO UPDATE SET etag = excluded.etag, payload_json = excluded.payload_json,
-               fetched_at = excluded.fetched_at, rate_limited_until = excluded.rate_limited_until",
+            sql::vendor::WRITE_UPSTREAM,
             &[
                 text(key),
                 optional_text(row.etag.as_deref()),
@@ -1390,22 +1253,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn write_vendor(&self, row: &VendorView, now: i64) -> Result<(), StoreError> {
         self.run(
-            "INSERT INTO vendor_checks (
-                monitor_id, vendor, attempted_at, succeeded_at, partial_succeeded_at, releases_checked_at,
-                advisories_checked_at, releases_stale, advisories_stale, releases_state, advisories_state,
-                coverage, error_code, consecutive_failures, releases_failures, advisories_failures, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-             ON CONFLICT(monitor_id) DO UPDATE SET vendor = excluded.vendor,
-               attempted_at = COALESCE(excluded.attempted_at, vendor_checks.attempted_at),
-               succeeded_at = COALESCE(excluded.succeeded_at, vendor_checks.succeeded_at),
-               partial_succeeded_at = COALESCE(excluded.partial_succeeded_at, vendor_checks.partial_succeeded_at),
-               releases_checked_at = COALESCE(excluded.releases_checked_at, vendor_checks.releases_checked_at),
-               advisories_checked_at = COALESCE(excluded.advisories_checked_at, vendor_checks.advisories_checked_at),
-               releases_stale = excluded.releases_stale, advisories_stale = excluded.advisories_stale,
-               releases_state = excluded.releases_state, advisories_state = excluded.advisories_state,
-               coverage = excluded.coverage, error_code = excluded.error_code,
-               consecutive_failures = excluded.consecutive_failures, releases_failures = excluded.releases_failures,
-               advisories_failures = excluded.advisories_failures, updated_at = excluded.updated_at",
+            sql::vendor::WRITE_VENDOR,
             &[
                 text(&row.monitor_id),
                 text(&row.vendor),
@@ -1437,10 +1285,7 @@ impl OperationalStore for D1Store<'_> {
         now: i64,
     ) -> Result<watchdog_store::ClaimOwnership, StoreError> {
         let Some(row) = self
-            .first(
-                "SELECT claim_token, claim_until FROM alert_outbox WHERE id = ?1",
-                &[text(id)],
-            )
+            .first(sql::outbox::CLAIM_OWNERSHIP, &[text(id)])
             .await?
         else {
             return Ok(watchdog_store::ClaimOwnership::Missing);
@@ -1692,23 +1537,7 @@ impl OperationalStore for D1Store<'_> {
         let version_next = version_generation.map(|generation| generation + 1);
         if let (Some(generation), Some(version)) = (version_generation, version) {
             statements.push(self.prepare(
-                "INSERT INTO observed_versions (
-                        monitor_id, installed_version, latest_version, latest_url, security_status,
-                        advisory_fingerprint, notice_fingerprint, updated_at, security_reminded_at,
-                        generation, commit_token
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                     ON CONFLICT(monitor_id) DO UPDATE SET
-                        installed_version = excluded.installed_version,
-                        latest_version = excluded.latest_version,
-                        latest_url = excluded.latest_url,
-                        security_status = excluded.security_status,
-                        advisory_fingerprint = excluded.advisory_fingerprint,
-                        notice_fingerprint = excluded.notice_fingerprint,
-                        updated_at = excluded.updated_at,
-                        security_reminded_at = excluded.security_reminded_at,
-                        generation = excluded.generation,
-                        commit_token = excluded.commit_token
-                     WHERE observed_versions.generation = ?12",
+                sql::vendor::COMMIT_VERSION,
                 &[
                     text(monitor_id),
                     optional_text(version.installed.as_deref()),
@@ -1808,12 +1637,7 @@ impl OperationalStore for D1Store<'_> {
         }
         for alert in alerts {
             statements.push(self.prepare(
-                "INSERT OR IGNORE INTO alert_outbox (
-                    id, alert_class, incident_id, monitor_id, project_id, dedupe_key, destination, severity,
-                    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at, logical_id
-                 )
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, 0, ?10, ?10, ?10, ?11
-                 FROM vendor_checks WHERE monitor_id = ?4 AND generation = ?12 AND commit_token = ?13",
+                sql::vendor::ENQUEUE_ALERT,
                 &[
                     text(&alert.id),
                     text(alert.alert_class.as_str()),
@@ -1825,7 +1649,9 @@ impl OperationalStore for D1Store<'_> {
                     text(alert.severity.as_str()),
                     text(&alert.text),
                     number(now),
-                    text(watchdog_core::settings::logical_notification_key(&alert.dedupe_key)),
+                    text(watchdog_core::settings::logical_notification_key(
+                        &alert.dedupe_key,
+                    )),
                     number(vendor_generation + 1),
                     text(&token),
                 ],
@@ -1859,10 +1685,7 @@ impl OperationalStore for D1Store<'_> {
 
     async fn acknowledge_alert(&self, id: &str, now: i64) -> Result<bool, StoreError> {
         Ok(self
-            .run(
-                "UPDATE alert_outbox SET operator_ack_at = ?1, updated_at = ?1 WHERE id = ?2 AND operator_ack_at IS NULL",
-                &[number(now), text(id)],
-            )
+            .run(sql::outbox::ACKNOWLEDGE, &[number(now), text(id)])
             .await?
             > 0)
     }
@@ -1872,8 +1695,7 @@ impl OperationalStore for D1Store<'_> {
             return Ok(0);
         }
         self.run(
-            "UPDATE alert_outbox SET claim_until = NULL, claim_token = NULL, claim_owner = NULL, state = 'retrying', updated_at = ?1
-             WHERE state = 'retrying' AND claim_owner = ?2",
+            sql::outbox::RELEASE_OPEN_CLAIMS,
             &[number(now), text(runtime_id)],
         )
         .await
@@ -1891,11 +1713,9 @@ impl OperationalStore for D1Store<'_> {
     }
 
     async fn settlement_ids(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        let sql = format!(
-            "SELECT id FROM alert_outbox WHERE {} ORDER BY created_at LIMIT 16",
-            watchdog_store::SETTLEMENT_PREDICATE
-        );
-        let rows = self.all(&sql, &[number(now)]).await?;
+        let rows = self
+            .all(sql::outbox::SETTLEMENT_IDS, &[number(now)])
+            .await?;
         Ok(rows
             .into_iter()
             .map(|row| as_text(&row["id"]))
@@ -1951,38 +1771,16 @@ impl OperationalStore for D1Store<'_> {
                 ],
             )?);
         }
-        let fallback_gate = if fallback.is_some() {
-            " AND EXISTS (
-                SELECT 1 FROM alert_outbox AS fallback_row
-                WHERE fallback_row.destination = 'telegram' AND fallback_row.logical_id = ?4
-              )"
+        let update_sql = if fallback.is_some() {
+            sql::outbox::SETTLE_WITH_FALLBACK
         } else {
-            ""
+            sql::outbox::SETTLE
         };
-        let update_sql = format!(
-            "UPDATE alert_outbox
-             SET state = CASE
-                   WHEN COALESCE(message_state, '') IN ('relay_accepted', 'accepted') THEN 'relay_accepted'
-                   ELSE 'failed' END,
-                 settled_at = ?1,
-                 terminal_reason = COALESCE(terminal_reason, 'reconciliation_window'),
-                 push_state = CASE
-                   WHEN COALESCE(push_state, '') IN ('publication_attempted', 'prepared', 'pending', 'unknown', 'not_attempted')
-                     THEN 'unobservable'
-                   ELSE push_state END,
-                 claim_token = NULL,
-                 claim_until = NULL,
-                 claim_owner = NULL,
-                 completion_token = ?3,
-                 operation_started_at = COALESCE(operation_started_at, created_at),
-                 updated_at = ?1
-             WHERE id = ?2 AND {predicate}{fallback_gate}"
-        );
         let mut binds = vec![number(now), text(id), text(&completion)];
         if fallback.is_some() {
             binds.push(text(&fallback_logical));
         }
-        statements.push(self.prepare(&update_sql, &binds)?);
+        statements.push(self.prepare(update_sql, &binds)?);
         if let Err(error) = self.db.batch(statements).await {
             let message = error.to_string();
             if message.contains("NULL")
@@ -2010,9 +1808,7 @@ impl OperationalStore for D1Store<'_> {
         now: i64,
     ) -> Result<usize, StoreError> {
         self.run(
-            "UPDATE alert_outbox SET next_attempt_at = ?1, updated_at = ?1
-             WHERE destination = ?2 AND state IN ('queued', 'retrying')
-               AND (claim_until IS NULL OR claim_until < ?1) AND next_attempt_at > ?1",
+            sql::outbox::EXPEDITE,
             &[number(now), text(destination.as_str())],
         )
         .await
@@ -2048,9 +1844,7 @@ impl OperationalStore for D1Store<'_> {
         )
         .await?;
         self.run(
-            "INSERT OR IGNORE INTO marmot_onboard_history (
-                project_id, operation_id, replace_requested, requested_at, engine_status
-             ) VALUES (?1, ?2, ?3, ?4, 'onboard_requested')",
+            sql::marmot::RECORD_ONBOARD_HISTORY,
             &[
                 text(project_id),
                 text(operation_id),
@@ -2060,10 +1854,7 @@ impl OperationalStore for D1Store<'_> {
         )
         .await?;
         Ok(self
-            .first(
-                "SELECT engine_status, onboard_idempotency_key FROM marmot_projects WHERE project_id = ?1",
-                &[text(project_id)],
-            )
+            .first(sql::marmot::ONBOARD_STATE, &[text(project_id)])
             .await?
             .map(|row| watchdog_store::OnboardReceipt {
                 engine_status: as_text(&row["engine_status"]),
@@ -2099,7 +1890,7 @@ impl OperationalStore for D1Store<'_> {
 /// schema. Local setup and tests call this; production uses Wrangler.
 #[allow(dead_code)]
 pub async fn migrate(db: &D1Database) -> Result<(), StoreError> {
-    db.exec("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);")
+    db.exec(sql::migration::CREATE_LEDGER)
         .await
         .map_err(|error| StoreError::Database(error.to_string()))?;
     for (id, sql) in watchdog_store::MIGRATIONS {
@@ -2132,7 +1923,7 @@ pub async fn schema_ready(db: &D1Database) -> Result<(), StoreError> {
     // Native open writes schema_migrations. Wrangler writes d1_migrations and
     // does not create the native ledger. Either list is accepted. Names in
     // the Wrangler ledger include the `.sql` suffix.
-    let applied = match store.all("SELECT id FROM schema_migrations", &[]).await {
+    let applied = match store.all(sql::migration::APPLIED, &[]).await {
         Ok(rows) if !rows.is_empty() => rows
             .into_iter()
             .map(|row| as_text(&row["id"]))

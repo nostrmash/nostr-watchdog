@@ -70,13 +70,6 @@ pub enum ClaimOwnership {
 /// `last_error` of an outbox row whose stored names could not be parsed.
 pub const INVALID_ROW_ERROR: &str = "project_invalid";
 
-/// Ends a claimed row whose stored names could not be parsed, so one bad row
-/// cannot stop the rows behind it. Parameters: now, id, claim token.
-pub const FAIL_INVALID_ROW: &str = "UPDATE alert_outbox
-SET state = 'failed', last_error = 'project_invalid', terminal_reason = 'project_invalid',
-    claim_until = NULL, claim_token = NULL, claim_owner = NULL, updated_at = ?1
-WHERE id = ?2 AND claim_token = ?3";
-
 #[derive(Clone, Debug)]
 pub struct FailedAlert {
     pub id: String,
