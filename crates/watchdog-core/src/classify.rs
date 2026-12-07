@@ -105,25 +105,50 @@ pub fn classify_alby(
 
 pub fn parse_alby_info(value: &Value) -> Option<AlbyInfo> {
     let object = value.as_object()?;
+    if object
+        .get("startupState")
+        .is_some_and(|state| !state.is_string())
+    {
+        return None;
+    }
+    let startup_error = match object.get("startupError") {
+        None => false,
+        Some(Value::String(message)) => !message.trim().is_empty(),
+        Some(Value::Bool(error)) => *error,
+        _ => return None,
+    };
     Some(AlbyInfo {
         version: object.get("version")?.as_str()?.to_string(),
         running: object.get("running")?.as_bool()?,
         unlocked: object.get("unlocked")?.as_bool()?,
-        startup_error: object.get("startupError")?.as_bool()?,
+        startup_error,
     })
 }
 
 pub fn parse_alarms(value: &Value) -> Result<Vec<String>, ()> {
-    let alarms = value.get("alarms").ok_or(())?.as_array().ok_or(())?;
-    let mut out = Vec::new();
-    for alarm in alarms {
-        out.push(alarm.as_str().ok_or(())?.to_string());
-    }
-    Ok(out)
+    let Some(alarms) = value.as_object().ok_or(())?.get("alarms") else {
+        return Ok(Vec::new());
+    };
+    alarms
+        .as_array()
+        .ok_or(())?
+        .iter()
+        .map(|alarm| {
+            alarm
+                .as_str()
+                .or_else(|| alarm.get("kind")?.as_str())
+                .map(str::to_owned)
+                .ok_or(())
+        })
+        .collect()
 }
 
 pub fn parse_node_ready(value: &Value) -> Result<bool, ()> {
-    value.get("node_ready").and_then(Value::as_bool).ok_or(())
+    value
+        .get("isReady")
+        .or_else(|| value.get("node_ready"))
+        .and_then(Value::as_bool)
+        .ok_or(())
 }
 
 #[derive(Clone, Debug)]

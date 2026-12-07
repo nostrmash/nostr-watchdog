@@ -3,4 +3,6 @@ node_modules
 dist
 coverage
 pnpm-lock.yaml
-worker-configuration.d.ts
+target
+**/build
+**/target

@@ -1,0 +1,38 @@
+# Local development with the same Rust entry point and bindings as production.
+name = "nostr-watchdog-rust-local"
+main = "crates/watchdog-worker/production.mjs"
+compatibility_date = "2026-11-22"
+compatibility_flags = ["nodejs_compat", "disallow_importable_env"]
+
+[build]
+command = "sh scripts/build-production-workers.sh"
+watch_dir = [
+  "crates/watchdog-core/src", "crates/watchdog-engine/src", "crates/watchdog-notify/src",
+  "crates/watchdog-store/src", "crates/watchdog-worker/src",
+  "crates/watchdog-marmot-worker/worker/src", "crates/watchdog-marmot-worker/runtime/src",
+  "crates/watchdog-marmot-worker/storage/src", "migrations",
+]
+
+[triggers]
+crons = ["* * * * *", "0 * * * *"]
+
+[vars]
+ENVIRONMENT = "development"
+WATCHDOG_ENABLED = "true"
+ALERTS_ENABLED = "false"
+ENABLE_MARMOT = "false"
+ENABLE_NIP17 = "false"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nostr-watchdog-rust-local"
+database_id = "00000000-0000-4000-8000-0000000000aa"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "MARMOT_SENDER"
+class_name = "MarmotSender"
+
+[[migrations]]
+tag = "local-v1"
+new_sqlite_classes = ["MarmotSender"]

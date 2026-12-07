@@ -6,5 +6,5 @@ What changed, and why.
 
 - [ ] `pnpm validate` passes
 - [ ] `pnpm test` passes
-- [ ] `pnpm test:coverage` passes when behavior changed
+- [ ] `pnpm test:integration` passes for changes to Worker behavior
 - [ ] Docs are updated when behavior or configuration changes

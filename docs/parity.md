@@ -1,6 +1,8 @@
 # Functional parity
 
-The TypeScript Worker on `main` at `a236b35a9dda14aa6f1a96dc37fc2daccc838ed8` is the behavioural reference. This matrix describes the integrated Rust branch.
+Rust is the maintained server for both native and Cloudflare deployments. The historical paths in the TypeScript column refer to the [migration baseline](https://github.com/nostrmash/nostr-watchdog/tree/a236b35a9dda14aa6f1a96dc37fc2daccc838ed8). The last runnable TypeScript server is preserved in [Git history](https://github.com/nostrmash/nostr-watchdog/tree/d6ec163/src).
+
+Run `pnpm test` for the Rust workspace, the heartbeat client signing contract and the WhiteNoise scorer. Run `pnpm test:integration` for the compiled Rust Worker and D1.
 
 Status values remain `healthy`, `degraded`, `down`, `unknown`, and `misconfigured`. A skipped or inconclusive result is not stored as healthy. One probe error does not stop the other monitors. Unknown samples do not increment the success or failure counters and do not close an outage. After `UNKNOWN_THRESHOLD` consecutive unknowns (default 5) one warning inconclusive incident is opened. Misconfigured opens on the first sample. Degraded opens an incident only when the monitor says so. Reminders are only for critical outages that are not acknowledged or silenced.
 

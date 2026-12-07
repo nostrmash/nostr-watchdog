@@ -19,7 +19,7 @@ Use a heartbeat when the thing you care about is a job loop rather than an HTTP 
 
 A fresh request with `idle: true` is healthy. A fresh request that is not idle, and whose progress has not changed, becomes degraded. A stale `loopAt` is down even if the HTTP request just arrived. A timer that sets `loopAt` to the send time stays green while the job loop is stuck. Do not do that.
 
-The canonical request is `createHeartbeatRequest` in `src/integrations/heartbeat-client.ts`. Copy that function into the application, or call the same canonical string from another language. Do not add this Worker as a runtime dependency. If the heartbeat URL is unset, send nothing. A failed send must not block publishing, payments, or the job itself.
+The canonical request is `createHeartbeatRequest` in `src/integrations/heartbeat-client.ts`. Copy that self-contained file into the application, or call the same canonical string from another language. Do not add this Worker as a runtime dependency. If the heartbeat URL is unset, send nothing. A failed send must not block publishing, payments, or the job itself.
 
 ```ts
 import { createHeartbeatRequest } from "./heartbeat-client";

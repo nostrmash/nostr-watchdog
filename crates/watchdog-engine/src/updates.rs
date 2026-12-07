@@ -768,7 +768,10 @@ fn parse_releases(body: &Value) -> Option<Vec<ReleaseRef>> {
     let mut releases = Vec::new();
     for item in items {
         let tag = item.get("tag_name")?.as_str()?;
-        let url = official_github_url(item.get("html_url").and_then(Value::as_str).unwrap_or(""))?;
+        let Some(url) = official_github_url(item.get("html_url")?.as_str()?) else {
+            // An untrusted link must not suppress other valid release notices.
+            continue;
+        };
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
         let text = item.get("body").and_then(Value::as_str).unwrap_or("");
         releases.push(ReleaseRef {
@@ -784,6 +787,9 @@ fn parse_releases(body: &Value) -> Option<Vec<ReleaseRef>> {
                 text.chars().take(8_000).collect::<String>()
             )),
         });
+    }
+    if !items.is_empty() && releases.is_empty() {
+        return None;
     }
     Some(releases)
 }
@@ -1112,6 +1118,142 @@ mod tests {
         }
         async fn deliver_marmot(&self, _row: &OutboxRow, _claim: &str) -> DeliveryOutcome {
             pending()
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_feeds_retain_confirmed_findings_and_respect_rate_limit_and_etag() {
+        use std::cell::RefCell;
+        use watchdog_core::{check_result, MonitorMemory, MonitorStatus};
+
+        struct FeedResponses {
+            release: u16,
+            advisory: u16,
+            requests: RefCell<Vec<ProbeRequest>>,
+        }
+        impl HttpClient for FeedResponses {
+            async fn send(&self, req: ProbeRequest) -> Result<ProbeResponse, String> {
+                let (status, body) = if req.url.contains("security-advisories") {
+                    (
+                        self.advisory,
+                        r#"[{"ghsa_id":"GHSA-fixture","html_url":"https://github.com/advisories/GHSA-fixture","vulnerabilities":[{"vulnerable_version_range":"< 2.0.0"}]}]"#,
+                    )
+                } else {
+                    (
+                        self.release,
+                        r#"[{"tag_name":"v3.0.0","html_url":"https://invalid.example/release"},{"tag_name":"v2.0.0","html_url":"https://github.com/getAlby/hub/releases/tag/v2.0.0"}]"#,
+                    )
+                };
+                self.requests.borrow_mut().push(req);
+                Ok(ProbeResponse {
+                    status,
+                    body: body.as_bytes().to_vec(),
+                    too_large: false,
+                    headers: HashMap::from([
+                        ("etag".into(), "fixture-tag".into()),
+                        ("x-ratelimit-reset".into(), "100".into()),
+                    ]),
+                })
+            }
+        }
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        let installed = check_result(
+            MonitorStatus::Healthy,
+            None,
+            "ready",
+            None,
+            Some("1.2.0".into()),
+        );
+        store
+            .commit_check(
+                monitor.id,
+                monitor.project_id,
+                0,
+                &MonitorMemory {
+                    observed_version: installed.observed_version.clone(),
+                    ..MonitorMemory::empty()
+                },
+                &installed,
+                1,
+                &[],
+                &[],
+            )
+            .unwrap();
+        let get = |key: &str| {
+            if key == "CRITICAL_REMINDER_SECONDS" {
+                "10".into()
+            } else {
+                String::new()
+            }
+        };
+        let settings = load_settings(get);
+        // Release and advisory coverage can recover independently. Only a fresh
+        // source may open a new finding; an existing finding survives feed loss.
+        for (now, release, advisory, expected_calls, coverage, security) in [
+            (1000, 200, 429, 2, "partial", "unknown"),
+            (2000, 304, 200, 1, "partial", "unknown"),
+            (101000, 503, 200, 2, "partial", "affected"),
+            (102000, 503, 503, 2, "policy_only", "affected"),
+            (103000, 304, 304, 2, "complete", "affected"),
+            (111000, 304, 304, 2, "complete", "affected"),
+            (112000, 304, 304, 2, "complete", "affected"),
+        ] {
+            let http = FeedResponses {
+                release,
+                advisory,
+                requests: RefCell::default(),
+            };
+            let outcome = check_vendor(
+                &store,
+                &settings,
+                &get,
+                &http,
+                &monitor,
+                VendorId::AlbyHub,
+                now,
+            )
+            .await
+            .unwrap();
+            let requests = http.requests.into_inner();
+            assert_eq!(requests.len(), expected_calls);
+            if release == 304 {
+                assert_eq!(requests[0].headers["if-none-match"], "fixture-tag");
+            }
+            assert_eq!(outcome.coverage, coverage, "at {now}");
+            let version = outcome.version.as_ref().unwrap();
+            assert_eq!(version.security_status, security, "at {now}");
+            assert_eq!(version.latest.as_deref(), Some("v2.0.0"));
+            assert_eq!(
+                outcome
+                    .alerts
+                    .iter()
+                    .filter(|a| a.alert_class == AlertClass::Security)
+                    .count(),
+                usize::from(now == 101000)
+            );
+            assert_eq!(
+                outcome
+                    .alerts
+                    .iter()
+                    .filter(|a| a.alert_class == AlertClass::Update)
+                    .count(),
+                usize::from(now == 1000)
+            );
+            assert_eq!(
+                outcome
+                    .alerts
+                    .iter()
+                    .filter(|a| a.alert_class == AlertClass::Reminder)
+                    .count(),
+                usize::from(now == 111000)
+            );
+            let previous = store.read_vendor(monitor.id).unwrap();
+            assert!(
+                record_vendor(&store, &settings, &get, &monitor, previous, &outcome)
+                    .await
+                    .unwrap()
+            );
         }
     }
 

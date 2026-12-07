@@ -4,7 +4,7 @@ On the iPhone, open WhiteNoise with the configured recipient account and enable 
 
 ## Alert readability on iPhone
 
-Use a test project and test recipients to produce an outage and its recovery with a local fixture. Compare the full conversation and the notification preview in WhiteNoise and Telegram, first at normal text size and then at a large accessibility size. For the preview check, enable notification previews for the test account. Record when a client shows only a generic notification.
+Use a test project and test recipients to produce an outage and its recovery with a local fixture. Compare the full conversation and the notification preview in WhiteNoise at normal text size and at a large accessibility size. If Telegram is enabled, repeat the readability check there using a critical incident. For the preview check, enable notification previews for the test account. Record when a client shows only a generic notification.
 
 Show each alert to an operator for five seconds. Ask which service it concerns, what changed, and whether it needs attention now. Record their answers and any text that was clipped. Repeat with VoiceOver and check that the status is clear from the words alone. In the full conversation verify that both messages carry the same incident ID, the recovery duration agrees with the opening time, and the configured runbook opens. Record the client, text size, phone state, and result separately from delivery acceptance.
 

@@ -1,0 +1,8 @@
+{
+  "path": "/v1/heartbeats/sfs-worker",
+  "secret": "public-heartbeat-test-vector-key-0001",
+  "timestamp": "1730000000",
+  "nonce": "nonce-client-00000001",
+  "body": "{\"progress\":\"cursor:17\",\"idle\":false,\"loopAt\":1730000000000}",
+  "signature": "665ed3e0e9e44a8b4a4723d165a54426a1983b6d7432474dfb9599a9c690b4f9"
+}

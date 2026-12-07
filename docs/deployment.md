@@ -1,6 +1,6 @@
 # Deployment
 
-The Rust watchdog runs as a native executable or as one Cloudflare Worker. Both can send through Marmot, NIP-17, or Telegram according to the project's routing policy. The native process uses a separate MDK helper. The Cloudflare Worker binds its internal Marmot Durable Object as `MARMOT_SENDER`.
+The Rust watchdog runs as a native executable or as one Cloudflare Worker. Both page operators through Marmot conversations in WhiteNoise. NIP-17 direct messages and Telegram critical pages are optional. The native process uses a separate MDK helper. The Cloudflare Worker binds its internal Marmot Durable Object as `MARMOT_SENDER`.
 
 ## Native process
 
@@ -24,7 +24,9 @@ MARMOT_HELPER = "/usr/local/bin/watchdog-marmot"
 MARMOT_ROOT = "/var/lib/nostr-watchdog/marmot"
 ```
 
-Set the project sender and recipient, complete onboarding, and check the authenticated Marmot diagnostics before enabling monitors and alerts. `/healthz` is process liveness. `/readyz` checks operational storage, scheduler progress, and required transport state. Native Marmot diagnostics can report token availability, group membership, and the helper's upstream publication limits.
+Set the project sender, recipient and `BOOTSTRAP_RELAYS` for the native helper. Set `ENABLE_MARMOT = "true"`, complete onboarding, and check the authenticated Marmot diagnostics before enabling monitors and alerts. Leave `ENABLE_NIP17 = "false"` and Telegram credentials unset for Marmot-only delivery. [Alert delivery settings](configuration.md#alert-delivery)
+
+`/healthz` is process liveness. `/readyz` checks operational storage, scheduler progress, and required transport state. Native Marmot diagnostics can report token availability, group membership, and the helper's upstream publication limits.
 
 Run native Marmot in a dedicated two-account conversation. Keep membership and device provisioning stable while dispatch is enabled. Before changing a member, adding or removing a device, or re-onboarding, stop new dispatch and drain or fence the existing outbox. Verify the canonical roster, the original operation bindings and the active recipient token before resuming. The helper refuses a missing or unusable roster. Its separate roster check and upstream kind-9 submission leave a race if membership changes during a send. The pinned upstream membership-guarded custom API rejects reserved kind 9. The helper reports alert-specific native push publication as `unobservable`.
 
@@ -143,7 +145,7 @@ Open `/healthz` at the Worker URL printed by Wrangler. Check `/readyz` after the
 
 ### Enable WhiteNoise alerts
 
-Configure a dedicated sender for each project you want to alert from. The built-in `smartflowsocial` project uses `SFS_BOT_NSEC`. The `nostrmash` project uses `NOSTRMASH_BOT_NSEC`. Add the selected sender key with `pnpm exec wrangler secret put SFS_BOT_NSEC --config wrangler.install.toml` or the corresponding `NOSTRMASH_BOT_NSEC` command. Under `[vars]`, set the recipient public key in `PROJECT_RECIPIENTS` and enable the project's `NOTIFY_<PROJECT>_MARMOT` flag. For example, replace `npub1...` with your recipient's public key in this SmartFlowSocial configuration. [Sender and recipient configuration](configuration.md#projects)
+Configure a dedicated sender for each project you want to alert from. The built-in `smartflowsocial` project uses `SFS_BOT_NSEC`. The `nostrmash` project uses `NOSTRMASH_BOT_NSEC`. Add the selected sender key with `pnpm exec wrangler secret put SFS_BOT_NSEC --config wrangler.install.toml` or the corresponding `NOSTRMASH_BOT_NSEC` command. In the existing `[vars]` table, keep `ENABLE_NIP17 = "false"` and set the recipient and Marmot route for the project. This enables all alert severities for that project. For example, replace `npub1...` with your recipient's public key in this SmartFlowSocial configuration. [Sender and recipient configuration](configuration.md#projects)
 
 ```toml
 PROJECT_RECIPIENTS = '{"smartflowsocial":"npub1..."}'
@@ -284,6 +286,8 @@ A Worker version rollback alone leaves persistent routing and operation records 
 ## Isolated Cloudflare staging
 
 Follow the [Cloudflare install guide](#cloudflare-install) with a separate Worker name, D1 database, Marmot namespace, storage key, and operator credentials. Use dedicated sender and recipient identities. Keep incident alerts disabled until the staging conversation and its push token are ready.
+
+For the existing split-worker staging setup, configure its dedicated D1 binding in `wrangler.staging.toml`, apply `pnpm migrate:staging`, deploy the Marmot Worker with `pnpm exec wrangler deploy --config wrangler.marmot-staging.toml`, then run `pnpm deploy:staging` for the monitoring Worker. These commands use the Rust staging manifests. A fresh single-Worker installation uses the install manifest below.
 
 ### Build and dry-run
 
