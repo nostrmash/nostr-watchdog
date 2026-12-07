@@ -22,7 +22,7 @@ use watchdog_notify::{
     auth_event_id, auth_frame, parse_relay_frame, AuthPolicy, AuthSession, RelayControl,
     SessionStep, MARMOT_ENGINE_STATUS,
 };
-use watchdog_store::{CheckCommit, OperationalStore, OutboxRow};
+use watchdog_store::{CheckCommit, OutboxRow};
 use worker::{
     console_log, AbortController, D1Database, Delay, Env, Fetch, Headers, Method, ObjectNamespace,
     Request, RequestInit, RequestRedirect, Response, Result, ScheduledEvent, WebSocket,

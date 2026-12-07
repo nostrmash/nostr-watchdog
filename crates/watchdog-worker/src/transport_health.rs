@@ -8,7 +8,7 @@ use watchdog_core::transport_health::{
     Capacity, CapacityLevel, Episode, Health, Notice, Observation,
 };
 use watchdog_core::{Destination, ProjectDefinition, Severity};
-use watchdog_store::{OperationalStore, StoreError};
+use watchdog_store::StoreError;
 
 use crate::d1_store::D1Store;
 
