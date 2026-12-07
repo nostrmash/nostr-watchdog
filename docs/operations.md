@@ -106,6 +106,8 @@ If the hourly vendor cycle skips checks, `scheduler.updates.lastError` reports `
 
 ## Notification transport health
 
+Both runtimes expose operator-authenticated `GET /v1/diagnostics/monitors` and `GET /v1/status/transports`. Native returns `watchdog-transport-evidence-v1` with the latest stored outbox state, message state, push state and timestamp per destination. An empty delivery list means no recorded attempts. Cloudflare returns the sampled health contract below. The per-alert `/authority` endpoint is Cloudflare-specific. On native, inspect the alert's outbox row and project Marmot diagnostics.
+
 On Cloudflare, the minute scheduler samples each project's effective Marmot,
 NIP-17 and Telegram routes. The operator-only `GET /v1/status/transports`
 returns the sample and its age under the `watchdog-transport-health-v1`
@@ -146,7 +148,7 @@ does not open a capacity episode. Investigate pending publication reconciliation
 and follow the [capacity runbook](deployment.md#capacity-and-recovery) for
 sustained growth.
 
-Run `scripts/watchdog-operator.sh overview` for scheduler freshness, monitor
+Set `WATCHDOG_URL` to your own HTTPS origin (or `http://127.0.0.1:8787` for local native development). Check the destination printed in the token prompt. Run `scripts/watchdog-operator.sh overview` for scheduler freshness, monitor
 configuration, project identities, active conversations, pending migrations,
 capacity and failed alerts. Use `scripts/watchdog-operator.sh outbox <id>`
 for operational evidence and `scripts/watchdog-operator.sh authority <id>`

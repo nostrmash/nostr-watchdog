@@ -20,9 +20,20 @@ Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient,
 - **Optional Telegram pages.** Configure `TELEGRAM_BOT_TOKEN` and the project’s entry in `TELEGRAM_CHAT_IDS`. The default `TELEGRAM_CRITICAL_MODE = "dual"` sends a critical page alongside Marmot. Use `"nostr_fallback"` to send a critical page when an eligible Marmot or NIP-17 delivery fails or Marmot push delivery is uncertain. Diagnostic test alerts never trigger Telegram fallback.
 - **Per-project routing.** `NOTIFY_<PROJECT>_<TRANSPORT>` overrides the global routing choice. Use `MARMOT`, `NIP17`, or `TELEGRAM` for the transport. An empty value inherits the default, `false` disables the route, `true` selects all severities, and `warning,critical` selects those two.
 
+## Service catalog
+
+Supply a version 1 JSON catalog to deploy your own projects and monitors. A supplied catalog replaces the built-in projects. Omitting it keeps existing installations on the bundled catalog, including the Alby and BTCPay adapters. Both runtimes validate configuration before running checks. [Complete example](../examples/orders/catalog.json)
+
+- **Native or Docker.** Set `WATCHDOG_CATALOG_FILE` to a readable JSON file, or set `WATCHDOG_CATALOG` to the JSON text. Choose one. Restart the process after editing the catalog.
+- **Cloudflare.** In your installation's Wrangler configuration, set `vars.WATCHDOG_CATALOG` to the same JSON object or a TOML multiline string containing its JSON text. Redeploy after editing. Set the catalog's enable flags and URL bindings under `[vars]`, and install its sender and any HTTP bearer bindings as Worker secrets. Only the binding names belong in the catalog.
+- **Project.** Supply `id`, `name`, and `senderSecret`. Optional `contactName` defaults to the project name. Use stable IDs beginning with a lowercase letter, followed by lowercase letters, digits or hyphens (64 characters maximum). IDs identify stored incidents and conversations. Use uppercase binding names with digits or underscores.
+- **Monitor.** Supply `id`, `project`, `name`, `kind`, `enableVar`, and `severity` (`info`, `warning` or `critical`). The enable binding must be `"true"` to run. Optional `intervalSeconds` defaults to 60 and the scheduler ticks once a minute. `failureThreshold` and `recoveryThreshold` default to 2 each. Deployment-level threshold overrides still apply. An optional `runbookPath` starts with a slash.
+- **Readiness.** For `http_json`, provide an `http` object with `urlVar`, `path`, and at least one `predicates` entry (`pointer` and `equals`). All predicates must match a successful HTTP 200 response. Supply `bearerSecret` for an endpoint with a dedicated read-only bearer credential.
+- **Job loop.** For `signed_heartbeat`, omit `http`. Add a secret of at least 32 characters under the monitor ID in `HEARTBEAT_KEYS`, then send signed requests to `/v1/heartbeats/<monitor-id>`. [Heartbeat integration](integrations.md#signed-heartbeat)
+
 ## Projects
 
-A project is an id, a display name, a contact name, and the name of the secret that holds its sender `nsec`. Define it in the [Rust catalog](../crates/watchdog-core/src/catalog.rs). Alerts from different projects use different keys, so a messenger shows them as different chats.
+A project is an id, a display name, a contact name, and the name of the secret that holds its sender `nsec`. Define it in your service catalog. Alerts from different projects use different keys, so a messenger shows them as different chats.
 
 An empty `PROJECT_RECIPIENTS` map uses `ADMIN_NPUB`. With a nonempty map, configure each project’s recipient explicitly. Values are `npub` or 64-character hex. Invalid JSON in `PROJECT_RECIPIENTS` disables delivery for every project, even when `ADMIN_NPUB` is set.
 
@@ -46,7 +57,7 @@ The sample projects bind `SFS_BOT_NSEC` and `NOSTRMASH_BOT_NSEC`. Those names ar
 
 ## Monitors
 
-A monitor has an id, a project, a kind, a display name, an enable flag, an interval, failure and recovery thresholds, a severity, and either an HTTP contract, a heartbeat id, or a vendor adapter. Define it in the [Rust catalog](../crates/watchdog-core/src/catalog.rs). Set its enable flag and URL or credential bindings in your Worker configuration.
+A monitor has an id, a project, a kind, a display name, an enable flag, an interval, failure and recovery thresholds, a severity, and either an HTTP contract, a heartbeat id, or a vendor adapter. Define it in your service catalog. Set its enable flag and URL or credential bindings in your Worker configuration.
 
 HTTP checks require an expected path, expected statuses, and JSON predicates. HTTP 200 by itself is not success. Blossom uses a 10-second readiness deadline and, after a failed readiness check, allows up to one second for a same-origin `/health` check. Both are bounded by the time remaining in the health cycle. Heartbeat ids must match a key in `HEARTBEAT_KEYS`.
 

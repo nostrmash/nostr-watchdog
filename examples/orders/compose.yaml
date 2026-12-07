@@ -1,0 +1,33 @@
+services:
+  watchdog:
+    image: ${WATCHDOG_IMAGE:-nostr-watchdog:local}
+    build:
+      context: ../..
+    platform: linux/amd64
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - state:/data
+      - ./catalog.json:/etc/watchdog/catalog.json:ro
+    environment:
+      WATCHDOG_CATALOG_FILE: /etc/watchdog/catalog.json
+      OPERATOR_TOKEN: ${OPERATOR_TOKEN:?Set a local operator token}
+      WATCHDOG_ENABLED: "true"
+      ALERTS_ENABLED: ${ALERTS_ENABLED:-false}
+      ENABLE_MARMOT: "true"
+      ENABLE_NIP17: "false"
+      ENABLE_ORDERS_API: "true"
+      PRIVATE_NETWORK_PROFILE: "true"
+      ORDERS_READY_URL: http://orders-api:8000/ready
+      ORDERS_BOT_NSEC: ${ORDERS_BOT_NSEC:-}
+      PROJECT_RECIPIENTS: ${PROJECT_RECIPIENTS:-}
+      BOOTSTRAP_RELAYS: ${BOOTSTRAP_RELAYS:-}
+    depends_on:
+      - orders-api
+  orders-api:
+    image: python:3.13-alpine
+    command: ["python", "-m", "http.server", "8000", "--directory", "/fixture"]
+    volumes:
+      - ./fixture:/fixture:ro
+volumes:
+  state:

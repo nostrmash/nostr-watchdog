@@ -20,7 +20,7 @@ impl ConversationConfig {
         project: &str,
         get: impl Fn(&str) -> Option<&'a str>,
     ) -> Result<Self, &'static str> {
-        let project = project.to_ascii_uppercase();
+        let project = project.to_ascii_uppercase().replace('-', "_");
         let parse_mode = |key: &str| match get(key).map(str::trim) {
             None => Ok(None),
             Some("direct") => Ok(Some(MarmotConversationMode::Direct)),

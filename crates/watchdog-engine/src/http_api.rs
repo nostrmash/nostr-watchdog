@@ -222,6 +222,42 @@ pub async fn handle<S: OperationalStore, N: Notifier, C: Clock>(
     }
 }
 
+pub fn monitor_diagnostics(
+    settings: &Settings,
+    get: &impl Fn(&str) -> String,
+    observations: &[Value],
+) -> Value {
+    let monitors: Vec<_> = watchdog_core::catalog::monitors()
+            .into_iter()
+            .map(|monitor| {
+                let enabled = get(monitor.enable_var) == "true";
+                let observed = observations
+                    .iter()
+                    .find(|row| row["monitor_id"] == monitor.id);
+                let heartbeat = (monitor.kind == watchdog_core::CheckKind::SignedHeartbeat).then(|| {
+                    let value = |key| observed.and_then(|row| row[key].as_i64());
+                    serde_json::json!({
+                        "receivedAt": value("received_at"), "reportedAt": value("reported_at"),
+                        "jobLoopAt": value("loop_at"), "progressChangedAt": value("progress_changed_at"),
+                        "idle": value("idle").map(|idle| idle != 0),
+                        "staleAfterSeconds": settings.stale_seconds,
+                        "progressAfterSeconds": settings.progress_seconds,
+                    })
+                });
+                serde_json::json!({
+                    "id": monitor.id, "projectId": monitor.project_id, "enabled": enabled,
+                    "status": if enabled {
+                        observed.and_then(|row| row["status"].as_str()).unwrap_or("unverified")
+                    } else { "disabled" },
+                    "lastCheckedAt": observed.and_then(|row| row["last_check_at"].as_i64()),
+                    "errorCode": observed.and_then(|row| row["last_error_class"].as_str()),
+                    "heartbeat": heartbeat,
+                })
+            })
+            .collect();
+    json!({"monitors": monitors})
+}
+
 async fn status<S: OperationalStore>(
     store: &S,
     settings: &Settings,
@@ -524,7 +560,7 @@ async fn ready<S: OperationalStore>(
     let Ok((pending, recent)) = store.count_delivery_pressure(now).await else {
         return json_response(503, json!({"ready": false, "error": "outbox_unavailable"}));
     };
-    let mut marmot_projects = watchdog_core::catalog::PROJECTS
+    let mut marmot_projects = watchdog_core::catalog::projects()
         .iter()
         .filter(|project| watchdog_core::settings::marmot_enabled_for(settings, get, project.id))
         .peekable();
@@ -859,7 +895,7 @@ fn destination_flags(
         !settings.emergency_disable_telegram && !get("TELEGRAM_BOT_TOKEN").is_empty();
     let mut flags = DestinationFlags::default();
     let mut all_nip17_configured = true;
-    for project in watchdog_core::catalog::PROJECTS.iter() {
+    for project in watchdog_core::catalog::projects().iter() {
         if !enabled
             .iter()
             .any(|monitor| monitor.project_id == project.id)

@@ -53,7 +53,10 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     if let Err(error) = d1_store::schema_ready(&db).await {
         return Response::error(schema_error(&error), 503);
     }
-    let vars = read_config(&env);
+    let vars = match read_config(&env) {
+        Ok(vars) => vars,
+        Err(_) => return Response::error("catalog_configuration_invalid", 503),
+    };
     let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
     let store = D1Store::new(&db);
     let marmot = env.durable_object("MARMOT_SENDER").ok();
@@ -77,35 +80,11 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         let Ok(observations) = store.monitor_observations().await else {
             return Response::error("monitor_status_unavailable", 503);
         };
-        let monitors: Vec<_> = watchdog_core::catalog::monitors()
-            .into_iter()
-            .map(|monitor| {
-                let enabled = get(monitor.enable_var) == "true";
-                let observed = observations
-                    .iter()
-                    .find(|row| row["monitor_id"] == monitor.id);
-                let heartbeat = (monitor.kind == watchdog_core::CheckKind::SignedHeartbeat).then(|| {
-                    let value = |key| observed.and_then(|row| row[key].as_i64());
-                    serde_json::json!({
-                        "receivedAt": value("received_at"), "reportedAt": value("reported_at"),
-                        "jobLoopAt": value("loop_at"), "progressChangedAt": value("progress_changed_at"),
-                        "idle": value("idle").map(|idle| idle != 0),
-                        "staleAfterSeconds": settings.stale_seconds,
-                        "progressAfterSeconds": settings.progress_seconds,
-                    })
-                });
-                serde_json::json!({
-                    "id": monitor.id, "projectId": monitor.project_id, "enabled": enabled,
-                    "status": if enabled {
-                        observed.and_then(|row| row["status"].as_str()).unwrap_or("unverified")
-                    } else { "disabled" },
-                    "lastCheckedAt": observed.and_then(|row| row["last_check_at"].as_i64()),
-                    "errorCode": observed.and_then(|row| row["last_error_class"].as_str()),
-                    "heartbeat": heartbeat,
-                })
-            })
-            .collect();
-        return Response::from_json(&serde_json::json!({"monitors": monitors}));
+        return Response::from_json(&watchdog_engine::monitor_diagnostics(
+            &settings,
+            &get,
+            &observations,
+        ));
     }
     if req.method() == Method::Get && path == "/v1/status/transports" {
         let authorization = req.headers().get("authorization").ok().flatten();
@@ -151,7 +130,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         )
         .await;
         let observations = futures_util::future::join_all(
-            watchdog_core::catalog::PROJECTS
+            watchdog_core::catalog::projects()
                 .iter()
                 .filter(|project| marmot_enabled_for(&settings, &get, project.id))
                 .map(|project| notifier.marmot_evidence(project.id)),
@@ -530,7 +509,7 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     d1_store::schema_ready(&db)
         .await
         .map_err(|error| worker::Error::RustError(schema_error(&error).to_string()))?;
-    let vars = read_config(&env);
+    let vars = read_config(&env)?;
     let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
     let store = D1Store::new(&db);
     let notifier = WorkerNotifier {
@@ -587,7 +566,7 @@ async fn observe_transport_health(
     if !matches!(locked, Ok(true)) {
         return;
     }
-    futures_util::future::join_all(watchdog_core::catalog::PROJECTS.iter().map(|project| async {
+    futures_util::future::join_all(watchdog_core::catalog::projects().iter().map(|project| async {
         let subjects = transport_health::subjects(
             settings, get, project.id, notifier.marmot_identity(project.id).is_ok(),
         );
@@ -711,7 +690,7 @@ async fn drive_marmot_lifecycle(
         return;
     };
     let deadline = started + 18_000;
-    futures_util::future::join_all(watchdog_core::catalog::PROJECTS.iter().map(
+    futures_util::future::join_all(watchdog_core::catalog::projects().iter().map(
         |project| async move {
             if !marmot_enabled_for(settings, get, project.id) {
                 return;
@@ -1714,13 +1693,7 @@ fn schema_error(error: &watchdog_store::StoreError) -> &'static str {
 }
 
 fn operator_authorized(header: &Option<String>, operator: &str) -> bool {
-    let header = header.as_deref().unwrap_or("");
-    let token = header
-        .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))
-        .unwrap_or("")
-        .trim();
-    !operator.is_empty() && watchdog_core::crypto::secrets_equal(operator, token)
+    watchdog_core::crypto::operator_authorized(header.as_deref().unwrap_or(""), operator)
 }
 
 async fn api_request(
@@ -1858,22 +1831,50 @@ async fn api_request(
     }
 }
 
-fn read_config(env: &Env) -> HashMap<String, String> {
+fn read_config(env: &Env) -> Result<HashMap<String, String>> {
+    let binding = js_sys::Reflect::get(env, &"WATCHDOG_CATALOG".into())?;
+    let source = if binding.is_undefined() {
+        None
+    } else if let Some(text) = binding.as_string() {
+        Some(text)
+    } else {
+        Some(env.object_var::<Value>("WATCHDOG_CATALOG")?.to_string())
+    };
+    watchdog_core::catalog::configure(source.as_deref()).map_err(worker::Error::RustError)?;
     let mut vars = HashMap::new();
-    let mut keys = CONFIG_KEYS.to_vec();
-    keys.extend(["STATUS_READER_TOKEN", "STATUS_SIGNING_KEY"]);
+    let mut keys: std::collections::BTreeSet<String> =
+        CONFIG_KEYS.iter().map(|s| s.to_string()).collect();
+    keys.extend(["STATUS_READER_TOKEN".into(), "STATUS_SIGNING_KEY".into()]);
+    if source.is_some() {
+        for p in watchdog_core::catalog::projects() {
+            keys.insert(p.sender_secret.into());
+            let project = p.id.to_ascii_uppercase().replace('-', "_");
+            for channel in ["MARMOT", "NIP17", "TELEGRAM"] {
+                keys.insert(format!("NOTIFY_{project}_{channel}"));
+            }
+            keys.insert(format!("MARMOT_{project}_GROUP_NAME"));
+            keys.insert(format!("MARMOT_{project}_CONVERSATION_MODE"));
+        }
+        for m in watchdog_core::catalog::monitors() {
+            keys.insert(m.enable_var.into());
+            if let Some(h) = m.http {
+                keys.insert(h.url_var.into());
+                keys.extend(h.bearer_secret.map(str::to_string));
+            }
+        }
+    }
     for key in keys {
-        let value = if let Ok(secret) = env.secret(key) {
+        let value = if let Ok(secret) = env.secret(&key) {
             secret.to_string()
-        } else if let Ok(value) = env.var(key) {
+        } else if let Ok(value) = env.var(&key) {
             value.to_string()
         } else {
             continue;
         };
-        let canonical = config_alias(key).unwrap_or(key);
+        let canonical = config_alias(&key).unwrap_or(&key);
         vars.entry(canonical.to_string()).or_insert(value);
     }
-    vars
+    Ok(vars)
 }
 
 async fn runtime_fence(store: &D1Store<'_>, now: i64) -> Result<Response> {

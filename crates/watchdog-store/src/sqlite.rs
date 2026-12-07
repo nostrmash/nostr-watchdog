@@ -72,6 +72,51 @@ impl SqliteStore {
         Ok(store)
     }
 
+    pub fn monitor_observations(&self) -> Result<Vec<serde_json::Value>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(crate::MONITOR_OBSERVATIONS_SQL)?;
+        let rows = stmt.query_map([], |r| Ok(serde_json::json!({
+            "monitor_id": r.get::<_, String>(0)?, "status": r.get::<_, Option<String>>(1)?,
+            "last_check_at": r.get::<_, Option<i64>>(2)?, "last_error_class": r.get::<_, Option<String>>(3)?,
+            "received_at": r.get::<_, Option<i64>>(4)?, "reported_at": r.get::<_, Option<i64>>(5)?,
+            "loop_at": r.get::<_, Option<i64>>(6)?, "progress_changed_at": r.get::<_, Option<i64>>(7)?,
+            "idle": r.get::<_, Option<i64>>(8)?,
+        })))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn transport_evidence(&self) -> Result<serde_json::Value, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT project_id, destination, id, state, message_state, push_state, updated_at
+             FROM (SELECT project_id, destination, id, state, message_state, push_state, updated_at, row_number() OVER (
+                 PARTITION BY project_id, destination ORDER BY updated_at DESC, id DESC
+             ) AS position FROM alert_outbox WHERE alert_class <> 'transport_health')
+             WHERE position = 1 ORDER BY project_id, destination",
+        )?;
+        let mut latest = std::collections::BTreeMap::<String, Vec<serde_json::Value>>::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            latest
+                .entry(r.get(0)?)
+                .or_default()
+                .push(serde_json::json!({
+                    "destination": r.get::<_, String>(1)?, "alertId": r.get::<_, String>(2)?,
+                    "state": r.get::<_, String>(3)?, "messageState": r.get::<_, Option<String>>(4)?,
+                    "pushState": r.get::<_, Option<String>>(5)?, "updatedAt": r.get::<_, i64>(6)?,
+                }));
+        }
+        let projects = watchdog_core::catalog::projects()
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "projectId": p.id, "latestDeliveries": latest.remove(p.id).unwrap_or_default(),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({"contract": "watchdog-transport-evidence-v1", "projects": projects}))
+    }
+
     pub fn memory() -> Result<Self, StoreError> {
         let store = Self {
             conn: Arc::new(Mutex::new(Connection::open_in_memory()?)),

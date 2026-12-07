@@ -4,6 +4,12 @@
 //! the files under `migrations/` with the Wrangler D1 migrator, or the native
 //! process applies them inside a transaction when it opens a database.
 
+pub const MONITOR_OBSERVATIONS_SQL: &str = "SELECT monitors.monitor_id, s.status, s.last_check_at, s.last_error_class,
+                    h.received_at, h.reported_at, h.loop_at, h.progress_changed_at, h.idle
+             FROM (SELECT monitor_id FROM monitor_state UNION SELECT monitor_id FROM heartbeats) AS monitors
+             LEFT JOIN monitor_state s ON s.monitor_id = monitors.monitor_id
+             LEFT JOIN heartbeats h ON h.monitor_id = monitors.monitor_id";
+
 pub const CHECK_SUCCESS_SQL: &str =
     "SELECT last_success_at FROM scheduler_runs WHERE job_name = 'checks'";
 

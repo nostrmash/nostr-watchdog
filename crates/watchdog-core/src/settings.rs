@@ -619,7 +619,7 @@ mod tests {
                 }
             }
         }
-        for project in crate::catalog::PROJECTS {
+        for project in crate::catalog::projects() {
             assert!(CONFIG_KEYS.contains(&project.sender_secret));
         }
         assert!(CONFIG_KEYS.contains(&"STATUS_READ_TOKEN"));

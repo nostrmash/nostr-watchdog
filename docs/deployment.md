@@ -40,6 +40,8 @@ After state loss or a point-in-time restore, suspend Marmot delivery until the o
 
 ### Docker
 
+The [Orders walkthrough](../examples/orders/README.md) uses the versioned image, a mounted service catalog and an isolated fixture. To build the Linux amd64 image from source, run the following.
+
 ```bash
 docker build --platform linux/amd64 -t nostr-watchdog:local .
 docker run --rm -p 127.0.0.1:8787:8787 -v watchdog-data:/data \

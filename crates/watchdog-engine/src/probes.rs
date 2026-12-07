@@ -86,7 +86,7 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
                 &get(spec.url_var),
                 private_network,
                 budget,
-                monitor.id == BLOSSOM_MONITOR_ID,
+                monitor.id == BLOSSOM_MONITOR_ID && watchdog_core::catalog::uses_builtin_catalog(),
                 &get,
                 http,
             )

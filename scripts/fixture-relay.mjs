@@ -39,9 +39,7 @@ function matches(filter, event) {
   for (const [key, values] of Object.entries(filter)) {
     if (!key.startsWith("#") || !Array.isArray(values)) continue;
     const tag = key.slice(1);
-    const present = (event.tags || [])
-      .filter((item) => item[0] === tag)
-      .map((item) => item[1]);
+    const present = (event.tags || []).filter((item) => item[0] === tag).map((item) => item[1]);
     if (!values.some((value) => present.includes(value))) return false;
   }
   return true;
@@ -52,8 +50,9 @@ function matching(filters, event) {
 }
 
 function compareStored(left, right) {
-  return right.event.created_at - left.event.created_at ||
-    left.event.id.localeCompare(right.event.id);
+  return (
+    right.event.created_at - left.event.created_at || left.event.id.localeCompare(right.event.id)
+  );
 }
 
 function backlog(filters) {
@@ -255,7 +254,10 @@ class Client {
         type: "eose",
         connection: this.id,
         filters: filters.map(({ kinds, since, until, limit, ...rest }) => ({
-          kinds, since, until, limit,
+          kinds,
+          since,
+          until,
+          limit,
           selectors: Object.keys(rest).sort(),
         })),
         replay: storedEvents.map(({ seq, event }) => [seq, event.kind]),
@@ -300,14 +302,19 @@ function readBody(request) {
 let healthReady = false;
 const server = createServer(async (request, response) => {
   const url = new URL(request.url || "/", "http://127.0.0.1");
-  if (request.method === "GET" && url.pathname === "/" &&
-      request.headers.accept?.includes("application/nostr+json")) {
+  if (
+    request.method === "GET" &&
+    url.pathname === "/" &&
+    request.headers.accept?.includes("application/nostr+json")
+  ) {
     remember({ type: "nip11" });
     response.setHeader("content-type", "application/nostr+json");
-    response.end(JSON.stringify({
-      supported_nips: [1, 11],
-      limitation: { max_limit: maxReplayPerFilter },
-    }));
+    response.end(
+      JSON.stringify({
+        supported_nips: [1, 11],
+        limitation: { max_limit: maxReplayPerFilter },
+      }),
+    );
     return;
   }
   if (request.method === "POST" && url.pathname === "/telegram") {

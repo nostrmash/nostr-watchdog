@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "id": "orders",
+      "name": "Orders",
+      "senderSecret": "ORDERS_BOT_NSEC"
+    }
+  ],
+  "monitors": [
+    {
+      "id": "orders-api",
+      "project": "orders",
+      "name": "Orders API readiness",
+      "kind": "http_json",
+      "enableVar": "ENABLE_ORDERS_API",
+      "severity": "critical",
+      "http": {
+        "urlVar": "ORDERS_READY_URL",
+        "path": "/ready",
+        "predicates": [
+          {
+            "pointer": "/status",
+            "equals": "ready"
+          }
+        ]
+      }
+    },
+    {
+      "id": "orders-worker",
+      "project": "orders",
+      "name": "Orders job loop",
+      "kind": "signed_heartbeat",
+      "enableVar": "ENABLE_ORDERS_WORKER",
+      "severity": "critical"
+    }
+  ]
+}
