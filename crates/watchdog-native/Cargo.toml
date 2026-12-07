@@ -1,6 +1,6 @@
 [package]
 name = "watchdog-native"
-version = "1.0.0-dev"
+version.workspace = true
 description = "Self-hosted Nostr Watchdog process."
 edition.workspace = true
 license.workspace = true

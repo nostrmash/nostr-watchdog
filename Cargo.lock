@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-core"
-version = "1.0.0-dev"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "hex",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-engine"
-version = "1.0.0-dev"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-native"
-version = "1.0.0-dev"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-notify"
-version = "1.0.0-dev"
+version = "0.3.0"
 dependencies = [
  "nostr",
  "serde_json",
@@ -2335,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-store"
-version = "1.0.0-dev"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "rusqlite",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-worker"
-version = "1.0.0-dev"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures-util",

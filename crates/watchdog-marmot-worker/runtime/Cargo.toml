@@ -1,6 +1,6 @@
 [package]
 name = "marmot-worker-runtime"
-version = "0.1.0"
+version.workspace = true
 description = "Official MDK session over the Durable Object storage provider."
 edition.workspace = true
 license.workspace = true

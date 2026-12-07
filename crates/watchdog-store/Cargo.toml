@@ -1,6 +1,6 @@
 [package]
 name = "watchdog-store"
-version = "1.0.0-dev"
+version.workspace = true
 description = "SQLite persistence for Nostr Watchdog incidents, outbox, and Marmot metadata."
 edition.workspace = true
 license.workspace = true

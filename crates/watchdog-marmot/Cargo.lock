@@ -2740,7 +2740,7 @@ dependencies = [
 
 [[package]]
 name = "marmot-worker-interop"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "cgka-engine",
  "cgka-traits",
@@ -5169,7 +5169,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-core"
-version = "1.0.0-dev"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "hex",
@@ -5184,7 +5184,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-marmot"
-version = "1.0.0-dev"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cgka-engine",
