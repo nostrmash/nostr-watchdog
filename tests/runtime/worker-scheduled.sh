@@ -36,7 +36,6 @@ usable = [ip for ip in addrs if not ip.startswith("127.")]
 print(sorted(set(usable), key=rank)[0] if usable else "127.0.0.1")
 PY
 )
-worker_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 # Prints a process and everything it started. `npx` starts wrangler, which
 # starts workerd; a signal to `npx` alone leaves both running.
 process_tree() {
@@ -178,6 +177,9 @@ test -f crates/watchdog-worker/build/worker/shim.mjs
 echo "applying D1 migrations"
 npx --yes wrangler@4.166.0 d1 migrations apply "$db" --local --persist-to "$persist" --config "$config"
 
+# The port is chosen here, after the build and the migrations, so that nothing
+# else has minutes in which to take it.
+worker_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 npx --yes wrangler@4.166.0 dev --test-scheduled --config "$config" --port "$worker_port" --ip 127.0.0.1 --persist-to "$persist" >"$persist/wrangler.log" 2>&1 &
 worker_pid=$!
 
