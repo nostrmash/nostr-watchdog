@@ -77,6 +77,8 @@ Use the [production runbook](deployment.md#cloudflare-production) for Cloudflare
 
 Ack when a person has seen a critical incident and further reminders would only add noise. Silence when the service is in a known window. Neither closes the incident. Recovery still sends one recovery message after the success threshold, including to Telegram when dual critical delivery is on.
 
+Both actions return 200 after the watchdog confirms the requested state on the open incident. Repeating an acknowledgement preserves its original time. A shorter silence preserves a longer one already in effect. A missing or closed incident returns 404, an open incident whose control could not be confirmed returns 409, and unavailable storage returns 503.
+
 ## Checklist before enabling a project
 
 1. Publish kind `10050` from the recipient account with at least one `wss` inbox relay. Confirm the relay diagnostic lists those relays and no others.
@@ -87,6 +89,8 @@ Ack when a person has seen a critical incident and further reminders would only 
 6. Retry a failed relay publish and confirm the incident id and gift-wrap id do not change.
 7. Confirm production monitors use the intended URLs and the fixtures use separate credentials.
 8. From a network that is not Cloudflare, poll `/healthz` or signed `/v1/status` on a schedule. That checker is what pages you if Cloudflare itself is down.
+
+If the hourly vendor cycle skips checks, `scheduler.updates.lastError` reports `budget_exhausted` or `lease_lost` and `lastSuccessfulUpdateAt` keeps the previous successful time. The next cycle checks never-attempted vendors first, followed by those with the oldest attempt. The signed `securityChecks` and `delivery.recentErrors` fields expose the same evidence on Cloudflare and native deployments.
 
 ## Limits
 

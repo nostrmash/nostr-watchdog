@@ -50,6 +50,17 @@ describe("operator routes", () => {
       env,
     );
     expect(stillDenied.status).toBe(401);
+    await env.DB.exec(
+      "CREATE TRIGGER reject_control BEFORE UPDATE ON incidents BEGIN SELECT RAISE(FAIL, 'fixture'); END;",
+    );
+    for (const action of ["ack", "silence"]) {
+      const failed = await handleFetch(
+        operator(`/v1/incidents/${INCIDENT}/${action}`, "POST"),
+        env,
+      );
+      expect(failed.status).toBe(503);
+    }
+    await env.DB.exec("DROP TRIGGER reject_control");
     const acked = await handleFetch(operator(`/v1/incidents/${INCIDENT}/ack`, "POST"), env);
     expect(acked.status).toBe(200);
     expect(await acked.json()).toMatchObject({ status: "acked" });

@@ -220,6 +220,28 @@ impl<'a> D1Store<'a> {
     }
 }
 
+fn vendor_view(row: Value) -> VendorView {
+    VendorView {
+        monitor_id: as_text(&row["monitor_id"]),
+        vendor: as_text(&row["vendor"]),
+        attempted_at: as_opt_i64(&row["attempted_at"]),
+        succeeded_at: as_opt_i64(&row["succeeded_at"]),
+        partial_succeeded_at: as_opt_i64(&row["partial_succeeded_at"]),
+        releases_checked_at: as_opt_i64(&row["releases_checked_at"]),
+        advisories_checked_at: as_opt_i64(&row["advisories_checked_at"]),
+        releases_stale: as_i64(&row["releases_stale"]) == 1,
+        advisories_stale: as_i64(&row["advisories_stale"]) == 1,
+        releases_state: as_text(&row["releases_state"]),
+        advisories_state: as_text(&row["advisories_state"]),
+        coverage: as_text(&row["coverage"]),
+        error_code: row["error_code"].as_str().map(str::to_string),
+        consecutive_failures: as_i64(&row["consecutive_failures"]),
+        releases_failures: as_i64(&row["releases_failures"]),
+        advisories_failures: as_i64(&row["advisories_failures"]),
+        generation: as_i64(&row["generation"]),
+    }
+}
+
 fn parse_json(value: &Value) -> Value {
     value
         .as_str()
@@ -580,6 +602,13 @@ impl OperationalStore for D1Store<'_> {
         )
         .await?;
         Ok(())
+    }
+
+    async fn last_check_success(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .first(watchdog_store::CHECK_SUCCESS_SQL, &[])
+            .await?
+            .and_then(|row| as_opt_i64(&row["last_success_at"])))
     }
 
     async fn last_checks(&self) -> Result<Vec<(String, Option<i64>)>, StoreError> {
@@ -1010,14 +1039,18 @@ impl OperationalStore for D1Store<'_> {
             > 0)
     }
 
-    async fn open_incident_status(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
+    async fn open_incident_control(
+        &self,
+        id: &str,
+        silence_until: Option<i64>,
+    ) -> Result<Option<(String, bool)>, StoreError> {
         Ok(self
             .first(
-                "SELECT monitor_id, status FROM incidents WHERE id = ?1",
-                &[text(id)],
+                watchdog_store::INCIDENT_CONTROL_SQL,
+                &[text(id), optional_number(silence_until)],
             )
             .await?
-            .map(|row| (as_text(&row["monitor_id"]), as_text(&row["status"]))))
+            .map(|row| (as_text(&row["monitor_id"]), as_i64(&row["applied"]) != 0)))
     }
 
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
@@ -1177,10 +1210,24 @@ impl OperationalStore for D1Store<'_> {
             states,
             heartbeats,
             runs,
-            vendor_checks: Vec::new(),
+            vendor_checks: self
+                .all("SELECT * FROM vendor_checks ORDER BY monitor_id", &[])
+                .await?
+                .into_iter()
+                .map(vendor_view)
+                .collect(),
             outbox_by_monitor,
             open_incident_monitor_ids,
-            errors_by_monitor: Vec::<ErrorCount>::new(),
+            errors_by_monitor: self
+                .all(watchdog_store::DELIVERY_ERRORS_SQL, &[])
+                .await?
+                .into_iter()
+                .map(|row| ErrorCount {
+                    monitor_id: as_text(&row["monitor_id"]),
+                    error: as_text(&row["last_error"]),
+                    count: as_i64(&row["count"]),
+                })
+                .collect(),
         })
     }
 
@@ -1333,25 +1380,7 @@ impl OperationalStore for D1Store<'_> {
                 &[text(monitor_id)],
             )
             .await?
-            .map(|row| VendorView {
-                monitor_id: as_text(&row["monitor_id"]),
-                vendor: as_text(&row["vendor"]),
-                attempted_at: as_opt_i64(&row["attempted_at"]),
-                succeeded_at: as_opt_i64(&row["succeeded_at"]),
-                partial_succeeded_at: as_opt_i64(&row["partial_succeeded_at"]),
-                releases_checked_at: as_opt_i64(&row["releases_checked_at"]),
-                advisories_checked_at: as_opt_i64(&row["advisories_checked_at"]),
-                releases_stale: as_i64(&row["releases_stale"]) == 1,
-                advisories_stale: as_i64(&row["advisories_stale"]) == 1,
-                releases_state: as_text(&row["releases_state"]),
-                advisories_state: as_text(&row["advisories_state"]),
-                coverage: as_text(&row["coverage"]),
-                error_code: row["error_code"].as_str().map(str::to_string),
-                consecutive_failures: as_i64(&row["consecutive_failures"]),
-                releases_failures: as_i64(&row["releases_failures"]),
-                advisories_failures: as_i64(&row["advisories_failures"]),
-                generation: as_i64(&row["generation"]),
-            }))
+            .map(vendor_view))
     }
 
     async fn write_vendor(&self, row: &VendorView, now: i64) -> Result<(), StoreError> {

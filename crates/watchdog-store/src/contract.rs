@@ -49,6 +49,7 @@ pub trait OperationalStore {
         error: Option<&str>,
         success_at: Option<i64>,
     ) -> Result<(), StoreError>;
+    async fn last_check_success(&self) -> Result<Option<i64>, StoreError>;
     async fn last_checks(&self) -> Result<Vec<(String, Option<i64>)>, StoreError>;
     async fn read_heartbeat(&self, monitor_id: &str)
         -> Result<Option<HeartbeatStored>, StoreError>;
@@ -145,7 +146,11 @@ pub trait OperationalStore {
     async fn retry_dead_letter(&self, id: &str, now: i64) -> Result<RetryMode, StoreError>;
     async fn ack_incident(&self, id: &str, now: i64) -> Result<bool, StoreError>;
     async fn silence_incident(&self, id: &str, until: i64, now: i64) -> Result<bool, StoreError>;
-    async fn open_incident_status(&self, id: &str) -> Result<Option<(String, String)>, StoreError>;
+    async fn open_incident_control(
+        &self,
+        id: &str,
+        silence_until: Option<i64>,
+    ) -> Result<Option<(String, bool)>, StoreError>;
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError>;
     async fn save_relay_cache(
         &self,

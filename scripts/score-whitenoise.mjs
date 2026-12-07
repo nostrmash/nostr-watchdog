@@ -6,6 +6,7 @@ const states = ["foreground", "background", "locked", "post-restart"];
 export function scoreObservations(rows) {
   const ids = new Set();
   const projects = new Map();
+  const byState = Object.fromEntries(states.map((state) => [state, { sends: 0, observed: 0 }]));
   const latencies = [];
   let unexplainedDuplicates = 0;
   let restartMismatch = false;
@@ -32,18 +33,19 @@ export function scoreObservations(rows) {
       fail("invalid unexplained duplicate count");
     unexplainedDuplicates += row.unexplainedDuplicates;
 
-    const coverage = projects.get(project) ?? { states: new Set(), restartVerified: false };
-    coverage.states.add(state);
+    let projectRestartVerified = projects.get(project) ?? false;
+    byState[state].sends++;
     if (observedAtMs !== null) {
+      byState[state].observed++;
       latencies.push(observedAtMs - sentAtMs);
       if (state === "post-restart") {
         if (typeof row.decryptedInOriginalConversation !== "boolean")
           fail("record the post-restart decryption check");
-        if (row.decryptedInOriginalConversation) coverage.restartVerified = true;
+        if (row.decryptedInOriginalConversation) projectRestartVerified = true;
         else restartMismatch = true;
       }
     }
-    projects.set(project, coverage);
+    projects.set(project, projectRestartVerified);
   }
 
   latencies.sort((a, b) => a - b);
@@ -52,10 +54,10 @@ export function scoreObservations(rows) {
     ? (latencies[Math.floor((observed - 1) / 2)] + latencies[Math.floor(observed / 2)]) / 2
     : null;
   const p95Ms = observed ? latencies[Math.ceil(observed * 0.95) - 1] : null;
-  const statesTested = new Set([...projects.values()].flatMap((p) => [...p.states]));
   const restartVerified =
-    projects.size > 0 && !restartMismatch && [...projects.values()].every((p) => p.restartVerified);
-  const missingStates = states.filter((state) => !statesTested.has(state));
+    projects.size > 0 && !restartMismatch && [...projects.values()].every(Boolean);
+  const missingStates = states.filter((state) => byState[state].sends === 0);
+  const unobservedStates = states.filter((state) => byState[state].observed === 0);
   return {
     passed:
       rows.length === 100 &&
@@ -63,7 +65,7 @@ export function scoreObservations(rows) {
       medianMs < 5000 &&
       p95Ms < 15000 &&
       unexplainedDuplicates === 0 &&
-      missingStates.length === 0 &&
+      unobservedStates.length === 0 &&
       restartVerified,
     projects: [...projects.keys()],
     sends: rows.length,
@@ -72,7 +74,9 @@ export function scoreObservations(rows) {
     medianMs,
     p95Ms,
     unexplainedDuplicates,
+    byState,
     missingStates,
+    unobservedStates,
     restartVerified,
   };
 }

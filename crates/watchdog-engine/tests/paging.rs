@@ -501,3 +501,144 @@ async fn signed_status_detects_aged_critical_pages_and_recovers_on_settlement() 
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn signed_status_exposes_the_shared_vendor_and_delivery_fixture() {
+    let dir = std::env::temp_dir().join(format!("watchdog-{}", uuid::Uuid::new_v4()));
+    let file = dir.join("test.sqlite");
+    let store = SqliteStore::open(&file).unwrap();
+    let sql = Connection::open(&file).unwrap();
+    sql.execute_batch(include_str!(
+        "../../../tests/fixtures/status-observations.sql"
+    ))
+    .unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/status-observations.json"
+    ))
+    .unwrap();
+    let vars: Vars = &[
+        ("ENABLE_SFS_ALBY", "true"),
+        ("OPERATOR_TOKEN", "test"),
+        ("STATUS_SIGNING_SECRET", "fixture"),
+    ];
+    let status = request(
+        &store,
+        vars,
+        ApiRequest::Status {
+            authorization: Some("Bearer test".into()),
+            marmot_supported: false,
+        },
+        5000,
+    )
+    .await;
+    assert!(status.signature.is_some());
+    assert_eq!(status.body["securityChecks"], expected["securityChecks"]);
+    assert_eq!(
+        status.body["delivery"]["recentErrors"],
+        expected["recentErrors"]
+    );
+    drop(sql);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn incident_actions_confirm_storage_and_are_idempotent() {
+    let dir = std::env::temp_dir().join(format!("watchdog-{}", uuid::Uuid::new_v4()));
+    let file = dir.join("test.sqlite");
+    let store = SqliteStore::open(&file).unwrap();
+    let sql = Connection::open(&file).unwrap();
+    sql.execute_batch("INSERT INTO incidents (id,monitor_id,project_id,status,kind,severity,opened_at,open_reason,updated_at)
+        VALUES ('inc_fixture','sfs-web','smartflowsocial','open','outage','critical',1,'fixture',1);
+        CREATE TRIGGER unavailable BEFORE UPDATE ON incidents BEGIN SELECT RAISE(FAIL,'fixture'); END;").unwrap();
+    let api = |action: &str, body: &[u8]| {
+        request(
+            &store,
+            &[("OPERATOR_TOKEN", "test")],
+            ApiRequest::Incident {
+                authorization: Some("Bearer test".into()),
+                id: "inc_fixture".into(),
+                action: action.to_owned(),
+                body: body.to_vec(),
+            },
+            1000,
+        )
+    };
+    for action in ["ack", "silence"] {
+        assert_eq!(api(action, &[]).await.status, 503);
+    }
+    sql.execute_batch(
+        "DROP TRIGGER unavailable;
+        CREATE TRIGGER ignored BEFORE UPDATE ON incidents BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert_eq!(api("ack", &[]).await.status, 409);
+    sql.execute_batch("DROP TRIGGER ignored").unwrap();
+    for action in ["ack", "silence", "ack", "silence"] {
+        assert_eq!(api(action, &[]).await.status, 200);
+    }
+    assert_eq!(api("silence", br#"{"minutes":5}"#).await.status, 200);
+    let row: (i64, i64, i64) = sql
+        .query_row(
+            "SELECT acked_at, silenced_until, decision_generation FROM incidents",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (1000, 3601000, 2));
+    sql.execute_batch("UPDATE incidents SET status='closed'")
+        .unwrap();
+    for action in ["ack", "silence"] {
+        assert_eq!(api(action, &[]).await.status, 404);
+    }
+    drop(sql);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn readiness_reads_the_scheduler_and_retry_pressure_without_loading_status_history() {
+    let dir = std::env::temp_dir().join(format!("watchdog-{}", uuid::Uuid::new_v4()));
+    let file = dir.join("test.sqlite");
+    let store = SqliteStore::open(&file).unwrap();
+    let sql = Connection::open(&file).unwrap();
+    // A malformed historical error cannot be decoded into a status snapshot.
+    // Readiness only needs the indexed pressure counts and the scheduler row.
+    sql.execute_batch(include_str!(
+        "../../../tests/fixtures/status-observations.sql"
+    ))
+    .unwrap();
+    sql.execute(
+        "UPDATE alert_outbox SET last_error = x'ff' WHERE id = 's1'",
+        [],
+    )
+    .unwrap();
+    assert!(store.snapshot().is_err());
+    let ready = || {
+        request(
+            &store,
+            &[("ALERTS_ENABLED", "false")],
+            ApiRequest::Ready {
+                marmot_supported: false,
+                startup_grace: false,
+            },
+            1000,
+        )
+    };
+    assert_eq!(ready().await.body["scheduler"], "uninitialized");
+    store
+        .mark_run("checks", "fixture", Some(1), Some(900), None, Some(900))
+        .unwrap();
+    let response = ready().await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body["scheduler"], "fresh");
+    assert_eq!(response.body["pendingRecovery"], 1);
+    assert_eq!(response.body["recentRetrying"], 1);
+    sql.execute("DROP TABLE scheduler_runs", []).unwrap();
+    let unavailable = ready().await;
+    assert_eq!(unavailable.status, 503);
+    assert_eq!(unavailable.body["database"], "unavailable");
+    drop(sql);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

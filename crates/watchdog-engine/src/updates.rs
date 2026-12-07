@@ -36,7 +36,7 @@ pub async fn run_update_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     http: &H,
-    notifier: &N,
+    _notifier: &N,
     now: i64,
     clock: &C,
     deadline_ms: i64,
@@ -51,26 +51,67 @@ pub async fn run_update_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C
     {
         return Ok(());
     }
-    store
-        .mark_run("updates", &owner, Some(now), None, None, None)
-        .await?;
+    let work = async {
+        store
+            .mark_run("updates", &owner, Some(now), None, None, None)
+            .await?;
+        check_enabled_vendors(store, settings, get, http, clock, &owner, deadline_ms).await
+    }
+    .await;
+    let finished = clock.unix_ms();
+    let error = match &work {
+        Ok(error) => *error,
+        Err(_) => Some("vendor_cycle_failed"),
+    };
+    let finish = store
+        .mark_run(
+            "updates",
+            &owner,
+            Some(now),
+            Some(finished),
+            error,
+            error.is_none().then_some(finished),
+        )
+        .await;
+    let release = store.release_lease("updates", &owner, finished).await;
+    work?;
+    finish?;
+    release
+}
+
+async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
+    store: &S,
+    settings: &Settings,
+    get: &impl Fn(&str) -> String,
+    http: &H,
+    clock: &C,
+    owner: &str,
+    deadline_ms: i64,
+) -> Result<Option<&'static str>, watchdog_store::StoreError> {
+    let mut vendors = Vec::new();
+    for monitor in watchdog_core::catalog::enabled_monitors(get) {
+        if let Some(vendor) = monitor.version_vendor {
+            let previous = store.read_vendor(monitor.id).await?;
+            vendors.push((monitor, vendor, previous));
+        }
+    }
+    // Never-attempted vendors sort first. A short cycle leaves skipped vendors
+    // at the front for the next lease owner, including after a restart.
+    vendors.sort_by_key(|(_, _, previous)| previous.as_ref().and_then(|row| row.attempted_at));
     let mut failed = 0;
     let mut incomplete = 0;
     let mut rate_limited = 0;
     let mut partial = 0;
-    for monitor in watchdog_core::catalog::enabled_monitors(get) {
-        let Some(vendor) = monitor.version_vendor else {
-            continue;
-        };
-        let renew_at = clock.unix_ms();
-        if deadline_ms.saturating_sub(renew_at) < settings.timeout_ms {
-            break;
+    for (monitor, vendor, previous) in vendors {
+        let now = clock.unix_ms();
+        if deadline_ms.saturating_sub(now) < settings.timeout_ms {
+            return Ok(Some("budget_exhausted"));
         }
         if !store
-            .renew_lease("updates", &owner, renew_at + 600_000, renew_at)
+            .renew_lease("updates", owner, now + 600_000, now)
             .await?
         {
-            break;
+            return Ok(Some("lease_lost"));
         }
         let outcome = match check_vendor(store, settings, get, http, &monitor, vendor, now).await {
             Ok(outcome) => outcome,
@@ -108,9 +149,10 @@ pub async fn run_update_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C
                 }
             }
         }
-        record_vendor(store, settings, get, &monitor, &outcome).await?;
+        if !record_vendor(store, settings, get, &monitor, previous, &outcome).await? {
+            return Ok(Some("commit_conflict"));
+        }
     }
-    let _ = notifier;
     let error = if failed > 0 {
         Some("vendor_checks_failed")
     } else if rate_limited > 0 {
@@ -122,19 +164,7 @@ pub async fn run_update_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C
     } else {
         None
     };
-    let finished = clock.unix_ms();
-    store
-        .mark_run(
-            "updates",
-            &owner,
-            Some(now),
-            Some(finished),
-            error,
-            error.is_none().then_some(finished),
-        )
-        .await?;
-    store.release_lease("updates", &owner, finished).await?;
-    Ok(())
+    Ok(error)
 }
 
 struct Outcome {
@@ -375,9 +405,9 @@ async fn record_vendor<S: OperationalStore>(
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     monitor: &MonitorDefinition,
+    previous: Option<VendorView>,
     outcome: &Outcome,
-) -> Result<(), watchdog_store::StoreError> {
-    let previous = store.read_vendor(&outcome.monitor_id).await?;
+) -> Result<bool, watchdog_store::StoreError> {
     let rate_limited = outcome.error_code == Some("rate_limited");
     let hard_failure = outcome.coverage == "unavailable" && !rate_limited;
     let consecutive = if outcome.succeeded {
@@ -458,8 +488,7 @@ async fn record_vendor<S: OperationalStore>(
             outcome.checked_at,
         )
         .await?;
-    let _ = committed.committed;
-    Ok(())
+    Ok(committed.committed)
 }
 
 fn source_failures(state: &str, rate_limited: bool, previous: i64) -> i64 {
@@ -1083,6 +1112,79 @@ mod tests {
         }
         async fn deliver_marmot(&self, _row: &OutboxRow, _claim: &str) -> DeliveryOutcome {
             pending()
+        }
+    }
+
+    struct TimedFeeds<'a>(&'a watchdog_core::clock::ManualClock);
+
+    impl HttpClient for TimedFeeds<'_> {
+        async fn send(&self, req: ProbeRequest) -> Result<ProbeResponse, String> {
+            self.0.advance(500);
+            Scripted.send(req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_vendor_cycles_preserve_success_and_prioritize_skipped_vendors() {
+        let store = SqliteStore::memory().unwrap();
+        let get = |key: &str| match key {
+            "ENABLE_SFS_ALBY" | "ENABLE_SFS_BTCPAY" => "true".into(),
+            "CHECK_TIMEOUT_MS" => "1000".into(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        store
+            .mark_run("updates", "previous", Some(1), Some(2), None, Some(2))
+            .unwrap();
+        // Expired budget, expired lease, and two cycles with only time for one vendor each.
+        for (start, clock_at, budget, expected_error, alby, btcpay) in [
+            (1000, 1000, 100, "budget_exhausted", None, None),
+            (2000, 602001, 1500, "lease_lost", None, None),
+            (700000, 700000, 1500, "budget_exhausted", Some(700000), None),
+            (
+                800000,
+                800000,
+                1500,
+                "budget_exhausted",
+                Some(700000),
+                Some(800000),
+            ),
+        ] {
+            let clock = watchdog_core::clock::ManualClock::new(clock_at);
+            run_update_cycle(
+                &store,
+                &settings,
+                &get,
+                &TimedFeeds(&clock),
+                &Silent,
+                start,
+                &clock,
+                clock_at + budget,
+            )
+            .await
+            .unwrap();
+            let snapshot = store.snapshot().unwrap();
+            let run = snapshot
+                .runs
+                .iter()
+                .find(|row| row.name == "updates")
+                .unwrap();
+            assert_eq!(run.error.as_deref(), Some(expected_error));
+            assert_eq!(run.success_at, Some(2));
+            assert_eq!(
+                store
+                    .read_vendor("sfs-alby-hub")
+                    .unwrap()
+                    .and_then(|row| row.attempted_at),
+                alby
+            );
+            assert_eq!(
+                store
+                    .read_vendor("sfs-btcpay")
+                    .unwrap()
+                    .and_then(|row| row.attempted_at),
+                btcpay
+            );
         }
     }
 
