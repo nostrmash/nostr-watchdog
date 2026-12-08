@@ -15,6 +15,7 @@
       "kind": "http",
       "enableVar": "ENABLE_SHOP_PAGE",
       "severity": "critical",
+      "public": true,
       "http": {
         "urlVar": "SHOP_URL",
         "path": "/",

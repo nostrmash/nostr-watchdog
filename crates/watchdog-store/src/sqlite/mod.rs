@@ -13,7 +13,8 @@ use watchdog_core::domain::Destination;
 use crate::model::{
     CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
     HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MarmotProjectRow,
-    MetricsSnapshot, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
+    MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow,
+    VersionRow,
 };
 use crate::request::{
     CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
@@ -418,6 +419,15 @@ impl OperationalStore for SqliteStore {
         from_day: i64,
     ) -> Result<Vec<DayTotals>, StoreError> {
         SqliteStore::daily_totals(self, monitor_id, from_day)
+    }
+    async fn all_daily_totals(
+        &self,
+        from_day: i64,
+    ) -> Result<Vec<(String, DayTotals)>, StoreError> {
+        SqliteStore::all_daily_totals(self, from_day)
+    }
+    async fn monitor_gauges(&self) -> Result<Vec<MonitorGauge>, StoreError> {
+        SqliteStore::monitor_gauges(self)
     }
     async fn list_incidents(
         &self,

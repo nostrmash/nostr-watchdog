@@ -20,6 +20,7 @@ publish = false
 rust-version = "1.91"
 
 [workspace.dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 hex = "0.4"
 hmac = "0.12"

@@ -92,6 +92,16 @@ pub enum ApiRequest {
     Metrics {
         authorization: Option<String>,
     },
+    /// Every monitor with its stored state, for the dashboard. `query` is the
+    /// raw query string.
+    MonitorsOverview {
+        authorization: Option<String>,
+        query: String,
+    },
+    /// The public status. It takes no token.
+    PublicStatus,
+    /// The dashboard or the public status page.
+    Page(crate::ui::Page),
     Rejected {
         status: u16,
         error: &'static str,
@@ -107,8 +117,10 @@ pub struct ApiResponse {
     pub body_bytes: Vec<u8>,
     pub signature: Option<String>,
     /// The `content-type` of `body_bytes`. Every route but the metrics page
-    /// answers JSON.
+    /// and the two HTML pages answers JSON.
     pub content_type: &'static str,
+    /// Further response headers, by lower-case name.
+    pub headers: Vec<(&'static str, String)>,
 }
 
 /// The `content-type` of a JSON answer.
@@ -287,6 +299,12 @@ where
         ApiRequest::Metrics { authorization } => {
             crate::history_api::metrics_page(store, settings, get, authorization.as_deref()).await
         }
+        ApiRequest::MonitorsOverview {
+            authorization,
+            query,
+        } => crate::ui::overview(store, settings, get, authorization.as_deref(), &query, now).await,
+        ApiRequest::PublicStatus => crate::ui::public_status(store, settings, get, now).await,
+        ApiRequest::Page(page) => crate::ui::page(settings, page),
         ApiRequest::NotFound => json_response(404, json!({"error": "not_found"})),
     }
 }
@@ -1156,5 +1174,6 @@ pub(crate) fn json_response(status: u16, body: Value) -> ApiResponse {
         body_bytes,
         signature: None,
         content_type: JSON_CONTENT_TYPE,
+        headers: Vec::new(),
     }
 }

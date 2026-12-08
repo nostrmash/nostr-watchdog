@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 use watchdog_core::clock::SystemClock;
 use watchdog_core::settings::{config_alias, load_settings, marmot_enabled_for, CONFIG_KEYS};
-use watchdog_engine::{handle, run_update_cycle, ApiRequest, Engine};
+use watchdog_engine::{
+    handle, page, run_update_cycle, ApiRequest, Engine, Page, PublicStatusCache,
+};
 use worker::{console_log, Env, Method, Request, Response, Result, ScheduledEvent};
 
 use crate::d1_store::{self, D1Store};
@@ -20,11 +22,14 @@ mod marmot_routes;
 mod notifier;
 mod relay;
 
-use api::{api_request, exact_json, operator_authorized, runtime_fence, schema_error};
+use api::{api_request, exact_response, operator_authorized, runtime_fence, schema_error};
 use cycle::{drive_marmot_lifecycle, observe_transport_health, run_operational_cycle};
 use http::{encode_body, WorkerHttp};
 use marmot_routes::{cloudflare_migrate, cloudflare_onboard, inspect_marmot_operation};
 use notifier::WorkerNotifier;
+
+/// The last public status answer of this isolate.
+static PUBLIC_STATUS: PublicStatusCache = PublicStatusCache::new();
 
 pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     let path = req.path();
@@ -35,6 +40,29 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             "runtime": "cloudflare",
             "live": true
         }));
+    }
+    // The two pages need no database, and anyone may ask for the public
+    // status, so a reusable answer is returned before D1 is read at all.
+    if req.method() == Method::Get
+        && matches!(
+            path.as_str(),
+            "/dashboard" | "/status" | "/v1/public/status"
+        )
+    {
+        let Ok(vars) = read_config(&env) else {
+            return Response::error("catalog_configuration_invalid", 503);
+        };
+        let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
+        match path.as_str() {
+            "/dashboard" => return exact_response(page(&settings, Page::Dashboard)),
+            "/status" => return exact_response(page(&settings, Page::Status)),
+            _ if settings.public_status_page => {
+                if let Some(cached) = PUBLIC_STATUS.fresh(now_ms()) {
+                    return exact_response(cached);
+                }
+            }
+            _ => {}
+        }
     }
     let Ok(db) = env.d1("DB") else {
         if req.method() == Method::Get && path == "/readyz" {
@@ -159,7 +187,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             }
             response.body_bytes = encode_body(&response.body)?;
         }
-        return exact_json(response);
+        return exact_response(response);
     }
     let request = match api_request(&mut req, &get("OPERATOR_TOKEN"), marmot_supported).await {
         Some(request) => request,
@@ -191,6 +219,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     )
     .await;
     match request {
+        ApiRequest::PublicStatus => PUBLIC_STATUS.store(now_ms(), &response),
         ApiRequest::Onboard { body, .. } if response.status == 202 => {
             response = cloudflare_onboard(&store, &notifier, &body, response).await;
             response.body_bytes = encode_body(&response.body)?;
@@ -211,7 +240,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         }
         _ => {}
     }
-    exact_json(response)
+    exact_response(response)
 }
 
 pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {

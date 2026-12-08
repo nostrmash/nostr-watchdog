@@ -466,6 +466,17 @@ impl OperationalStore for D1Store<'_> {
         D1Store::daily_totals(self, monitor_id, from_day).await
     }
 
+    async fn all_daily_totals(
+        &self,
+        from_day: i64,
+    ) -> Result<Vec<(String, watchdog_store::DayTotals)>, StoreError> {
+        D1Store::all_daily_totals(self, from_day).await
+    }
+
+    async fn monitor_gauges(&self) -> Result<Vec<watchdog_store::MonitorGauge>, StoreError> {
+        D1Store::monitor_gauges(self).await
+    }
+
     async fn list_incidents(
         &self,
         filter: &watchdog_store::IncidentFilter<'_>,

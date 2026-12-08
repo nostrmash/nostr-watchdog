@@ -284,6 +284,7 @@ mod tests {
                 last_check_at: Some(1_780_000_123_456),
                 last_success_at: None,
                 last_latency_ms: Some(250),
+                last_error_class: None,
                 consecutive_failures: 3,
             }],
             ..MetricsSnapshot::default()
@@ -342,6 +343,7 @@ mod tests {
                 last_check_at: Some(1),
                 last_success_at: None,
                 last_latency_ms: None,
+                last_error_class: None,
                 consecutive_failures: 9,
             }],
             ..MetricsSnapshot::default()
@@ -410,6 +412,7 @@ mod tests {
                 last_check_at: Some(1_000),
                 last_success_at: Some(1_000),
                 last_latency_ms: Some(12),
+                last_error_class: None,
                 consecutive_failures: 0,
             }],
             ..MetricsSnapshot::default()

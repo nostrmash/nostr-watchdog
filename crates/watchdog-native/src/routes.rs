@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use watchdog_core::clock::SystemClock;
 use watchdog_core::settings::load_settings;
-use watchdog_engine::{handle, ApiRequest, ApiResponse, Engine};
+use watchdog_engine::{handle, ApiRequest, ApiResponse, Engine, Page};
 
 use crate::notifier::NativeNotifier;
 use crate::{marmot, now_ms, AppState};
@@ -41,6 +41,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/monitors/{monitor_id}/history", get(monitor_history))
         .route("/v1/monitors/{monitor_id}/uptime", get(monitor_uptime))
         .route("/metrics", get(metrics))
+        .route("/v1/monitors", get(monitors_overview))
+        .route("/v1/public/status", get(public_status))
+        .route("/dashboard", get(dashboard))
+        .route("/status", get(status_page))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn(request_deadline))
         .with_state(state)
@@ -529,14 +533,50 @@ async fn metrics(
     signed(dispatch(&state, request, None).await)
 }
 
-/// The exact bytes and content type the shared API produced, with the status
-/// signature when there is one.
+async fn monitors_overview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let request = ApiRequest::MonitorsOverview {
+        authorization: header(&headers, "authorization"),
+        query: query.unwrap_or_default(),
+    };
+    signed(dispatch(&state, request, None).await)
+}
+
+/// Anyone may ask for this, so the store is read at most once in the reuse time.
+async fn public_status(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMap, Bytes) {
+    let now = now_ms();
+    if let Some(cached) = state.public_status.fresh(now) {
+        return signed(cached);
+    }
+    let response = dispatch(&state, ApiRequest::PublicStatus, None).await;
+    state.public_status.store(now, &response);
+    signed(response)
+}
+
+async fn dashboard(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMap, Bytes) {
+    signed(dispatch(&state, ApiRequest::Page(Page::Dashboard), None).await)
+}
+
+async fn status_page(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMap, Bytes) {
+    signed(dispatch(&state, ApiRequest::Page(Page::Status), None).await)
+}
+
+/// The exact bytes, content type and headers the shared API produced, with
+/// the status signature when there is one.
 fn signed(response: ApiResponse) -> (StatusCode, HeaderMap, Bytes) {
     let mut headers = HeaderMap::new();
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static(response.content_type),
     );
+    for (name, value) in &response.headers {
+        if let Ok(value) = value.parse() {
+            headers.insert(*name, value);
+        }
+    }
     if let Some(signature) = response.signature {
         if let Ok(value) = signature.parse() {
             headers.insert("x-watchdog-signature", value);

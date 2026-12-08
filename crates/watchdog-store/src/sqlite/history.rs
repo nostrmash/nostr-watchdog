@@ -34,6 +34,25 @@ fn labelled(row: &Row<'_>) -> rusqlite::Result<LabelledCount> {
     })
 }
 
+fn gauges(conn: &rusqlite::Connection) -> Result<Vec<MonitorGauge>, StoreError> {
+    let rows = conn
+        .prepare(sql::status::MONITOR_GAUGES)?
+        .query_map([], |row| {
+            Ok(MonitorGauge {
+                monitor_id: row.get(0)?,
+                project_id: row.get(1)?,
+                status: row.get(2)?,
+                last_check_at: row.get(3)?,
+                last_success_at: row.get(4)?,
+                last_latency_ms: row.get(5)?,
+                consecutive_failures: row.get(6)?,
+                last_error_class: row.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 impl SqliteStore {
     pub fn recent_checks(
         &self,
@@ -82,6 +101,25 @@ impl SqliteStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    pub fn all_daily_totals(&self, from_day: i64) -> Result<Vec<(String, DayTotals)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(sql::history::ALL_DAILY_TOTALS)?;
+        let rows = stmt.query_map(params![from_day], |row| {
+            Ok((
+                row.get(0)?,
+                DayTotals {
+                    day: row.get(1)?,
+                    totals: totals(row, 2)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn monitor_gauges(&self) -> Result<Vec<MonitorGauge>, StoreError> {
+        gauges(&*self.lock()?)
+    }
+
     pub fn list_incidents(
         &self,
         filter: &IncidentFilter<'_>,
@@ -117,20 +155,7 @@ impl SqliteStore {
 
     pub fn metrics(&self) -> Result<MetricsSnapshot, StoreError> {
         let conn = self.lock()?;
-        let monitors = conn
-            .prepare(sql::status::MONITOR_GAUGES)?
-            .query_map([], |row| {
-                Ok(MonitorGauge {
-                    monitor_id: row.get(0)?,
-                    project_id: row.get(1)?,
-                    status: row.get(2)?,
-                    last_check_at: row.get(3)?,
-                    last_success_at: row.get(4)?,
-                    last_latency_ms: row.get(5)?,
-                    consecutive_failures: row.get(6)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let monitors = gauges(&conn)?;
         let open_incidents = conn
             .prepare(sql::incident::OPEN_COUNTS)?
             .query_map([], labelled)?

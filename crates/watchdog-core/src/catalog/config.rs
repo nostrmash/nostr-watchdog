@@ -66,6 +66,9 @@ struct Monitor {
     /// for `signed_heartbeat` and `tls_expiry`, whose degraded state is the
     /// warning they exist to give, and `false` for the other kinds.
     incident_on_degraded: Option<bool>,
+    /// Whether the public status page may show this monitor by its name.
+    #[serde(default)]
+    public: bool,
     kind: Kind,
     http: Option<Http>,
     tcp: Option<Tcp>,
@@ -510,6 +513,7 @@ impl Monitor {
         monitor.severity = self.severity;
         monitor.failure_threshold = self.failure_threshold;
         monitor.recovery_threshold = self.recovery_threshold;
+        monitor.public = self.public;
         monitor
     }
 }
@@ -653,6 +657,25 @@ mod tests {
     }
 
     #[test]
+    fn a_monitor_is_private_unless_the_catalog_marks_it_public() {
+        let http = r#""http": {"urlVar": "SHOP_URL", "path": "/"}"#;
+        assert!(!definition("http", http, Runtime::Native).public);
+        let public = format!(r#""public": true, {http}"#);
+        assert!(definition("http", &public, Runtime::Cloudflare).public);
+        let private = format!(r#""public": false, {http}"#);
+        assert!(!definition("http", &private, Runtime::Native).public);
+        // The flag is a boolean. A word that reads as yes is not accepted.
+        for bad in [r#""public": "true""#, r#""public": 1"#, r#""public": null"#] {
+            let raw = catalog(&monitor("http", &format!("{bad}, {http}")));
+            assert!(Config::parse(&raw, Runtime::Native).is_err(), "{bad}");
+        }
+        // Nothing in the bundled catalog is published.
+        assert!(crate::catalog::monitors()
+            .iter()
+            .all(|monitor| !monitor.public));
+    }
+
+    #[test]
     fn a_page_check_needs_no_predicates_and_reads_a_larger_body() {
         let page = definition(
             "http",
@@ -772,6 +795,9 @@ mod tests {
         let config = Config::parse(raw, Runtime::Native).unwrap();
         let kinds: Vec<_> = config.monitors.iter().map(|m| m.kind.name()).collect();
         assert_eq!(kinds, ["http", "tcp", "dns", "tls_expiry"]);
+        // Only the front page is offered to the public status page.
+        let public: Vec<_> = config.monitors.iter().map(|m| m.public).collect();
+        assert_eq!(public, [true, false, false, false]);
         assert!(Config::parse(raw, Runtime::Cloudflare).is_err());
     }
 

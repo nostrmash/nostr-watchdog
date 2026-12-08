@@ -20,8 +20,12 @@
 | `GET /v1/monitors/:monitorId/history`     | operator or read-only bearer | The monitor's recent checks, newest first. Optional `limit` (default 100, at most 1000) and `before`                                                                 |
 | `GET /v1/monitors/:monitorId/uptime`      | operator or read-only bearer | Uptime, check counts and latency for the last 24 hours, 7, 30 and 90 days, and one entry per day                                                                     |
 | `GET /metrics`                            | operator or read-only bearer | Prometheus text format                                                                                                                                               |
+| `GET /v1/monitors`                        | operator or read-only bearer | Every catalog monitor with its current state. `days=90` adds 7, 30 and 90 day uptime and one value per day                                                           |
+| `GET /dashboard`                          | none for the page            | The operator dashboard, as one HTML page. It holds no data and asks for a token. `DASHBOARD_ENABLED=false` removes it                                                |
+| `GET /status`                             | none                         | The public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                                         |
+| `GET /v1/public/status`                   | none                         | The data behind the public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                         |
 
-Use the project query parameter on the Marmot and relay diagnostics. There is no browser UI.
+Use the project query parameter on the Marmot and relay diagnostics. The [dashboard and the status page](#dashboard-and-status-page) are the browser views of these routes.
 
 `/v1/status` is the endpoint a second monitor, running outside Cloudflare, should call. Verify `X-Watchdog-Signature` against the raw body with `STATUS_SIGNING_SECRET`. Treat any HTTP status other than 200 as not healthy. `/healthz` only proves the Worker process answered. Neither endpoint proves a phone displayed an alert.
 
@@ -109,6 +113,40 @@ scrape_configs:
 A rule such as `watchdog_monitor_status{status="down"} == 1` alerts on a monitor, and `time() - watchdog_job_last_success_timestamp_seconds{job="checks"} > 300` alerts when the watchdog itself has stopped checking.
 
 On Cloudflare each check writes two more D1 rows than before, one in `check_history` and one in `check_rollups`. Ten monitors on a 60-second interval add about 29,000 row writes a day. The D1 free plan allows 100,000 a day, and a database that reaches its limit refuses every write, including the check results themselves. Set `CHECK_HISTORY=false` to stop recording. The routes then answer with `"recording": false` and whatever was stored before.
+
+## Dashboard and status page
+
+Both pages are built into the binary and the Worker. Each is one HTML document with its style and script inside it. It loads nothing from another host, and its data comes from the JSON routes above.
+
+### Operator dashboard
+
+Open `/dashboard` and paste a token. The page shows every monitor with its state, last check, latency and daily uptime, and a monitor's name opens its recent checks. With the operator token it also lists open incidents, recent closed incidents and failed alerts, and it can:
+
+- acknowledge an open incident, or silence it for 1 hour, 4 hours, 24 hours or 7 days
+- requeue a failed alert
+- send a test alert for a project on one transport
+
+With `STATUS_READ_TOKEN` the page shows the monitors only and says so.
+
+The token stays in that browser tab's session storage until you sign out or close the tab. It is sent as an `Authorization` header and never in a URL or a cookie. Serve the dashboard over HTTPS, and do not paste the operator token on a shared computer. The page itself is public and holds no data, so a reverse proxy or Cloudflare Access can restrict `/dashboard` without affecting the API. Set `DASHBOARD_ENABLED=false` to stop serving it. The API routes stay.
+
+The page refreshes once a minute while its tab is visible. A test alert that the page reports as accepted was accepted by a relay or a service. That does not prove it reached a phone.
+
+### Public status page
+
+The status page is off until you set `PUBLIC_STATUS_PAGE=true`. It shows a monitor only when the catalog marks it `"public": true` and its enable flag is on. The bundled catalog marks none, so turning the page on publishes an empty page until you supply a catalog that does. In the [shop example](../examples/shop/catalog.json) only the front page is public.
+
+For each public monitor, anyone who can reach `/status` sees:
+
+- the monitor's `name` and its project's `name` from the catalog
+- its state: `operational`, `degraded`, `outage` or `unknown`
+- its uptime over 7, 30 and 90 days and for each of the last 90 UTC days
+
+The page does not show monitor ids, URLs, error codes, incident text, latency or anything about a monitor that is not public. `unknown` covers a monitor that has not been checked, a result older than the stale limit, and `WATCHDOG_ENABLED=false`, so a watchdog that has stopped checking does not go on reporting "operational". Set the heading with `PUBLIC_STATUS_TITLE`.
+
+Uptime on both pages is counted from whole UTC days, as the `7d`, `30d` and `90d` windows are. Days before recording started are shown without a value, and `CHECK_HISTORY=false` leaves the bars empty.
+
+`GET /v1/public/status` needs no token, so its cost is bounded. The answer is built at most once every 30 seconds in each process and is served with `Cache-Control: public, max-age=30`. On Cloudflare the Worker answers `/dashboard`, `/status` and a reused public answer before it opens D1. Each Worker isolate keeps its own copy, so several isolates each read D1 once in 30 seconds. One build reads the monitor states and up to 90 daily totals for each monitor that has been checked: about 900 D1 rows for ten monitors. A dashboard tab reads the same daily totals when it opens, on a manual refresh and every tenth automatic refresh. Put a Cloudflare rate limiting rule or a cache rule on `/v1/public/status` if the page is public and popular.
 
 ## Reading an alert
 

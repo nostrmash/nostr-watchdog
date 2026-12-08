@@ -10,7 +10,7 @@ use watchdog_store::{CheckTotals, IncidentFilter, OperationalStore};
 use crate::http_api::{authorize, json_response, ApiResponse};
 use crate::metrics::{self, MetricsView};
 
-const DAY_MS: i64 = 86_400_000;
+pub(crate) const DAY_MS: i64 = 86_400_000;
 const DEFAULT_CHECKS: i64 = 100;
 const MAX_CHECKS: i64 = 1_000;
 const DEFAULT_INCIDENTS: i64 = 50;
@@ -38,7 +38,7 @@ fn query_value<'a>(query: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
     Ok(None)
 }
 
-fn query_number(query: &str, name: &str) -> Result<Option<i64>, ()> {
+pub(crate) fn query_number(query: &str, name: &str) -> Result<Option<i64>, ()> {
     match query_value(query, name)? {
         Some(value) => value.parse::<i64>().map(Some).map_err(|_| ()),
         None => Ok(None),
@@ -73,6 +73,13 @@ fn utc_date(day_start: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The share of conclusive checks that passed, to six decimal places.
+pub(crate) fn rounded_uptime(totals: &CheckTotals) -> Option<f64> {
+    totals
+        .uptime()
+        .map(|ratio| (ratio * 1_000_000.0).round() / 1_000_000.0)
+}
+
 fn totals_json(totals: &CheckTotals) -> Value {
     json!({
         "checks": totals.checks,
@@ -80,7 +87,7 @@ fn totals_json(totals: &CheckTotals) -> Value {
         "degraded": totals.degraded,
         "down": totals.down,
         "inconclusive": totals.inconclusive,
-        "uptime": totals.uptime().map(|ratio| (ratio * 1_000_000.0).round() / 1_000_000.0),
+        "uptime": rounded_uptime(totals),
         "averageLatencyMs": totals.average_latency_ms(),
         "maxLatencyMs": totals.latency_max_ms,
     })
@@ -272,6 +279,7 @@ pub(crate) async fn metrics_page<S: OperationalStore>(
         body_bytes: text.into_bytes(),
         signature: None,
         content_type: metrics::CONTENT_TYPE,
+        headers: Vec::new(),
     }
 }
 

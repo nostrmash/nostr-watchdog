@@ -10,7 +10,8 @@ use watchdog_core::status::{StatusSnapshot, VendorView};
 use crate::model::{
     CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
     HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MarmotProjectRow,
-    MetricsSnapshot, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
+    MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow,
+    VersionRow,
 };
 use crate::request::{
     CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
@@ -187,6 +188,12 @@ pub trait OperationalStore {
         monitor_id: &str,
         from_day: i64,
     ) -> Result<Vec<DayTotals>, StoreError>;
+    /// The daily totals of every monitor from the UTC day `from_day`, grouped
+    /// by monitor and oldest first within each.
+    async fn all_daily_totals(&self, from_day: i64)
+        -> Result<Vec<(String, DayTotals)>, StoreError>;
+    /// The stored state of every monitor that has been checked.
+    async fn monitor_gauges(&self) -> Result<Vec<MonitorGauge>, StoreError>;
     async fn list_incidents(
         &self,
         filter: &IncidentFilter<'_>,
