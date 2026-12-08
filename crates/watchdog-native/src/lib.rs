@@ -1,4 +1,4 @@
-//! Native Nostr Watchdog. No Cloudflare account is required.
+//! Native Watchdog. No Cloudflare account is required.
 
 use std::collections::HashMap;
 

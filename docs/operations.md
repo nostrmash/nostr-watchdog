@@ -106,7 +106,7 @@ Only monitors that are switched on have series. A monitor that has not been chec
 
 ```yaml
 scrape_configs:
-  - job_name: nostr-watchdog
+  - job_name: watchdog
     scheme: https
     metrics_path: /metrics
     authorization:

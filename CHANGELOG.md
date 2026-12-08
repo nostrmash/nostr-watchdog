@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Rename the public product to Watchdog by NostrMash. The native binary remains `nostr-watchdog`, and the published v0.3.0 image remains `ghcr.io/nostrmash/nostr-watchdog:0.3.0`.
 - Give release, advisory, and transport-failure notices the same alert frame as incidents.
 - Use one version, `0.3.0`, for every crate in the three Cargo workspaces. They previously reported `1.0.0-dev` and `0.1.0`.
 - Fail CI on any clippy warning.

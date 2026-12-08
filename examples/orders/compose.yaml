@@ -1,6 +1,6 @@
 services:
   watchdog:
-    image: ${WATCHDOG_IMAGE:-nostr-watchdog:local}
+    image: ${WATCHDOG_IMAGE:-watchdog:local}
     build:
       context: ../..
     platform: linux/amd64

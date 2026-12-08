@@ -1,6 +1,6 @@
 # Architecture
 
-Nostr Watchdog is one monitoring service with two process shapes. The domain rules live once, in `watchdog-core`. The native binary and the Worker both call `watchdog-engine`. The Worker storage is D1. The native storage is SQLite. MDK state is not in either of those databases.
+Watchdog is one monitoring service with two process shapes. The domain rules live once, in `watchdog-core`. The native binary and the Worker both call `watchdog-engine`. The Worker storage is D1. The native storage is SQLite. MDK state is not in either of those databases.
 
 ```text
 watchdog-core          decisions, URL policy, incident transitions, alert text

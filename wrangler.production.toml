@@ -1,12 +1,26 @@
-name = "nostr-watchdog"
+# Production Worker for the existing NostrMash deployment.
+# Fresh installations use wrangler.install.example.toml, which creates a new
+# D1 database and a new MarmotSender namespace. This file must not be copied
+# for that purpose.
+#
+# The first deploy of `watchdog` transfers the existing MarmotSender namespace
+# from `nostr-watchdog`. Wrangler applies `marmot-transfer-v1` once. Keep the
+# tag in this file. Do not replace it with new_sqlite_classes, and do not add
+# a deleted_classes entry for MarmotSender.
+#
+# That first deploy also has to pass every secret listed below in
+# --secrets-file. Wrangler refuses the deploy while `watchdog` does not exist
+# and those secrets are absent, before it uploads the script or moves the
+# namespace. Remove the cron triggers from `nostr-watchdog` before that deploy
+# so only one scheduler runs. See docs/deployment.md.
+
+name = "watchdog"
 account_id = "9f65435f3bc2df9dee3cb9aeb02da2f4"
 main = "crates/watchdog-worker/production.mjs"
 compatibility_date = "2026-11-22"
 compatibility_flags = ["nodejs_compat", "disallow_importable_env"]
 workers_dev = true
 preview_urls = true
-# The existing production monitoring, recipients and transport rollout flags
-# are managed on the Worker. Preserve them across code deployments.
 keep_vars = true
 
 [limits]
@@ -23,17 +37,71 @@ head_sampling_rate = 1
 enabled = true
 head_sampling_rate = 1
 
+[[routes]]
+pattern = "watchdog.nostrmash.com"
+custom_domain = true
+
 [triggers]
 crons = ["* * * * *", "0 * * * *"]
 
 [vars]
 ENVIRONMENT = "production"
-ENABLE_NOSTRMASH_PRIMAL = "true"
-MARMOT_BOOTSTRAP_RELAYS = "wss://nos.lol,wss://relay.primal.net"
+WATCHDOG_ENABLED = "true"
+ALERTS_ENABLED = "true"
+ADMIN_NPUB = "npub1gytxq5nvgxdx3c8lk2wahxthn9s0dfnd4pyvcca32wdv2mk0jz9sprxxh6"
+PROJECT_RECIPIENTS = "{}"
+PRIVATE_NETWORK_PROFILE = "false"
+CHECK_CONCURRENCY = "4"
+CHECK_TIMEOUT_MS = "5000"
+FAILURE_THRESHOLD = ""
+RECOVERY_THRESHOLD = ""
+RELAY_LIST_TTL_SECONDS = "3600"
+HEARTBEAT_MAX_SKEW_SECONDS = "300"
+HEARTBEAT_MAX_BODY_BYTES = "4096"
+HEARTBEAT_STALE_SECONDS = "180"
+HEARTBEAT_PROGRESS_SECONDS = "600"
+CRITICAL_REMINDER_SECONDS = "14400"
+UNKNOWN_THRESHOLD = "5"
+DELIVERY_CLAIM_MS = "120000"
+SCHEDULER_STALE_SECONDS = "180"
+TELEGRAM_CRITICAL_MODE = "dual"
+BOOTSTRAP_RELAYS = "wss://purplepag.es,wss://nostr.wine"
+GITHUB_API_BASE = "https://api.github.com"
+RUNBOOK_BASE_URL = ""
 MARMOT_ALLOW_LOOPBACK = "0"
+MARMOT_BOOTSTRAP_RELAYS = "wss://nos.lol,wss://relay.primal.net"
+NOTIFY_SMARTFLOWSOCIAL_MARMOT = "true"
+NOTIFY_NOSTRMASH_MARMOT = "true"
+ENABLE_SFS_WEB = "true"
+SFS_WEB_READY_URL = "https://app.smartflow.social/healthcheck"
+ENABLE_SFS_WORKER = "true"
+ENABLE_SFS_BLOSSOM = "true"
+SFS_BLOSSOM_READY_URL = "https://blossom-api.smartflow.social/ready"
+ENABLE_SFS_BLASTR = "true"
+SFS_BLASTR_READY_URL = "https://blastr.smartflow.social/ready"
+ENABLE_SFS_ALBY = "true"
+ALBY_BASE_URL = "https://my.albyhub.com"
+ALBY_ROUTING_PROFILE = "alby_cloud"
+ALBY_HUB_NAME = "nwcec294efc4b"
+ALBY_HUB_REGION = "fra"
+ENABLE_SFS_BTCPAY = "true"
+BTCPAY_BASE_URL = "https://btcpay.naranatural.com"
+ENABLE_NOSTRMASH_API = "true"
+NOSTRMASH_API_READY_URL = "https://api.nostrmash.com/ready"
+ENABLE_NOSTRMASH_INGESTOR = "true"
+ENABLE_NOSTRMASH_WORKER = "true"
+ENABLE_NOSTRMASH_PRIMAL = "true"
+ENABLE_NOSTRMASH_READ_GATEWAY = "false"
+NOSTRMASH_READ_GATEWAY_URL = ""
+ENABLE_NOSTRMASH_PUBLISH_GATEWAY = "false"
+NOSTRMASH_PUBLISH_GATEWAY_URL = ""
+ENABLE_NOSTRMASH_READ_GATEWAY_DEEP = "false"
+NOSTRMASH_READ_GATEWAY_DEEP_URL = ""
+ENABLE_NOSTRMASH_PUBLISH_GATEWAY_DEEP = "false"
+NOSTRMASH_PUBLISH_GATEWAY_DEEP_URL = ""
 
 [secrets]
-required = ["OPERATOR_TOKEN", "STATUS_READ_TOKEN", "STATUS_SIGNING_SECRET", "HEARTBEAT_KEYS", "SFS_BOT_NSEC", "NOSTRMASH_BOT_NSEC", "MARMOT_OPERATOR_TOKEN", "MARMOT_STORAGE_KEY"]
+required = ["OPERATOR_TOKEN", "STATUS_READ_TOKEN", "STATUS_SIGNING_SECRET", "HEARTBEAT_KEYS", "HEARTBEAT_KEYS_PREVIOUS", "SFS_BOT_NSEC", "NOSTRMASH_BOT_NSEC", "MARMOT_OPERATOR_TOKEN", "MARMOT_STORAGE_KEY", "ALBY_AUTH_TOKEN", "BTCPAY_API_KEY", "GITHUB_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_IDS"]
 
 [[d1_databases]]
 binding = "DB"
@@ -46,9 +114,9 @@ name = "MARMOT_SENDER"
 class_name = "MarmotSender"
 
 [[migrations]]
-tag = "marmot-consolidation-v1"
+tag = "marmot-transfer-v1"
 
 [[migrations.transferred_classes]]
 from = "MarmotSender"
-from_script = "nostr-watchdog-marmot"
+from_script = "nostr-watchdog"
 to = "MarmotSender"

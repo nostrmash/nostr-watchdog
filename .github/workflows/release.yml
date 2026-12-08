@@ -28,6 +28,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The repository name is the image name. nostrmash/watchdog publishes
+          # ghcr.io/nostrmash/watchdog. v0.3.0 remains ghcr.io/nostrmash/nostr-watchdog.
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG#v}"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
           docker build --platform linux/amd64 --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t "$image" .

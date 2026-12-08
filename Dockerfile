@@ -44,6 +44,10 @@ COPY --from=image-test-driver-build /out/fixture_exchange /out/fixture_exchange
 ENTRYPOINT ["/out/fixture_exchange"]
 
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.title="Watchdog" \
+    org.opencontainers.image.description="Infrastructure monitoring with encrypted Nostr alerts." \
+    org.opencontainers.image.source="https://github.com/nostrmash/watchdog" \
+    org.opencontainers.image.licenses="Unlicense"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

@@ -211,7 +211,7 @@ async fn op_send(session: &Session, project: &str, command: &Command, operation_
             view["blockedBy"] = json!("migration_target_not_ready");
             return Ok(view);
         }
-        (migration_test_id(id), target, format!("Nostr Watchdog {project} conversation migration test ({id})."))
+        (migration_test_id(id), target, format!("Watchdog {project} conversation migration test ({id})."))
     } else {
         if operation.starts_with("migration-test:") {
             return Err("operation id is reserved for migration".into());

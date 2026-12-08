@@ -92,10 +92,7 @@ fn document(title: &str, view: &str, indexed: bool) -> String {
 /// The HTML of one page, or 404 when the deployment has turned it off.
 pub fn page(settings: &Settings, page: Page) -> ApiResponse {
     let (enabled, html) = match page {
-        Page::Dashboard => (
-            settings.dashboard,
-            document("Nostr Watchdog", "operator", false),
-        ),
+        Page::Dashboard => (settings.dashboard, document("Watchdog", "operator", false)),
         Page::Status => (
             settings.public_status_page,
             document(&settings.public_status_title, "public", true),
@@ -559,7 +556,7 @@ mod tests {
         let dashboard = page(&settings(&[]), Page::Dashboard);
         assert!(html(&dashboard).contains("<body data-view=\"operator\">"));
         assert!(html(&dashboard).contains("<meta name=\"robots\" content=\"noindex\">"));
-        assert!(html(&dashboard).contains("<title>Nostr Watchdog</title>"));
+        assert!(html(&dashboard).contains("<title>Watchdog</title>"));
 
         let status = page(&settings(&[("PUBLIC_STATUS_PAGE", "true")]), Page::Status);
         assert!(html(&status).contains("<body data-view=\"public\">"));

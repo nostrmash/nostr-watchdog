@@ -334,7 +334,7 @@ import json, sys
 from pathlib import Path
 persist = Path(sys.argv[1])
 for name, view, title in (
-    ("dashboard", "operator", "Nostr Watchdog"),
+    ("dashboard", "operator", "Watchdog"),
     ("status-page", "public", "Runtime fixture status"),
 ):
     headers = (persist / f"{name}.headers").read_text().lower()

@@ -4,7 +4,7 @@
 # Set `name` to the Worker name you want. If Wrangler has access to more than
 # one account, add `account_id` at the top level.
 
-name = "nostr-watchdog"
+name = "watchdog"
 main = "crates/watchdog-worker/production.mjs"
 compatibility_date = "2026-11-22"
 compatibility_flags = ["nodejs_compat", "disallow_importable_env"]
@@ -35,7 +35,7 @@ required = ["OPERATOR_TOKEN", "MARMOT_OPERATOR_TOKEN", "MARMOT_STORAGE_KEY"]
 # Paste the ID that `wrangler d1 create` prints.
 [[d1_databases]]
 binding = "DB"
-database_name = "nostr-watchdog"
+database_name = "watchdog"
 database_id = "replace-with-your-d1-database-id"
 migrations_dir = "migrations"
 
