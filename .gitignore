@@ -4,6 +4,7 @@ node_modules/
 probes/mls-durable/build/
 .wrangler/
 .dev.vars
+wrangler.install.toml
 .setup-secrets.json
 .setup-public.txt
 dist/

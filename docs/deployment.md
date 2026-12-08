@@ -40,15 +40,15 @@ After state loss or a point-in-time restore, suspend Marmot delivery until the o
 
 ### Docker
 
-The [Orders walkthrough](../examples/orders/README.md) uses the versioned image, a mounted service catalog and an isolated fixture. To build the Linux amd64 image from source, run the following.
+The [Orders walkthrough](../examples/orders/README.md) uses the versioned image, a mounted service catalog and an isolated fixture. To build the image from source on a Linux amd64 or arm64 host, run the following.
 
 ```bash
-docker build --platform linux/amd64 -t nostr-watchdog:local .
+docker build -t nostr-watchdog:local .
 docker run --rm -p 127.0.0.1:8787:8787 -v watchdog-data:/data \
   --env-file /path/to/isolated-watchdog.env nostr-watchdog:local
 ```
 
-The shipped image supports Linux amd64. It runs as UID 10001 with `/data/watchdog.sqlite`, `/data/marmot`, and the helper at `/usr/local/bin/watchdog-marmot`. Keep the same volume when replacing a container. Keep these paths together for backup and recovery. Odin and the Rust toolchain stay in build stages. The optional `image-test-driver` stage builds the independent MDK qualification driver used in CI.
+The published image is Linux amd64. A source build produces an image for the architecture of the build host, and CI builds and tests both amd64 and arm64. The image runs as UID 10001 with `/data/watchdog.sqlite`, `/data/marmot`, and the helper at `/usr/local/bin/watchdog-marmot`. Keep the same volume when replacing a container. Keep these paths together for backup and recovery. Odin and the Rust toolchain stay in build stages. The optional `image-test-driver` stage builds the independent MDK qualification driver used in CI.
 
 ## Cloudflare install
 
@@ -69,51 +69,13 @@ pnpm exec wrangler login
 
 ### Create the configuration and database
 
-Save this example as `wrangler.install.toml` in the repository root. Set `name` to the Worker name you want in your account. If Wrangler has access to multiple accounts, add the intended `account_id` at the top level. The `marmot-v1` migration creates a namespace for this install.
+Copy the tracked example to `wrangler.install.toml` in the repository root. Git ignores the copy.
 
-```toml
-name = "nostr-watchdog"
-main = "crates/watchdog-worker/production.mjs"
-compatibility_date = "2026-11-22"
-compatibility_flags = ["nodejs_compat", "disallow_importable_env"]
-workers_dev = true
-preview_urls = false
-
-[limits]
-cpu_ms = 30000
-
-[observability]
-enabled = true
-
-[triggers]
-crons = ["* * * * *", "0 * * * *"]
-
-[vars]
-ENVIRONMENT = "production"
-WATCHDOG_ENABLED = "true"
-ALERTS_ENABLED = "false"
-ENABLE_NIP17 = "false"
-ENABLE_MARMOT = "false"
-MARMOT_ALLOW_LOOPBACK = "0"
-MARMOT_BOOTSTRAP_RELAYS = "wss://nos.lol,wss://relay.primal.net"
-
-[secrets]
-required = ["OPERATOR_TOKEN", "MARMOT_OPERATOR_TOKEN", "MARMOT_STORAGE_KEY"]
-
-[[d1_databases]]
-binding = "DB"
-database_name = "nostr-watchdog"
-database_id = "replace-with-your-d1-database-id"
-migrations_dir = "migrations"
-
-[[durable_objects.bindings]]
-name = "MARMOT_SENDER"
-class_name = "MarmotSender"
-
-[[migrations]]
-tag = "marmot-v1"
-new_sqlite_classes = ["MarmotSender"]
+```bash
+cp wrangler.install.example.toml wrangler.install.toml
 ```
+
+Set `name` to the Worker name you want in your account. If Wrangler has access to multiple accounts, add the intended `account_id` at the top level. The `marmot-v1` migration creates a namespace for this install.
 
 Create the D1 database, then paste its returned ID into `database_id`.
 

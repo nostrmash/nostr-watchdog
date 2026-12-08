@@ -1,6 +1,6 @@
 # Isolated workerd fixture. Do not deploy this file.
 # PRIVATE_NETWORK_PROFILE is set only here so the probe may call the local fixture.
-# Production and wrangler.rust-local.toml do not set it.
+# Production and wrangler.toml do not set it.
 
 name = "nostr-watchdog-runtime-test"
 main = "crates/watchdog-worker/build/worker/shim.mjs"
