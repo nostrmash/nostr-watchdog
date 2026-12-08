@@ -294,7 +294,7 @@
   ];
 
   const MONITOR_COLUMNS = [
-    ["Status", ""],
+    ["Status", "status"],
     ["Monitor", ""],
     ["Last check", "num wide"],
     ["Latency", "num right wide"],
@@ -346,6 +346,8 @@
     message: null,
     loadError: "",
     busy: false,
+    /* One operator action at a time, so a double click cannot start two windows. */
+    acting: false,
     refreshes: 0,
     test: { projectId: "", transport: "nip17", result: null },
   };
@@ -497,7 +499,10 @@
   }
 
   async function act(label, done, path, body) {
+    if (state.acting) return;
+    state.acting = true;
     state.message = null;
+    render();
     try {
       const result = await api(path, { method: "POST", body });
       if (result.status === 401) {
@@ -520,8 +525,12 @@
         render();
       }
     }, 8000);
-    await refresh(false);
-    render();
+    try {
+      await refresh(false);
+    } finally {
+      state.acting = false;
+      render();
+    }
   }
 
   function testOutcome(id, delivery) {
@@ -633,15 +642,17 @@
   }
 
   function summary(monitors) {
-    const count = (status) => monitors.filter((monitor) => monitor.status === status).length;
+    /* A monitor in a window is counted once, under maintenance, whatever its last result was. */
+    const running = monitors.filter((monitor) => !monitor.maintenance);
+    const count = (status) => running.filter((monitor) => monitor.status === status).length;
+    const paused = monitors.length - running.length;
     const tiles = [
       tile("ok", count("healthy"), "Healthy"),
       tile("warn", count("degraded") + count("misconfigured"), "Degraded or misconfigured"),
       tile("bad", count("down"), "Down"),
       tile("", count("unknown"), "Unknown"),
+      tile("info", paused, "In maintenance"),
     ];
-    const paused = monitors.filter((monitor) => monitor.maintenance).length;
-    if (paused > 0) tiles.push(tile("info", paused, "In maintenance"));
     if (state.operator) {
       tiles.push(tile("bad", state.openIncidents.length, "Open incidents"));
       tiles.push(tile("warn", state.failed.length, "Failed alerts"));
@@ -676,6 +687,7 @@
               type: "button",
               "data-key": "maintenance-end:" + item.id,
               text: item.active ? "End now" : "Cancel",
+              disabled: state.acting,
               onclick: () =>
                 act(
                   "Ending the window",
@@ -688,12 +700,14 @@
           : null,
       ),
     );
+    const heading = el("h3", { text: "Maintenance" });
     if (!state.operator)
-      return lines.length > 0 ? el("div", { class: "maintenance" }, lines) : null;
+      return lines.length > 0 ? el("div", { class: "maintenance" }, heading, lines) : null;
     const minutes = state.maintenance[monitor.id] || MAINTENANCE_CHOICES[1][0];
     return el(
       "div",
       { class: "maintenance" },
+      heading,
       lines,
       el(
         "div",
@@ -715,6 +729,7 @@
           type: "button",
           "data-key": "maintenance-start:" + monitor.id,
           text: "Start maintenance",
+          disabled: state.acting,
           onclick: () =>
             act(
               "Starting maintenance",
@@ -787,7 +802,7 @@
           monitor.stale ? el("div", { class: "small muted", text: "stale" }) : null,
           monitor.maintenance
             ? el("div", {
-                class: "small muted",
+                class: "small muted until",
                 text: "until " + clock(monitor.maintenance.endsAt),
               })
             : null,
@@ -914,7 +929,7 @@
           type: "button",
           "data-key": "ack:" + incident.id,
           text: "Acknowledge",
-          disabled: typeof incident.ackedAt === "number",
+          disabled: state.acting || typeof incident.ackedAt === "number",
           onclick: () =>
             act(
               "Acknowledge",
@@ -927,6 +942,7 @@
           type: "button",
           "data-key": "silence:" + incident.id,
           text: "Silence",
+          disabled: state.acting,
           onclick: () =>
             act(
               "Silence",
@@ -993,6 +1009,7 @@
                   type: "button",
                   "data-key": "retry:" + alert.id,
                   text: "Retry",
+                  disabled: state.acting,
                   onclick: () =>
                     act(
                       "Retry",
