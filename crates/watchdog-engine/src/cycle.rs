@@ -257,6 +257,7 @@ async fn apply_probe<S: OperationalStore>(
             now,
             notices: &next.notices,
             alerts: &alerts,
+            record_history: settings.check_history,
         })
         .await?;
     Ok(outcome)

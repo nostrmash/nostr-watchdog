@@ -20,6 +20,9 @@ Apply the files in order. Track the applied versions in each environment. Take a
 | `0010_lifecycle.sql`            | Reconciliation and claim metadata.                                             |
 | `0011_delivery_fencing.sql`     | Authoritative counters and fallback fences.                                    |
 | `0012_transport_evidence.sql`   | Sanitized evidence and timestamps.                                             |
+| `0013_check_history.sql`        | Per-check history and daily totals for uptime.                                 |
+
+A build refuses to run against a database that is missing one of its migrations: every route except `/healthz` answers `schema_not_ready` with HTTP 503 and the scheduled cycle does not start. On Cloudflare, apply pending migrations with `wrangler d1 migrations apply` before deploying a build that adds one. The native process applies them itself when it opens the database.
 
 Apply the full migration history to a new database. Before updating a populated database, verify its migration ledger and back it up. After applying pending migrations, check the monitor, heartbeat, incident, outbox, and scheduler records. Preserve existing operation IDs, destinations, and signed events.
 

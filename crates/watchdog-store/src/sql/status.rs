@@ -4,6 +4,14 @@ statements! {
     /// The stored status of every monitor.
     MONITOR_STATES = "SELECT monitor_id, status, last_check_at FROM monitor_state";
 
+    /// What the metrics page reports for every monitor.
+    MONITOR_GAUGES = "SELECT monitor_id, project_id, status, last_check_at, last_success_at,
+       last_latency_ms, consecutive_failures FROM monitor_state";
+
+    /// Outbox rows counted per destination and state.
+    OUTBOX_COUNTS = "SELECT destination, state, COUNT(*) AS count FROM alert_outbox
+GROUP BY destination, state";
+
     /// The last run of every scheduled job.
     SCHEDULER_RUNS = "SELECT job_name, last_started_at, last_finished_at, last_success_at, last_error FROM scheduler_runs";
 

@@ -25,6 +25,16 @@ pub struct CheckCommit<'a> {
     pub now: i64,
     pub notices: &'a [Notice],
     pub alerts: &'a [AlertDraft],
+    /// Whether to add this check to the monitor's history and daily totals.
+    pub record_history: bool,
+}
+
+/// Which incidents to list. `None` matches every status or every monitor.
+#[derive(Clone, Copy, Debug)]
+pub struct IncidentFilter<'a> {
+    pub status: Option<&'a str>,
+    pub monitor_id: Option<&'a str>,
+    pub limit: i64,
 }
 
 /// A verified signed heartbeat.

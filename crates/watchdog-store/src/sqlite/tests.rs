@@ -64,6 +64,7 @@ fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() 
                 now,
                 notices: &next.notices,
                 alerts: &alerts,
+                record_history: true,
             })
             .unwrap();
         assert!(outcome.committed);
@@ -80,6 +81,7 @@ fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() 
             now: 3,
             notices: &[],
             alerts: &[],
+            record_history: true,
         })
         .unwrap();
     assert!(!stale.committed);
@@ -901,7 +903,8 @@ fn an_acknowledged_incident_does_not_accept_a_stale_reminder() {
                     check: &result,
                     now,
                     notices: &next.notices,
-                    alerts: &alerts
+                    alerts: &alerts,
+                    record_history: true,
                 })
                 .unwrap()
                 .committed
@@ -949,7 +952,8 @@ fn an_acknowledged_incident_does_not_accept_a_stale_reminder() {
                 check: &result,
                 now: 100,
                 notices: std::slice::from_ref(&remind),
-                alerts: std::slice::from_ref(&reminder)
+                alerts: std::slice::from_ref(&reminder),
+                record_history: true,
             })
             .unwrap()
             .committed
@@ -1004,6 +1008,7 @@ fn reminder_after_ack(store: &SqliteStore, loaded: &LoadedMemory, incident_id: &
             now: 120,
             notices: &[remind],
             alerts: &[reminder],
+            record_history: true,
         })
         .unwrap()
         .committed
@@ -1571,7 +1576,7 @@ fn an_interrupted_migration_does_not_leave_the_new_columns() {
     tx.execute_batch(last_sql).unwrap();
     tx.rollback().unwrap();
     let missing = conn
-        .prepare("SELECT push_event_id FROM alert_outbox")
+        .prepare("SELECT error_class FROM check_history")
         .is_err();
     assert!(missing);
     let tx = conn.unchecked_transaction().unwrap();

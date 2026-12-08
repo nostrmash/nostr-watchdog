@@ -35,7 +35,7 @@ Canonical message and push states are defined in [delivery-states.md](delivery-s
 
 ## State
 
-SQLite (native) and D1 use migrations `0001` through `0012`. `0006` is left as it was. `0007` adds the push-record identity `(group, member, leaf, platform, server)` and does not treat a fingerprint as a primary key. `0008` through `0012` are additive and are described in [internal/hardening.md](internal/hardening.md). The application database is plaintext, mode `0600` on Unix. It stores operational rows and Marmot metadata. MLS private keys stay in the helper's SQLCipher database. Push-token plaintext is not stored here.
+SQLite (native) and D1 use migrations `0001` through `0013`. `0006` is left as it was. `0007` adds the push-record identity `(group, member, leaf, platform, server)` and does not treat a fingerprint as a primary key. `0008` through `0012` are additive and are described in [internal/hardening.md](internal/hardening.md). `0013` adds the check history and daily totals behind the uptime routes. The application database is plaintext, mode `0600` on Unix. It stores operational rows and Marmot metadata. MLS private keys stay in the helper's SQLCipher database. Push-token plaintext is not stored here.
 
 Claim tokens fence outbox updates. A stale claimant cannot finish or replace an envelope. Gift-wrap JSON is written only while `envelope_json` is null. Delivery is at least once. It is not exactly once. A lost response after a relay accepted an event can be retried and the relay may see a duplicate of the same event id.
 

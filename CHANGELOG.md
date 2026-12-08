@@ -17,6 +17,8 @@
 - Add a webhook transport on both runtimes. `WEBHOOKS` maps a project to an HTTPS endpoint that receives each alert as signed JSON, as a Slack message, or as a PagerDuty event that the recovery resolves. Route it with `NOTIFY_<PROJECT>_WEBHOOK` and stop it with `EMERGENCY_DISABLE_WEBHOOK`.
 - Run native check cycles every 10 seconds when an enabled monitor has an interval under a minute.
 - Check a monitor whose cycle starts slightly early in its interval. A cycle that started even a millisecond before the interval had passed skipped the monitor until the next cycle, so a 60-second monitor could be checked every two minutes.
+- Record every check and keep daily totals. `GET /v1/monitors/<id>/history` lists a monitor's recent checks and `GET /v1/monitors/<id>/uptime` reports uptime and latency for the last 24 hours, 7, 30 and 90 days. Individual checks are kept for 7 days and daily totals for 400. This adds migration `0013_check_history.sql`: on Cloudflare, run `wrangler d1 migrations apply` before deploying, or the Worker answers `schema_not_ready`. Each check now writes two more D1 rows; set `CHECK_HISTORY=false` to stop recording.
+- Add `GET /v1/incidents`, which lists open and closed incidents, and `GET /metrics`, which reports monitor, incident, outbox and scheduler state in the Prometheus text format. `STATUS_READ_TOKEN` now also reads monitor history, uptime and metrics.
 - Record a committed Marmot conversation migration on the native runtime after an alert has been delivered. The commit succeeded in the helper but the operator route answered `migration_projection_pending`, because a delivery clears the recorded conversation id and the update required it to match.
 
 ## 0.3.0 - 2026-12-07

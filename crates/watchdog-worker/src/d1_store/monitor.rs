@@ -72,6 +72,7 @@ impl D1Store<'_> {
             now,
             notices,
             alerts,
+            record_history,
         } = *commit;
         let next_generation = previous_generation + 1;
         let commit_token = uuid::Uuid::new_v4().to_string();
@@ -107,6 +108,33 @@ impl D1Store<'_> {
             ],
         )?;
         let mut statements = vec![state];
+        if record_history {
+            let status = check.status.as_str();
+            statements.push(self.prepare(
+                sql::history::RECORD_ROLLUP,
+                &[
+                    text(monitor_id),
+                    number(sql::history::day_of(now)),
+                    text(status),
+                    optional_number(check.latency_ms),
+                    number(next_generation),
+                    text(&commit_token),
+                    number(now),
+                ],
+            )?);
+            statements.push(self.prepare(
+                sql::history::RECORD_CHECK,
+                &[
+                    text(monitor_id),
+                    number(now),
+                    text(status),
+                    optional_number(check.latency_ms),
+                    optional_text(check.error_class.as_deref()),
+                    number(next_generation),
+                    text(&commit_token),
+                ],
+            )?);
+        }
         for item in notices {
             let statement = match item.event {
                 NoticeEvent::Open => self.prepare(

@@ -14,13 +14,14 @@ mod sqlite;
 
 pub use contract::OperationalStore;
 pub use model::{
-    ClaimOwnership, CommitOutcome, FailedAlert, HeartbeatStored, HeartbeatWrite, LoadedMemory,
-    MarmotDiagnostics, MarmotProjectRow, OnboardReceipt, OutboxLabels, OutboxRow, RetryMode,
-    StoreError, UpstreamRow, VersionRow, INVALID_ROW_ERROR,
+    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
+    HeartbeatStored, HeartbeatWrite, IncidentRecord, LabelledCount, LoadedMemory,
+    MarmotDiagnostics, MarmotProjectRow, MetricsSnapshot, MonitorGauge, OnboardReceipt,
+    OutboxLabels, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow, INVALID_ROW_ERROR,
 };
 pub use request::{
-    CheckCommit, ClaimKind, Completion, DeliveryFinish, HeartbeatReport, OutboxClaim,
-    TransportReport, VendorCommit,
+    CheckCommit, ClaimKind, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter,
+    OutboxClaim, TransportReport, VendorCommit,
 };
 pub use schema::{
     schema_status, MIGRATIONS, REQUIRED_COLUMNS, REQUIRED_INDEXES, REQUIRED_TABLES, SCHEMA_VERSION,

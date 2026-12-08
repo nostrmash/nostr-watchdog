@@ -19,6 +19,7 @@ macro_rules! statements {
 }
 
 pub mod heartbeat;
+pub mod history;
 pub mod incident;
 pub mod lease;
 pub mod marmot;
@@ -40,6 +41,10 @@ pub mod retention {
     pub const CLOSED_INCIDENT_MS: i64 = 90 * DAY_MS;
     /// Release and advisory feed responses.
     pub const UPSTREAM_MS: i64 = 7 * DAY_MS;
+    /// Individual check results.
+    pub const CHECK_HISTORY_MS: i64 = 7 * DAY_MS;
+    /// Daily check totals.
+    pub const CHECK_ROLLUP_MS: i64 = 400 * DAY_MS;
 }
 
 /// The retention deletes for one prune at `now`, each with the values it binds.
@@ -58,6 +63,14 @@ pub fn prune_plan(now: i64) -> Vec<(&'static str, Vec<i64>)> {
             vendor::PRUNE_UPSTREAM,
             vec![now - retention::UPSTREAM_MS, now],
         ),
+        (
+            history::PRUNE_CHECKS,
+            vec![now - retention::CHECK_HISTORY_MS],
+        ),
+        (
+            history::PRUNE_ROLLUPS,
+            vec![now - retention::CHECK_ROLLUP_MS],
+        ),
     ]
 }
 
@@ -65,6 +78,7 @@ pub fn prune_plan(now: i64) -> Vec<(&'static str, Vec<i64>)> {
 pub fn all() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
     [
         ("heartbeat", heartbeat::ALL),
+        ("history", history::ALL),
         ("incident", incident::ALL),
         ("lease", lease::ALL),
         ("marmot", marmot::ALL),

@@ -11,15 +11,18 @@ use rusqlite::{params, Connection, OptionalExtension};
 use watchdog_core::domain::Destination;
 
 use crate::model::{
-    ClaimOwnership, CommitOutcome, FailedAlert, HeartbeatStored, HeartbeatWrite, LoadedMemory,
-    MarmotProjectRow, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
+    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
+    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MarmotProjectRow,
+    MetricsSnapshot, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
 };
 use crate::request::{
-    CheckCommit, Completion, DeliveryFinish, HeartbeatReport, OutboxClaim, VendorCommit,
+    CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
+    VendorCommit,
 };
 use crate::{sql, OperationalStore};
 
 mod heartbeat;
+mod history;
 mod incident;
 mod lease;
 mod marmot;
@@ -394,6 +397,37 @@ impl OperationalStore for SqliteStore {
     async fn count_delivery_pressure(&self, now: i64) -> Result<(i64, i64), StoreError> {
         SqliteStore::count_delivery_pressure(self, now)
     }
+    async fn recent_checks(
+        &self,
+        monitor_id: &str,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<CheckSample>, StoreError> {
+        SqliteStore::recent_checks(self, monitor_id, before, limit)
+    }
+    async fn check_totals_since(
+        &self,
+        monitor_id: &str,
+        since: i64,
+    ) -> Result<CheckTotals, StoreError> {
+        SqliteStore::check_totals_since(self, monitor_id, since)
+    }
+    async fn daily_totals(
+        &self,
+        monitor_id: &str,
+        from_day: i64,
+    ) -> Result<Vec<DayTotals>, StoreError> {
+        SqliteStore::daily_totals(self, monitor_id, from_day)
+    }
+    async fn list_incidents(
+        &self,
+        filter: &IncidentFilter<'_>,
+    ) -> Result<Vec<IncidentRecord>, StoreError> {
+        SqliteStore::list_incidents(self, filter)
+    }
+    async fn metrics(&self) -> Result<MetricsSnapshot, StoreError> {
+        SqliteStore::metrics(self)
+    }
 }
 
 fn logical_notification_id(dedupe_key: &str) -> String {
@@ -453,5 +487,7 @@ fn is_constraint(error: &rusqlite::Error) -> bool {
     )
 }
 
+#[cfg(test)]
+mod history_tests;
 #[cfg(test)]
 mod tests;

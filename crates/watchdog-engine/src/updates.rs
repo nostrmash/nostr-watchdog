@@ -1203,6 +1203,7 @@ mod tests {
                 now: 1,
                 notices: &[],
                 alerts: &[],
+                record_history: false,
             })
             .unwrap();
         let get = |key: &str| {

@@ -25,7 +25,7 @@ Nostr Watchdog sends operational alerts. Treat the sender keys, operator token, 
 - Relay `OK` is not evidence the operator's phone showed the alert.
 - Native HTTP, Telegram, and relay sockets resolve once, reject private answers unless the monitor explicitly allows them, and connect to that address while TLS still checks the original name. DNS, TCP, TLS, and the body share one deadline. The Worker `fetch` API cannot pin DNS. Its URL policy rejects literal private hosts before the request, which is weaker than the native pin.
 - Discovery relays never receive a signed NIP-42 identity. Publication relays are signed only after they require authentication, and the original event is resent once with the same id.
-- Operator routes require the operator token. The status reader token can read status and cannot acknowledge, silence, or onboard.
+- Operator routes require the operator token. The status reader token can read status, a monitor's check history and uptime, and the metrics page. It cannot list incidents, acknowledge, silence, or onboard.
 - Marmot device tokens are wake capabilities. The cryptographic authority handles them. The operational stores retain sanitized delivery evidence and keep the legacy encrypted-token column unused. External diagnostics expose readiness and relay evidence.
 
 ## Dependencies

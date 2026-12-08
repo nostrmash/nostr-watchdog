@@ -16,6 +16,10 @@
 | `GET /v1/diagnostics/relays?project=<id>` | operator bearer              | Discovered inbox relay URLs and a non-secret error code                                                                                                              |
 | `POST /v1/incidents/:id/ack`              | operator bearer              | Stops reminders for that open incident                                                                                                                               |
 | `POST /v1/incidents/:id/silence`          | operator bearer              | Optional JSON `{ "minutes": 60 }`. Stops reminders until then                                                                                                        |
+| `GET /v1/incidents`                       | operator bearer              | Open and closed incidents, newest first. Optional `status=open` or `closed`, `monitor=<id>`, and `limit` (default 50, at most 200)                                   |
+| `GET /v1/monitors/:monitorId/history`     | operator or read-only bearer | The monitor's recent checks, newest first. Optional `limit` (default 100, at most 1000) and `before`                                                                 |
+| `GET /v1/monitors/:monitorId/uptime`      | operator or read-only bearer | Uptime, check counts and latency for the last 24 hours, 7, 30 and 90 days, and one entry per day                                                                     |
+| `GET /metrics`                            | operator or read-only bearer | Prometheus text format                                                                                                                                               |
 
 Use the project query parameter on the Marmot and relay diagnostics. There is no browser UI.
 
@@ -53,6 +57,58 @@ Use the operator token to read `GET /v1/outbox/<alertId>` after the next minute 
 To test an optional route, explicitly set `transport` to `nip17`, `telegram` or `webhook`. Omitting `transport` selects NIP-17 for compatibility. For NIP-17, `GET /v1/diagnostics/relays?project=<id>` lists the recipient’s discovered inbox relays, and `relay_accepted` means at least one inbox relay accepted the gift wrap.
 
 The Rust status response lists enabled projects with critical monitors and no configured critical route in `delivery.projectsWithoutCriticalRoute`. With alerts enabled, a nonempty list makes status `misconfigured` and readiness returns 503. Telegram in fallback mode needs a selected primary route to create the incident notification that can trigger fallback.
+
+## Check history, uptime and metrics
+
+Every committed check adds one row to the monitor's history and one count to its total for the UTC day. Both are written with the check result, so a check that lost a race to a newer one is not counted. A row holds the time, the status, the latency and the error class. It does not hold the URL, the response or the summary text.
+
+`GET /v1/monitors/<id>/history` returns the individual checks, which are kept for 7 days. When a page is full, `nextBefore` is the value to pass as `before` for the next page.
+
+`GET /v1/monitors/<id>/uptime` returns a `windows` object and a `days` list:
+
+- `24h` is counted from the individual checks of the last 24 hours.
+- `7d`, `30d` and `90d` are sums of daily totals. Each covers that many UTC days ending with today so far. Daily totals are kept for 400 days.
+- `uptime` is the share of conclusive checks that found the service answering, from 0 to 1. `healthy` and `degraded` checks count as answering and `down` checks do not. `unknown` and `misconfigured` checks are reported as `inconclusive` and count on neither side, because they say the watchdog could not judge the service. `uptime` is `null` when no check in the window was conclusive.
+- `averageLatencyMs` and `maxLatencyMs` cover the checks that measured a response.
+
+Uptime here is a share of checks. A monitor checked once a minute that fails one check has lost one minute in that count, whatever the real length of the outage. Use the incident list for when an outage was declared and how long it lasted.
+
+`GET /v1/incidents` lists incidents with their open and close reasons. It needs the operator token: a reason can quote what a service answered. Closed incidents are kept for 90 days.
+
+`GET /metrics` reports stored state as gauges. No check runs when it is scraped.
+
+| Metric                                            | Labels                         | Meaning                                                        |
+| ------------------------------------------------- | ------------------------------ | -------------------------------------------------------------- |
+| `watchdog_monitor_status`                         | `project`, `monitor`, `status` | 1 for the monitor's current status and 0 for each other status |
+| `watchdog_monitor_last_check_timestamp_seconds`   | `project`, `monitor`           | When the monitor was last checked                              |
+| `watchdog_monitor_last_success_timestamp_seconds` | `project`, `monitor`           | When a check last passed                                       |
+| `watchdog_monitor_latency_seconds`                | `project`, `monitor`           | How long the last check took, when it measured a response      |
+| `watchdog_monitor_consecutive_failures`           | `project`, `monitor`           | Failed checks in a row                                         |
+| `watchdog_incidents_open`                         | `project`, `severity`          | Open incidents                                                 |
+| `watchdog_outbox_alerts`                          | `destination`, `state`         | Stored alerts by delivery state                                |
+| `watchdog_job_last_start_timestamp_seconds`       | `job`                          | When a scheduled job last started                              |
+| `watchdog_job_last_success_timestamp_seconds`     | `job`                          | When a scheduled job last finished without an error            |
+| `watchdog_job_last_run_failed`                    | `job`                          | 1 when the job's last run ended with an error                  |
+| `watchdog_checks_enabled`                         | none                           | 0 when `WATCHDOG_ENABLED` is `false`                           |
+| `watchdog_alerts_enabled`                         | none                           | 0 when `ALERTS_ENABLED` is `false`                             |
+| `watchdog_build_info`                             | `version`, `schema`            | Always 1                                                       |
+
+Only monitors that are switched on have series. A monitor that has not been checked yet is `unknown`. Give Prometheus the read-only token, not the operator token:
+
+```yaml
+scrape_configs:
+  - job_name: nostr-watchdog
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      credentials_file: /etc/prometheus/watchdog-read-token
+    static_configs:
+      - targets: ["watchdog.example.com"]
+```
+
+A rule such as `watchdog_monitor_status{status="down"} == 1` alerts on a monitor, and `time() - watchdog_job_last_success_timestamp_seconds{job="checks"} > 300` alerts when the watchdog itself has stopped checking.
+
+On Cloudflare each check writes two more D1 rows than before, one in `check_history` and one in `check_rollups`. Ten monitors on a 60-second interval add about 29,000 row writes a day. The D1 free plan allows 100,000 a day, and a database that reaches its limit refuses every write, including the check results themselves. Set `CHECK_HISTORY=false` to stop recording. The routes then answer with `"recording": false` and whatever was stored before.
 
 ## Reading an alert
 
@@ -101,7 +157,7 @@ If the hourly vendor cycle skips checks, `scheduler.updates.lastError` reports `
 - An `alby_hub` monitor without a read-only token, and a `btcpay` monitor without a read-only server-info key, cannot prove node health, processor availability, or installed version.
 - One slow sample is recorded as latency. A timeout is a failed sample and counts toward the failure threshold.
 - GitHub advisory coverage is the published advisories and release text returned for the configured vendor repositories, plus the checked vendor statements in `crates/watchdog-core/src/security_feed.rs`. A security-related release without an affected range is a review warning.
-- Closed incidents are kept for 90 days, accepted gift wraps for 14 days, and dead letters for 30 days. Open incidents and queued or retrying alerts are not deleted. Heartbeat nonces and expired relay-list cache rows are removed when they expire. Upstream cache rows older than 7 days are removed unless a rate-limit window is still open.
+- Closed incidents are kept for 90 days, accepted gift wraps for 14 days, dead letters for 30 days, individual checks for 7 days, and daily check totals for 400 days. Open incidents and queued or retrying alerts are not deleted. Heartbeat nonces and expired relay-list cache rows are removed when they expire. Upstream cache rows older than 7 days are removed unless a rate-limit window is still open.
 - D1 stores alert plaintext. Marmot relays carry the encrypted conversation message, and optional NIP-17 inbox relays receive a gift wrap. See [security.md](security.md).
 - Production WhiteNoise lock-screen observations are recorded separately from relay evidence. The 100-send iPhone qualification still needs a recorded run. [Marmot push evidence](marmot-push.md)
 - Exactly-once publication to independent relays is not available. The outbox makes the same event retryable and suppresses duplicate incident rows.

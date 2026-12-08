@@ -8,11 +8,13 @@ use watchdog_core::domain::{AlertDraft, Destination};
 use watchdog_core::status::{StatusSnapshot, VendorView};
 
 use crate::model::{
-    ClaimOwnership, CommitOutcome, FailedAlert, HeartbeatStored, HeartbeatWrite, LoadedMemory,
-    MarmotProjectRow, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
+    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
+    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MarmotProjectRow,
+    MetricsSnapshot, OnboardReceipt, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
 };
 use crate::request::{
-    CheckCommit, Completion, DeliveryFinish, HeartbeatReport, OutboxClaim, VendorCommit,
+    CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
+    VendorCommit,
 };
 
 // The trait is deliberately not `Send`: D1 futures are single-threaded, and
@@ -166,4 +168,28 @@ pub trait OperationalStore {
         now: i64,
     ) -> Result<Option<OnboardReceipt>, StoreError>;
     async fn count_delivery_pressure(&self, now: i64) -> Result<(i64, i64), StoreError>;
+    /// The checks of one monitor before `before`, newest first.
+    async fn recent_checks(
+        &self,
+        monitor_id: &str,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<CheckSample>, StoreError>;
+    /// Totals over the individual checks of one monitor since `since`.
+    async fn check_totals_since(
+        &self,
+        monitor_id: &str,
+        since: i64,
+    ) -> Result<CheckTotals, StoreError>;
+    /// The daily totals of one monitor from the UTC day `from_day`, oldest first.
+    async fn daily_totals(
+        &self,
+        monitor_id: &str,
+        from_day: i64,
+    ) -> Result<Vec<DayTotals>, StoreError>;
+    async fn list_incidents(
+        &self,
+        filter: &IncidentFilter<'_>,
+    ) -> Result<Vec<IncidentRecord>, StoreError>;
+    async fn metrics(&self) -> Result<MetricsSnapshot, StoreError>;
 }
