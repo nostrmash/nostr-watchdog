@@ -16,7 +16,7 @@ use watchdog_notify::{
 };
 use watchdog_store::{OperationalStore, OutboxRow};
 
-use crate::cycle::DeliveryOutcome;
+use crate::delivery::DeliveryOutcome;
 
 pub trait RelayIo {
     fn query_inbox(
@@ -299,7 +299,7 @@ mod tests {
     use watchdog_core::clock::ManualClock;
     use watchdog_core::domain::{AlertClass, AlertDraft, Destination, Severity};
     use watchdog_notify::sign_inbox;
-    use watchdog_store::SqliteStore;
+    use watchdog_store::{ClaimKind, OutboxClaim, SqliteStore};
 
     use super::*;
 
@@ -379,15 +379,15 @@ mod tests {
             .insert_alert(&draft("disk is full"), 1_700_000_000_000)
             .unwrap();
         let claimed = store
-            .claim_outbox(
-                1_700_000_000_000,
-                1_700_000_120_000,
-                Some("nostr"),
-                1,
-                "delivery",
-                0,
-                "test",
-            )
+            .claim_outbox(&OutboxClaim {
+                now: 1_700_000_000_000,
+                claim_until: 1_700_000_120_000,
+                destination: Some(Destination::Nostr),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "test",
+            })
             .unwrap();
         let claim = claimed[0].claim_token.clone().unwrap();
         let clock = ManualClock::new(1_700_000_000_000);
@@ -405,15 +405,15 @@ mod tests {
         assert_eq!(published[0].0, "wss://inbox.example");
         assert!(!published[0].1.contains("disk is full"));
         let stored = store.read_envelope("alt_nip17").unwrap().unwrap();
-        let again = store.claim_outbox(
-            clock.unix_ms(),
-            clock.unix_ms() + 120_000,
-            Some("nostr"),
-            1,
-            "delivery",
-            0,
-            "test",
-        );
+        let again = store.claim_outbox(&OutboxClaim {
+            now: clock.unix_ms(),
+            claim_until: clock.unix_ms() + 120_000,
+            destination: Some(Destination::Nostr),
+            limit: 1,
+            kind: ClaimKind::Delivery,
+            oldest: 0,
+            runtime_id: "test",
+        });
         // The first delivery accepted the alert, so it is not claimed again.
         // A retry of the same stored envelope is what the outbox keeps.
         assert!(again.unwrap().is_empty());
@@ -445,15 +445,15 @@ mod tests {
             .insert_alert(&draft("disk is full"), 1_700_000_000_000)
             .unwrap();
         let claimed = store
-            .claim_outbox(
-                1_700_000_000_000,
-                1_700_000_120_000,
-                Some("nostr"),
-                1,
-                "delivery",
-                0,
-                "test",
-            )
+            .claim_outbox(&OutboxClaim {
+                now: 1_700_000_000_000,
+                claim_until: 1_700_000_120_000,
+                destination: Some(Destination::Nostr),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "test",
+            })
             .unwrap();
         let claim = claimed[0].claim_token.clone().unwrap();
         let clock = ManualClock::new(1_700_000_000_000);

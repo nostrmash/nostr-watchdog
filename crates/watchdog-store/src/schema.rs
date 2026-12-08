@@ -4,31 +4,6 @@
 //! the files under `migrations/` with the Wrangler D1 migrator, or the native
 //! process applies them inside a transaction when it opens a database.
 
-pub const MONITOR_OBSERVATIONS_SQL: &str = "SELECT monitors.monitor_id, s.status, s.last_check_at, s.last_error_class,
-                    h.received_at, h.reported_at, h.loop_at, h.progress_changed_at, h.idle
-             FROM (SELECT monitor_id FROM monitor_state UNION SELECT monitor_id FROM heartbeats) AS monitors
-             LEFT JOIN monitor_state s ON s.monitor_id = monitors.monitor_id
-             LEFT JOIN heartbeats h ON h.monitor_id = monitors.monitor_id";
-
-pub const CHECK_SUCCESS_SQL: &str =
-    "SELECT last_success_at FROM scheduler_runs WHERE job_name = 'checks'";
-
-pub const DELIVERY_ERRORS_SQL: &str = "SELECT monitor_id, last_error, COUNT(*) AS count
-    FROM alert_outbox WHERE state IN ('retrying', 'failed') AND last_error IS NOT NULL
-    GROUP BY monitor_id, last_error";
-
-pub const INCIDENT_CONTROL_SQL: &str = "SELECT monitor_id,
-    CASE WHEN ?2 IS NULL THEN acked_at IS NOT NULL ELSE COALESCE(silenced_until >= ?2, 0) END AS applied
-    FROM incidents WHERE id = ?1 AND status = 'open'";
-
-pub const OUTBOX_STATUS_SQL: &str = "SELECT monitor_id, state, COUNT(*) AS count,
-       CASE WHEN alert_class = 'transport_health' THEN project_id END AS transport_project,
-       MIN(CASE WHEN state IN ('queued', 'retrying') AND severity = 'critical'
-                     AND alert_class <> 'test'
-                THEN MIN(created_at, COALESCE(operation_started_at, created_at)) END) AS oldest_critical_pending_at
-FROM alert_outbox
-GROUP BY monitor_id, state, transport_project";
-
 pub const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0001_init",
@@ -81,44 +56,6 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
 ];
 
 pub const SCHEMA_VERSION: &str = "0012_transport_evidence";
-
-/// A row is due for terminal settlement when its immutable start is old enough
-/// or a transport-supplied counter has reached its own budget. `updated_at`
-/// is not an age. A null counter is not zero.
-pub const SETTLEMENT_PREDICATE: &str = "\
-state IN ('queued', 'retrying')
- AND settled_at IS NULL
- AND (claim_until IS NULL OR claim_until < ?1)
- AND (
-   COALESCE(operation_started_at, created_at) < ?1 - 86400000
-   OR (
-     COALESCE(message_state, '') = 'completion_unknown'
-     AND (
-       (auth_ambiguous_reconciles IS NOT NULL AND auth_ambiguous_reconciles >= 4)
-       OR COALESCE(operation_started_at, created_at) < ?1 - 900000
-     )
-   )
-   OR (
-     COALESCE(message_state, '') IN ('accepted_pending', 'prepared')
-     AND (
-       (auth_message_reconciles IS NOT NULL AND auth_message_reconciles >= 8)
-       OR COALESCE(operation_started_at, created_at) < ?1 - 900000
-     )
-   )
-   OR (
-     COALESCE(message_state, '') IN ('relay_accepted', 'accepted')
-     AND (
-       transport_disposition = 'reconcile'
-       OR COALESCE(push_state, '') IN (
-         'unknown', '', 'not_attempted', 'token_unavailable', 'unobservable',
-         'publication_attempted', 'prepared', 'pending'
-       )
-     )
-     AND COALESCE(operation_started_at, created_at) < ?1 - 900000
-   )
-   OR (COALESCE(transport_disposition, '') != 'reconcile'
-       AND COALESCE(push_state, '') IN ('rejected', 'terminal_failure', 'expired'))
- )";
 
 /// Columns the running binary selects. A ledger entry without the column is
 /// not ready. A column without its ledger entry is not ready either.

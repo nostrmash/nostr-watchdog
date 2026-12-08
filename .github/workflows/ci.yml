@@ -84,10 +84,10 @@ jobs:
         with:
           toolchain: "1.100.0"
           targets: wasm32-unknown-unknown
-          components: llvm-tools
+          components: llvm-tools, clippy
 
-      - name: Check the operational Worker
-        run: cargo check --locked -p watchdog-worker --target wasm32-unknown-unknown
+      - name: Check and lint the operational Worker
+        run: cargo clippy --locked -p watchdog-worker --target wasm32-unknown-unknown -- -D warnings
 
       - name: Check the pinned cgka-engine for wasm
         run: cargo check --locked --manifest-path probes/mdk-engine/Cargo.toml --target wasm32-unknown-unknown

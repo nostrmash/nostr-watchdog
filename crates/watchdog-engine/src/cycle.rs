@@ -1,72 +1,61 @@
+//! The check cycle: probe what is due, decide, and commit the result with its alerts.
+
 use std::collections::HashMap;
 
 use futures_util::future::join_all;
 use uuid::Uuid;
-use watchdog_core::catalog::{monitor_by_id, project_by_id, telegram_chat};
+use watchdog_core::catalog::{project_by_id, telegram_chat};
 use watchdog_core::clock::Clock;
 use watchdog_core::domain::{
-    AlertClass, AlertDraft, CheckResult, DeliveryState, Destination, MonitorDefinition, Notice,
-    NoticeEvent, Severity,
+    AlertClass, AlertDraft, CheckResult, Destination, MonitorDefinition, Notice, NoticeEvent,
 };
-use watchdog_core::format::{
-    format_incident_message, format_telegram_fallback, format_telegram_incident, IncidentMessage,
-};
-use watchdog_core::settings::{
-    fallback_required, logical_notification_key, queued_transport, route_for, Settings,
-    TelegramMode, TransportAvailability,
-};
+use watchdog_core::format::{format_incident_message, format_telegram_incident, IncidentMessage};
+use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::transition::{transition, TransitionInput};
 use watchdog_notify::marmot_blocker;
-use watchdog_store::LoadedMemory;
-use watchdog_store::{OperationalStore, OutboxRow};
+use watchdog_store::{CheckCommit, LoadedMemory, OperationalStore};
 
-use crate::probes::{probe_monitor, HttpClient, ProbeBudget};
+use crate::delivery::Notifier;
+use crate::probes::{probe_monitor, HttpClient, ProbeBudget, ProbeContext};
 
-#[derive(Clone, Debug)]
-pub struct DeliveryOutcome {
-    pub accepted: bool,
-    pub terminal: bool,
-    /// Keep the current attempt count and try again later. Used when a Marmot
-    /// message is already submitted and a later retry must reconcile it instead
-    /// of burning the attempt budget or encrypting it again.
-    pub hold_attempt: bool,
-    pub error: Option<String>,
-    pub accepted_relays: Vec<String>,
-    pub failed_relays: Vec<String>,
-    pub message_phase: Option<String>,
-    pub push_phase: Option<String>,
-    pub message_event_id: Option<String>,
-    pub push_envelope: Option<String>,
-    pub operation: Option<watchdog_core::delivery::OperationResult>,
+/// What one engine pass borrows from its runtime. `get` reads one
+/// configuration value and returns an empty string when it is unset.
+pub struct Engine<'a, S, N, C, G> {
+    pub store: &'a S,
+    pub settings: &'a Settings,
+    pub get: &'a G,
+    pub notifier: &'a N,
+    pub clock: &'a C,
 }
 
-pub trait Notifier {
-    fn deliver_nostr(
-        &self,
-        row: &OutboxRow,
-        claim: &str,
-    ) -> impl std::future::Future<Output = DeliveryOutcome>;
-    fn deliver_telegram(
-        &self,
-        row: &OutboxRow,
-    ) -> impl std::future::Future<Output = DeliveryOutcome>;
-    fn deliver_marmot(
-        &self,
-        row: &OutboxRow,
-        claim: &str,
-    ) -> impl std::future::Future<Output = DeliveryOutcome>;
+impl<S, N, C, G> Clone for Engine<'_, S, N, C, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
-pub async fn run_check_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
+impl<S, N, C, G> Copy for Engine<'_, S, N, C, G> {}
+
+pub async fn run_check_cycle<S, H, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
     http: &H,
-    notifier: &N,
     now: i64,
-    clock: &C,
     deadline_ms: i64,
-) -> Result<(), watchdog_store::StoreError> {
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    H: HttpClient,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let Engine {
+        store,
+        settings,
+        get,
+        notifier,
+        clock,
+    } = *engine;
     if !settings.enabled {
         let finished = clock.unix_ms();
         store
@@ -131,15 +120,17 @@ pub async fn run_check_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C:
                 let result = probe_monitor(
                     monitor,
                     get,
-                    settings.private_network,
-                    ProbeBudget {
-                        default_timeout_ms: remaining,
-                        cycle_remaining_ms: deadline_ms.saturating_sub(clock.unix_ms()),
+                    &ProbeContext {
+                        private_network: settings.private_network,
+                        budget: ProbeBudget {
+                            default_timeout_ms: remaining,
+                            cycle_remaining_ms: deadline_ms.saturating_sub(clock.unix_ms()),
+                        },
+                        now: started,
+                        stale_seconds: settings.stale_seconds,
+                        progress_seconds: settings.progress_seconds,
+                        heartbeat: heartbeat.as_ref(),
                     },
-                    started,
-                    settings.stale_seconds,
-                    settings.progress_seconds,
-                    heartbeat.as_ref(),
                     http,
                 )
                 .await;
@@ -185,569 +176,6 @@ pub async fn run_check_cycle<S: OperationalStore, H: HttpClient, N: Notifier, C:
         .await?;
     let _ = notifier;
     work
-}
-
-pub async fn settle_due<S: OperationalStore, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    clock: &C,
-) -> Result<(), watchdog_store::StoreError> {
-    let now = clock.unix_ms();
-    let ids = store.settlement_ids(now).await?;
-    for id in ids {
-        let Some(row) = store.read_alert(&id).await? else {
-            continue;
-        };
-        let Some(severity) = Severity::parse(&row.severity) else {
-            let _ = store.settle_one(&id, now, None).await?;
-            continue;
-        };
-        let wants_fallback = watchdog_core::settings::fallback_wanted(
-            settings,
-            get,
-            &row.project_id,
-            &row.destination,
-            severity,
-            &row.alert_class,
-        ) && fallback_required(
-            matches!(
-                row.message_state.as_deref(),
-                Some("relay_accepted" | "accepted")
-            ),
-            false,
-            row.message_state.as_deref(),
-            row.push_state.as_deref(),
-            &row.destination,
-            severity,
-        );
-        let fallback = if wants_fallback {
-            fallback_draft(settings, get, &row, now)
-        } else {
-            None
-        };
-        let _ = store.settle_one(&id, now, fallback.as_ref()).await?;
-    }
-    Ok(())
-}
-
-pub async fn dispatch_due<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
-    clock: &C,
-    runtime_id: &str,
-) -> Result<(), watchdog_store::StoreError> {
-    let started = clock.unix_ms();
-    let deadline = started + 15_000;
-    settle_due(store, settings, get, clock).await?;
-    dispatch_transport(
-        store, settings, get, notifier, clock, "telegram", 2, 1, deadline, "delivery", runtime_id,
-    )
-    .await?;
-    dispatch_transport(
-        store, settings, get, notifier, clock, "nostr", 2, 1, deadline, "delivery", runtime_id,
-    )
-    .await?;
-    dispatch_transport(
-        store, settings, get, notifier, clock, "marmot", 1, 1, deadline, "delivery", runtime_id,
-    )
-    .await?;
-    dispatch_transport(
-        store, settings, get, notifier, clock, "marmot", 1, 0, deadline, "push", runtime_id,
-    )
-    .await?;
-    Ok(())
-}
-
-pub async fn dispatch_transport<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
-    clock: &C,
-    destination: &str,
-    max_critical: usize,
-    max_other: usize,
-    deadline_ms: i64,
-    kind: &str,
-    runtime_id: &str,
-) -> Result<(), watchdog_store::StoreError> {
-    if !settings.alerts_enabled || deadline_ms.saturating_sub(clock.unix_ms()) < 1_500 {
-        return Ok(());
-    }
-    settle_due(store, settings, get, clock).await?;
-    if emergency_disabled(settings, destination) {
-        let _ = store
-            .expedite_destination(destination, clock.unix_ms())
-            .await;
-    }
-    let claim_kind = if kind == "push" {
-        "push"
-    } else {
-        "delivery-critical"
-    };
-    deliver_claimed(
-        store,
-        settings,
-        get,
-        notifier,
-        clock,
-        destination,
-        claim_kind,
-        max_critical as i64,
-        deadline_ms,
-        runtime_id,
-    )
-    .await?;
-    if kind != "push" && max_other > 0 && clock.unix_ms() < deadline_ms {
-        deliver_claimed(
-            store,
-            settings,
-            get,
-            notifier,
-            clock,
-            destination,
-            "delivery-other",
-            max_other as i64,
-            deadline_ms,
-            runtime_id,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-fn emergency_disabled(settings: &Settings, destination: &str) -> bool {
-    match destination {
-        "nostr" => settings.emergency_disable_nip17,
-        "marmot" => settings.emergency_disable_marmot,
-        "telegram" => settings.emergency_disable_telegram,
-        _ => false,
-    }
-}
-
-async fn deliver_claimed<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
-    clock: &C,
-    destination: &str,
-    kind: &str,
-    limit: i64,
-    deadline_ms: i64,
-    runtime_id: &str,
-) -> Result<(), watchdog_store::StoreError> {
-    if limit <= 0 || clock.unix_ms() >= deadline_ms {
-        return Ok(());
-    }
-    let claimed_at = clock.unix_ms();
-    let rows = store
-        .claim_outbox(
-            claimed_at,
-            claimed_at
-                + settings
-                    .delivery_claim_ms
-                    .min(deadline_ms - claimed_at)
-                    .max(1_000),
-            Some(destination),
-            limit,
-            kind,
-            claimed_at - 7 * 86_400_000,
-            runtime_id,
-        )
-        .await?;
-    for row in rows {
-        if clock.unix_ms() >= deadline_ms {
-            release_unstarted(store, &row, clock.unix_ms()).await?;
-            continue;
-        }
-        deliver_one(store, settings, get, notifier, clock, &row).await?;
-    }
-    Ok(())
-}
-
-async fn release_unstarted<S: OperationalStore>(
-    store: &S,
-    row: &OutboxRow,
-    now: i64,
-) -> Result<(), watchdog_store::StoreError> {
-    let token = row.claim_token.clone().unwrap_or_default();
-    let _ = store
-        .finish_delivery(
-            &row.id,
-            &token,
-            DeliveryState::Queued,
-            row.attempt_count,
-            now,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            now,
-        )
-        .await;
-    Ok(())
-}
-
-async fn deliver_one<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
-    clock: &C,
-    row: &OutboxRow,
-) -> Result<(), watchdog_store::StoreError> {
-    let token = row.claim_token.clone().unwrap_or_default();
-    let now = clock.unix_ms();
-    let Some(severity) = Severity::parse(&row.severity) else {
-        return finish_terminal(store, row, &token, "project_invalid", now).await;
-    };
-    let availability = availability_for(get, &row.destination);
-    let policy = queued_transport(
-        settings,
-        get,
-        &row.project_id,
-        &row.destination,
-        severity,
-        &row.alert_class,
-        availability,
-    );
-    match policy {
-        watchdog_core::settings::QueuedTransport::Suppress => {
-            return finish_terminal(store, row, &token, "transport_disabled", now).await;
-        }
-        watchdog_core::settings::QueuedTransport::SuppressWithFallback => {
-            let fallback = fallback_draft(settings, get, row, now);
-            let _ = store
-                .finish_with_fallback(
-                    &row.id,
-                    &token,
-                    terminal_delivery_state(row),
-                    row.attempt_count,
-                    now,
-                    Some("transport_disabled"),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(logical_notification_key(&row.dedupe_key)),
-                    fallback.as_ref(),
-                    &watchdog_core::delivery::AuthoritativeCounters::unknown(),
-                    None,
-                    now,
-                )
-                .await?;
-            return Ok(());
-        }
-        watchdog_core::settings::QueuedTransport::Defer => {
-            let _ = store
-                .finish_delivery(
-                    &row.id,
-                    &token,
-                    DeliveryState::Retrying,
-                    row.attempt_count,
-                    now + 60_000,
-                    Some("transport_unavailable"),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    now,
-                )
-                .await?;
-            return Ok(());
-        }
-        watchdog_core::settings::QueuedTransport::Deliver => {}
-    }
-    if !store
-        .extend_claim(&row.id, &token, now + settings.delivery_claim_ms, now)
-        .await
-        .unwrap_or(false)
-    {
-        return Ok(());
-    }
-    let mut outcome = match Destination::parse(&row.destination) {
-        Some(Destination::Telegram) => notifier.deliver_telegram(row).await,
-        Some(Destination::Marmot) => notifier.deliver_marmot(row, &token).await,
-        Some(Destination::Nostr) => notifier.deliver_nostr(row, &token).await,
-        None => DeliveryOutcome {
-            accepted: false,
-            terminal: true,
-            hold_attempt: false,
-            error: Some("project_invalid".to_string()),
-            accepted_relays: Vec::new(),
-            failed_relays: Vec::new(),
-            message_phase: None,
-            push_phase: None,
-            message_event_id: None,
-            push_envelope: None,
-            operation: None,
-        },
-    };
-    if row.destination == "marmot" {
-        merge_marmot_observation(row, &mut outcome);
-    }
-    let finished = clock.unix_ms();
-    let started_at = row
-        .operation_started_at
-        .unwrap_or(row.created_at)
-        .min(row.created_at);
-    let counters = outcome
-        .operation
-        .as_ref()
-        .map(|operation| operation.counters)
-        .unwrap_or_else(watchdog_core::delivery::AuthoritativeCounters::unknown);
-    let message_phase = outcome.operation.as_ref().and_then(|operation| {
-        operation
-            .message
-            .map(watchdog_core::delivery::MessageState::as_str)
-    });
-    let push_phase = outcome.operation.as_ref().and_then(|operation| {
-        operation
-            .push
-            .map(watchdog_core::delivery::PushState::as_str)
-    });
-    let report = watchdog_core::delivery::interpret(watchdog_core::delivery::LifecycleInput {
-        destination: &row.destination,
-        message_phase: message_phase.or(outcome.message_phase.as_deref()),
-        push_phase: push_phase.or(outcome.push_phase.as_deref()),
-        counters,
-        age_ms: finished.saturating_sub(started_at),
-        hold: outcome.hold_attempt,
-        terminal: outcome.terminal,
-        accepted: outcome.accepted,
-        ordinary_attempts: row.attempt_count,
-        disposition: outcome
-            .operation
-            .as_ref()
-            .map(|operation| operation.disposition)
-            .or_else(|| {
-                if row.destination != "marmot" || !outcome.accepted {
-                    return None;
-                }
-                Some(if row.transport_disposition.as_deref() == Some("settled") {
-                    watchdog_core::delivery::OperationDisposition::Settled
-                } else {
-                    watchdog_core::delivery::OperationDisposition::Reconcile
-                })
-            }),
-        retry_after_ms: outcome
-            .operation
-            .as_ref()
-            .and_then(|operation| operation.retry_after_ms),
-        permanent_push_uncertainty: outcome
-            .operation
-            .as_ref()
-            .is_some_and(|operation| operation.permanent_push_uncertainty),
-    });
-    let reconciling = matches!(
-        report.decision,
-        watchdog_core::delivery::LifecycleDecision::Reconcile { .. }
-    );
-    let attempt = if reconciling {
-        row.attempt_count
-    } else {
-        row.attempt_count.saturating_add(1)
-    };
-    let state = match report.decision {
-        watchdog_core::delivery::LifecycleDecision::Reconcile { .. }
-        | watchdog_core::delivery::LifecycleDecision::Retry { .. } => DeliveryState::Retrying,
-        watchdog_core::delivery::LifecycleDecision::Accept => DeliveryState::RelayAccepted,
-        watchdog_core::delivery::LifecycleDecision::Fail => DeliveryState::Failed,
-    };
-    let error = if report.incompatible {
-        Some("unknown_transport_state".to_string())
-    } else if matches!(
-        report.decision,
-        watchdog_core::delivery::LifecycleDecision::Fail
-    ) && outcome.error.is_none()
-    {
-        Some("reconciliation_window".to_string())
-    } else {
-        outcome.error.clone()
-    };
-    let next_attempt = match report.decision {
-        watchdog_core::delivery::LifecycleDecision::Reconcile { retry_ms }
-        | watchdog_core::delivery::LifecycleDecision::Retry { retry_ms } => finished + retry_ms,
-        _ => finished,
-    };
-    let message_phase = if report.incompatible {
-        None
-    } else {
-        report
-            .message
-            .map(watchdog_core::delivery::MessageState::as_str)
-    };
-    let push_phase = if report.incompatible {
-        None
-    } else {
-        report.push.map(watchdog_core::delivery::PushState::as_str)
-    };
-    let needs_fallback = watchdog_core::settings::fallback_wanted(
-        settings,
-        get,
-        &row.project_id,
-        &row.destination,
-        severity,
-        &row.alert_class,
-    ) && fallback_required(
-        matches!(
-            report.decision,
-            watchdog_core::delivery::LifecycleDecision::Accept
-        ),
-        false,
-        message_phase,
-        push_phase,
-        &row.destination,
-        severity,
-    );
-    let fallback = if needs_fallback {
-        fallback_draft(settings, get, row, finished)
-    } else {
-        None
-    };
-    let projection = outcome
-        .operation
-        .as_ref()
-        .map(watchdog_core::delivery::transport_projection);
-    let _owned = store
-        .finish_with_fallback(
-            &row.id,
-            &token,
-            state,
-            attempt,
-            next_attempt,
-            error.as_deref(),
-            Some(
-                &serde_json::to_string(&outcome.accepted_relays)
-                    .unwrap_or_else(|_| "[]".to_string()),
-            ),
-            Some(
-                &serde_json::to_string(&outcome.failed_relays).unwrap_or_else(|_| "[]".to_string()),
-            ),
-            message_phase,
-            push_phase,
-            outcome.message_event_id.as_deref(),
-            outcome.push_envelope.as_deref(),
-            Some(logical_notification_key(&row.dedupe_key)),
-            fallback.as_ref(),
-            &report.counters,
-            projection.as_deref(),
-            finished,
-        )
-        .await?;
-    Ok(())
-}
-
-fn merge_marmot_observation(row: &OutboxRow, outcome: &mut DeliveryOutcome) {
-    use watchdog_core::delivery::MessageState;
-
-    let message = outcome
-        .operation
-        .as_ref()
-        .and_then(|item| item.message)
-        .or_else(|| {
-            outcome
-                .message_phase
-                .as_deref()
-                .and_then(MessageState::parse)
-        });
-    let incoming_id = outcome
-        .operation
-        .as_ref()
-        .and_then(|op| op.message_event_id.as_deref())
-        .or(outcome.message_event_id.as_deref());
-    let conflicts = row
-        .message_event_id
-        .as_deref()
-        .zip(incoming_id)
-        .is_some_and(|(stored, incoming)| stored != incoming);
-    let stale = outcome
-        .operation
-        .as_ref()
-        .and_then(|op| op.updated_at_ms)
-        .zip(row.transport_updated_at)
-        .is_some_and(|(incoming, stored)| incoming < stored);
-    let previously_accepted = row
-        .message_state
-        .as_deref()
-        .or(row.message_phase.as_deref())
-        .and_then(MessageState::parse)
-        == Some(MessageState::RelayAccepted);
-    if conflicts || stale || (previously_accepted && message != Some(MessageState::RelayAccepted)) {
-        outcome.operation = None;
-        outcome.message_phase = row
-            .message_state
-            .clone()
-            .or_else(|| row.message_phase.clone());
-        outcome.push_phase = row.push_state.clone().or_else(|| row.push_phase.clone());
-        outcome.message_event_id = row.message_event_id.clone();
-        outcome.accepted = previously_accepted;
-        outcome.terminal = false;
-        if conflicts {
-            outcome.error = Some("message_event_identity_conflict".into());
-        }
-    }
-}
-
-fn availability_for(get: &impl Fn(&str) -> String, destination: &str) -> TransportAvailability {
-    match destination {
-        "telegram" if get("TELEGRAM_BOT_TOKEN").is_empty() => TransportAvailability::NotConfigured,
-        "marmot" => TransportAvailability::Ready,
-        _ => TransportAvailability::Ready,
-    }
-}
-
-fn terminal_delivery_state(row: &OutboxRow) -> DeliveryState {
-    use watchdog_core::delivery::MessageState;
-    if row
-        .message_state
-        .as_deref()
-        .or(row.message_phase.as_deref())
-        .and_then(MessageState::parse)
-        == Some(MessageState::RelayAccepted)
-    {
-        DeliveryState::RelayAccepted
-    } else {
-        DeliveryState::Failed
-    }
-}
-
-async fn finish_terminal<S: OperationalStore>(
-    store: &S,
-    row: &OutboxRow,
-    token: &str,
-    error: &str,
-    now: i64,
-) -> Result<(), watchdog_store::StoreError> {
-    let _ = store
-        .finish_delivery(
-            &row.id,
-            token,
-            terminal_delivery_state(row),
-            row.attempt_count,
-            now,
-            Some(error),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            now,
-        )
-        .await?;
-    Ok(())
 }
 
 async fn due_monitors<S: OperationalStore>(
@@ -810,16 +238,16 @@ async fn apply_probe<S: OperationalStore>(
         })
         .collect::<Vec<_>>();
     let outcome = store
-        .commit_check(
-            monitor.id,
-            monitor.project_id,
-            loaded.generation,
-            &next.memory,
+        .commit_check(&CheckCommit {
+            monitor_id: monitor.id,
+            project_id: monitor.project_id,
+            previous_generation: loaded.generation,
+            memory: &next.memory,
             check,
             now,
-            &next.notices,
-            &alerts,
-        )
+            notices: &next.notices,
+            alerts: &alerts,
+        })
         .await?;
     Ok(outcome)
 }
@@ -927,48 +355,4 @@ fn draft(
         severity: notice.severity,
         text: text.to_string(),
     }
-}
-
-fn fallback_draft(
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    row: &OutboxRow,
-    _now: i64,
-) -> Option<AlertDraft> {
-    let project = project_by_id(&row.project_id)?;
-    if row.alert_class == "test" {
-        return None;
-    }
-    let severity = Severity::parse(&row.severity)?;
-    if !route_for(settings, get, &row.project_id, severity).telegram {
-        return None;
-    }
-    if telegram_chat(&get("TELEGRAM_CHAT_IDS"), &row.project_id).is_none()
-        || get("TELEGRAM_BOT_TOKEN").is_empty()
-    {
-        return None;
-    }
-    let class = AlertClass::parse(&row.alert_class)?;
-    let display = monitor_by_id(&row.monitor_id)
-        .map(|m| m.display_name)
-        .unwrap_or(&row.monitor_id);
-    Some(AlertDraft {
-        id: format!("alt_{}", Uuid::new_v4()),
-        alert_class: class,
-        incident_id: row.incident_id.clone(),
-        monitor_id: row.monitor_id.clone(),
-        project_id: row.project_id.clone(),
-        dedupe_key: format!("fallback:{}", logical_notification_key(&row.dedupe_key)),
-        destination: Destination::Telegram,
-        severity,
-        text: format_telegram_fallback(
-            project.display_name,
-            display,
-            class,
-            severity,
-            row.incident_id.as_deref(),
-            &row.id,
-            &row.payload_text,
-        ),
-    })
 }

@@ -472,6 +472,10 @@ assert json.load(open(sys.argv[2]))[0]["results"] == [
 PY
 
 echo "d1 adapter fences"
+# The update cycle compares releases with the version the health check saw.
+# That version is in monitor_state. The row in observed_versions is the update
+# cycle's own record and must not be read back as the installed version.
+d1 "UPDATE monitor_state SET observed_version = '1.2.3-check' WHERE monitor_id = 'sfs-web'; INSERT OR REPLACE INTO observed_versions (monitor_id, installed_version, security_status, updated_at) VALUES ('sfs-web', '0.0.1-stale', 'unknown', 0)" >/dev/null
 curl -fsS --max-time 20 -H "authorization: Bearer runtime-operator-token" -H "content-type: application/json" -X POST "http://127.0.0.1:${worker_port}/v1/diagnostics/runtime-fence" -o "$persist/fence.json"
 python3 - "$persist/fence.json" <<'PY'
 import json, sys
@@ -486,6 +490,7 @@ assert body["fallbackPersisted"] is True, body
 assert body["retryWon"] is True, body
 assert body["retryPreserved"] is True, body
 assert body["retryFallbackCount"] == 1, body
+assert body["installedVersion"] == "1.2.3-check", body
 assert body["generationFirst"] is True, body
 assert body["generationSecond"] is False, body
 assert body["settled"] is True, body

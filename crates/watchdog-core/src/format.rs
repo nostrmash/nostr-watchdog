@@ -250,17 +250,32 @@ pub fn security_label(status: SecurityStatus, reminder: bool) -> &'static str {
     }
 }
 
-pub fn format_security_message(
-    project_name: &str,
-    display_name: &str,
-    status: SecurityStatus,
-    installed: Option<&str>,
-    summary: &str,
-    url: Option<&str>,
-    occurred_at: i64,
-    reminder: bool,
-    alert_id: &str,
-) -> String {
+/// The facts in a version or advisory notification.
+#[derive(Clone, Copy, Debug)]
+pub struct SecurityMessage<'a> {
+    pub project_name: &'a str,
+    pub display_name: &'a str,
+    pub status: SecurityStatus,
+    pub installed: Option<&'a str>,
+    pub summary: &'a str,
+    pub url: Option<&'a str>,
+    pub occurred_at: i64,
+    pub reminder: bool,
+    pub alert_id: &'a str,
+}
+
+pub fn format_security_message(message: &SecurityMessage<'_>) -> String {
+    let SecurityMessage {
+        project_name,
+        display_name,
+        status,
+        installed,
+        summary,
+        url,
+        occurred_at,
+        reminder,
+        alert_id,
+    } = *message;
     let action = match status {
         SecurityStatus::Affected => "Review the mitigation in the advisory.",
         SecurityStatus::VersionUnavailable => {
@@ -558,17 +573,20 @@ mod tests {
             "ℹ️ Update available · Alby Hub\nSmartFlowSocial\nAlert · alt_update"
         );
         assert_eq!(
-            format_security_message(
-                "SmartFlowSocial",
-                "BTCPay Server",
-                SecurityStatus::Affected,
-                Some("2.4.1"),
-                "Installed version 2.4.1 matches a confirmed affected range for btcpay-2026-11.",
-                Some("https://github.com/btcpayserver/btcpayserver/security/advisories/example"),
-                at,
-                false,
-                "alt_security"
-            ),
+            format_security_message(&SecurityMessage {
+                project_name: "SmartFlowSocial",
+                display_name: "BTCPay Server",
+                status: SecurityStatus::Affected,
+                installed: Some("2.4.1"),
+                summary:
+                    "Installed version 2.4.1 matches a confirmed affected range for btcpay-2026-11.",
+                url: Some(
+                    "https://github.com/btcpayserver/btcpayserver/security/advisories/example"
+                ),
+                occurred_at: at,
+                reminder: false,
+                alert_id: "alt_security",
+            }),
             [
                 "🔴 Installed version affected · BTCPay Server",
                 "SmartFlowSocial · 2026-12-06 14:32 UTC",

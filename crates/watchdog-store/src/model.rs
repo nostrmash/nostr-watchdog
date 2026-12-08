@@ -1,7 +1,7 @@
 //! Persistence values shared by the native SQLite adapter and the Worker D1 adapter.
 
 use thiserror::Error;
-use watchdog_core::domain::MonitorMemory;
+use watchdog_core::domain::{AlertClass, DeliveryState, Destination, MonitorMemory, Severity};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -46,6 +46,19 @@ pub enum RetryMode {
     Reconcile,
 }
 
+impl RetryMode {
+    /// How an operator retry continues a failed row. A destination this
+    /// build does not know is treated like NIP-17: the stored envelope decides.
+    pub fn for_failed(destination: Option<Destination>, has_envelope: bool) -> Self {
+        match destination {
+            Some(Destination::Marmot) => Self::Reconcile,
+            Some(Destination::Telegram) => Self::SameOperation,
+            Some(Destination::Nostr) | None if has_envelope => Self::SameOperation,
+            Some(Destination::Nostr) | None => Self::NewSubmission,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimOwnership {
     Active { until: i64 },
@@ -53,6 +66,9 @@ pub enum ClaimOwnership {
     Lost,
     Missing,
 }
+
+/// `last_error` of an outbox row whose stored names could not be parsed.
+pub const INVALID_ROW_ERROR: &str = "project_invalid";
 
 #[derive(Clone, Debug)]
 pub struct FailedAlert {
@@ -62,17 +78,51 @@ pub struct FailedAlert {
     pub last_error: Option<String>,
 }
 
+/// The four closed vocabularies of an outbox row, parsed where the row is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboxLabels {
+    pub alert_class: AlertClass,
+    pub destination: Destination,
+    pub severity: Severity,
+    pub state: DeliveryState,
+}
+
+impl OutboxLabels {
+    /// `None` when any stored name is outside its vocabulary.
+    pub fn parse(
+        alert_class: &str,
+        destination: &str,
+        severity: &str,
+        state: &str,
+    ) -> Option<Self> {
+        Some(Self {
+            alert_class: AlertClass::parse(alert_class)?,
+            destination: Destination::parse(destination)?,
+            severity: Severity::parse(severity)?,
+            state: DeliveryState::parse(state)?,
+        })
+    }
+}
+
+/// One notification in the durable outbox.
+///
+/// `alert_class`, `destination`, `severity` and `state` are parsed by the
+/// storage adapter. A row with an unknown name is never returned: a claim
+/// marks it failed with [`INVALID_ROW_ERROR`], and a read returns
+/// [`StoreError::Invalid`]. The transport phase columns stay text because
+/// they also hold names from older transports; compare them through
+/// `MessageState::parse` and `PushState::parse`.
 #[derive(Clone, Debug)]
 pub struct OutboxRow {
     pub id: String,
-    pub alert_class: String,
+    pub alert_class: AlertClass,
     pub incident_id: Option<String>,
     pub monitor_id: String,
     pub project_id: String,
     pub dedupe_key: String,
-    pub destination: String,
-    pub severity: String,
-    pub state: String,
+    pub destination: Destination,
+    pub severity: Severity,
+    pub state: DeliveryState,
     pub payload_text: String,
     pub attempt_count: i64,
     pub next_attempt_at: i64,

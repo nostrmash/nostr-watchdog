@@ -11,9 +11,10 @@ use watchdog_core::heartbeat::parse_heartbeat;
 use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::status::{derive_operational_status, DestinationFlags};
 use watchdog_notify::marmot_blocker;
-use watchdog_store::OperationalStore;
+use watchdog_store::{HeartbeatReport, OperationalStore};
 
-use crate::cycle::{dispatch_transport, Notifier};
+use crate::cycle::Engine;
+use crate::delivery::{dispatch_transport, Dispatch, DispatchKind, Notifier};
 
 #[derive(Clone, Debug)]
 pub enum ApiRequest {
@@ -90,15 +91,23 @@ pub struct ApiResponse {
 
 pub struct ApiError;
 
-pub async fn handle<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
+pub async fn handle<S, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
     request: ApiRequest,
     now: i64,
-    clock: &C,
-) -> ApiResponse {
+) -> ApiResponse
+where
+    S: OperationalStore,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let Engine {
+        store,
+        settings,
+        get,
+        ..
+    } = *engine;
     match request {
         ApiRequest::Healthz => json_response(
             200,
@@ -134,12 +143,14 @@ pub async fn handle<S: OperationalStore, N: Notifier, C: Clock>(
                 store,
                 settings,
                 get,
-                &monitor_id,
-                &content_type,
-                &timestamp,
-                &nonce,
-                &signature,
-                &body,
+                &SignedHeartbeat {
+                    monitor_id: &monitor_id,
+                    content_type: &content_type,
+                    timestamp: &timestamp,
+                    nonce: &nonce,
+                    signature: &signature,
+                    body: &body,
+                },
                 now,
             )
             .await
@@ -150,15 +161,11 @@ pub async fn handle<S: OperationalStore, N: Notifier, C: Clock>(
             transport,
         } => {
             test_alert(
-                store,
-                settings,
-                get,
-                notifier,
+                engine,
                 authorization.as_deref(),
                 &body,
                 transport.as_deref(),
                 now,
-                clock,
             )
             .await
         }
@@ -285,18 +292,32 @@ async fn status<S: OperationalStore>(
     response
 }
 
+/// The parts of a heartbeat request that the signature covers or carries.
+#[derive(Clone, Copy)]
+struct SignedHeartbeat<'a> {
+    monitor_id: &'a str,
+    content_type: &'a str,
+    timestamp: &'a str,
+    nonce: &'a str,
+    signature: &'a str,
+    body: &'a [u8],
+}
+
 async fn heartbeat<S: OperationalStore>(
     store: &S,
     settings: &Settings,
     get: &impl Fn(&str) -> String,
-    monitor_id: &str,
-    content_type: &str,
-    timestamp: &str,
-    nonce: &str,
-    signature: &str,
-    body: &[u8],
+    request: &SignedHeartbeat<'_>,
     now: i64,
 ) -> ApiResponse {
+    let SignedHeartbeat {
+        monitor_id,
+        content_type,
+        timestamp,
+        nonce,
+        signature,
+        body,
+    } = *request;
     let Some(monitor) = monitor_by_id(monitor_id) else {
         return json_response(404, json!({"error": "not_found"}));
     };
@@ -355,17 +376,17 @@ async fn heartbeat<S: OperationalStore>(
         return json_response(400, json!({"error": "bad_request"}));
     };
     match store
-        .store_heartbeat(
-            monitor.id,
-            monitor.project_id,
+        .store_heartbeat(&HeartbeatReport {
+            monitor_id: monitor.id,
+            project_id: monitor.project_id,
             now,
-            reported * 1000,
+            reported_at: reported * 1000,
             nonce,
-            reported * 1000 + settings.skew_seconds * 1000,
-            payload.progress.as_deref(),
-            payload.idle.unwrap_or(false),
-            payload.loop_at.map(|value| value as i64),
-        )
+            nonce_expires_at: reported * 1000 + settings.skew_seconds * 1000,
+            progress: payload.progress.as_deref(),
+            idle: payload.idle.unwrap_or(false),
+            loop_at: payload.loop_at.map(|value| value as i64),
+        })
         .await
     {
         Ok(watchdog_store::HeartbeatWrite::Stored) => {
@@ -381,17 +402,20 @@ async fn heartbeat<S: OperationalStore>(
     }
 }
 
-async fn test_alert<S: OperationalStore, N: Notifier, C: Clock>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
-    notifier: &N,
+async fn test_alert<S, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
     authorization: Option<&str>,
     body: &[u8],
     transport: Option<&str>,
     now: i64,
-    clock: &C,
-) -> ApiResponse {
+) -> ApiResponse
+where
+    S: OperationalStore,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let Engine { store, get, .. } = *engine;
     if let Some(response) = authorize(get, authorization, false) {
         return response;
     }
@@ -449,24 +473,21 @@ async fn test_alert<S: OperationalStore, N: Notifier, C: Clock>(
         Err(_) => return json_response(500, json!({"error": "internal_error"})),
         Ok(true) => {}
     }
-    let destination = alert.destination.as_str();
     // Scheduled mode qualifies the ordinary outbox dispatcher without an
     // inline send hiding scheduler or claim failures.
     let scheduled = alert.destination == Destination::Marmot
         && value.get("dispatch").and_then(Value::as_str) == Some("scheduled");
     if !scheduled {
         let _ = dispatch_transport(
-            store,
-            settings,
-            get,
-            notifier,
-            clock,
-            destination,
-            1,
-            1,
-            now.saturating_add(4_000),
-            "delivery",
-            "api",
+            engine,
+            &Dispatch {
+                destination: alert.destination,
+                max_critical: 1,
+                max_other: 1,
+                deadline_ms: now.saturating_add(4_000),
+                kind: DispatchKind::Delivery,
+                runtime_id: "api",
+            },
         )
         .await;
     }
@@ -625,8 +646,8 @@ async fn alert_status<S: OperationalStore>(
         json!({
             "id": row.id,
             "projectId": row.project_id,
-            "transport": row.destination,
-            "status": row.state,
+            "transport": row.destination.as_str(),
+            "status": row.state.as_str(),
             "messageState": row.message_state,
             "pushState": row.push_state,
             "attempts": row.attempt_count,

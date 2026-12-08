@@ -1,11 +1,11 @@
 mod config;
-pub use config::configure;
+pub use config::{configure, LIVENESS_MAX_BYTES};
 
 use serde_json::{json, Value};
 
 use crate::domain::{
-    CheckKind, HttpCheckSpec, HttpStatusMap, JsonPredicate, MonitorDefinition, ProjectDefinition,
-    Severity, VendorId,
+    CheckKind, DependencyCheck, HttpCheckSpec, HttpStatusMap, JsonPredicate, LivenessFallback,
+    MonitorDefinition, ProjectDefinition, Severity, VendorId,
 };
 
 const COMMON_INTERVAL: i64 = 60;
@@ -46,22 +46,22 @@ pub fn monitors() -> Vec<MonitorDefinition> {
         return monitors.to_vec();
     }
     vec![
-        http(
-            "sfs-web",
-            "smartflowsocial",
-            "SmartFlowSocial app readiness",
-            "ENABLE_SFS_WEB",
-            Severity::Critical,
-            false,
-            "/smartflowsocial/web",
-            "SFS_WEB_READY_URL",
-            "/healthcheck",
-            &[200],
-            &[predicate("/status", json!("ok"))],
-            16_384,
-            None,
-            None,
-        ),
+        http(HttpMonitor {
+            id: "sfs-web",
+            project_id: "smartflowsocial",
+            display_name: "SmartFlowSocial app readiness",
+            enable_var: "ENABLE_SFS_WEB",
+            severity: Severity::Critical,
+            incident_on_degraded: false,
+            runbook_path: "/smartflowsocial/web",
+            url_var: "SFS_WEB_READY_URL",
+            expected_path: "/healthcheck",
+            expected_statuses: &[200],
+            predicates: &[predicate("/status", json!("ok"))],
+            max_bytes: 16_384,
+            bearer_secret: None,
+            status_from_body: None,
+        }),
         heartbeat(
             "sfs-worker",
             "smartflowsocial",
@@ -69,38 +69,38 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             "ENABLE_SFS_WORKER",
             "/smartflowsocial/worker",
         ),
-        http(
-            "sfs-blossom",
-            "smartflowsocial",
-            "Blossom gateway readiness",
-            "ENABLE_SFS_BLOSSOM",
-            Severity::Critical,
-            false,
-            "/smartflowsocial/blossom",
-            "SFS_BLOSSOM_READY_URL",
-            "/ready",
-            &[200],
-            &[predicate("/status", json!("ready"))],
-            16_384,
-            None,
-            None,
-        ),
-        http(
-            "sfs-blastr",
-            "smartflowsocial",
-            "Blastr readiness",
-            "ENABLE_SFS_BLASTR",
-            Severity::Warning,
-            false,
-            "/smartflowsocial/blastr",
-            "SFS_BLASTR_READY_URL",
-            "/ready",
-            &[200],
-            &[predicate("/status", json!("ok"))],
-            16_384,
-            None,
-            None,
-        ),
+        blossom_readiness(http(HttpMonitor {
+            id: "sfs-blossom",
+            project_id: "smartflowsocial",
+            display_name: "Blossom gateway readiness",
+            enable_var: "ENABLE_SFS_BLOSSOM",
+            severity: Severity::Critical,
+            incident_on_degraded: false,
+            runbook_path: "/smartflowsocial/blossom",
+            url_var: "SFS_BLOSSOM_READY_URL",
+            expected_path: "/ready",
+            expected_statuses: &[200],
+            predicates: &[predicate("/status", json!("ready"))],
+            max_bytes: 16_384,
+            bearer_secret: None,
+            status_from_body: None,
+        })),
+        http(HttpMonitor {
+            id: "sfs-blastr",
+            project_id: "smartflowsocial",
+            display_name: "Blastr readiness",
+            enable_var: "ENABLE_SFS_BLASTR",
+            severity: Severity::Warning,
+            incident_on_degraded: false,
+            runbook_path: "/smartflowsocial/blastr",
+            url_var: "SFS_BLASTR_READY_URL",
+            expected_path: "/ready",
+            expected_statuses: &[200],
+            predicates: &[predicate("/status", json!("ok"))],
+            max_bytes: 16_384,
+            bearer_secret: None,
+            status_from_body: None,
+        }),
         MonitorDefinition {
             id: "sfs-alby-hub",
             project_id: "smartflowsocial",
@@ -133,22 +133,22 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             http: None,
             version_vendor: Some(VendorId::BtcpayServer),
         },
-        http(
-            "nostrmash-api",
-            "nostrmash",
-            "NostrMash API readiness",
-            "ENABLE_NOSTRMASH_API",
-            Severity::Critical,
-            false,
-            "/nostrmash/api",
-            "NOSTRMASH_API_READY_URL",
-            "/ready",
-            &[200],
-            &[predicate("/status", json!("ready"))],
-            8_192,
-            None,
-            None,
-        ),
+        http(HttpMonitor {
+            id: "nostrmash-api",
+            project_id: "nostrmash",
+            display_name: "NostrMash API readiness",
+            enable_var: "ENABLE_NOSTRMASH_API",
+            severity: Severity::Critical,
+            incident_on_degraded: false,
+            runbook_path: "/nostrmash/api",
+            url_var: "NOSTRMASH_API_READY_URL",
+            expected_path: "/ready",
+            expected_statuses: &[200],
+            predicates: &[predicate("/status", json!("ready"))],
+            max_bytes: 8_192,
+            bearer_secret: None,
+            status_from_body: None,
+        }),
         heartbeat(
             "nostrmash-ingestor",
             "nostrmash",
@@ -163,82 +163,82 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             "ENABLE_NOSTRMASH_WORKER",
             "/nostrmash/worker",
         ),
-        http(
-            "nostrmash-read-gateway",
-            "nostrmash",
-            "Nostr read gateway",
-            "ENABLE_NOSTRMASH_READ_GATEWAY",
-            Severity::Warning,
-            false,
-            "/nostrmash/read-gateway",
-            "NOSTRMASH_READ_GATEWAY_URL",
-            "/health",
-            &[200],
-            &[predicate("/status", json!("ok"))],
-            8_192,
-            None,
-            None,
-        ),
-        http(
-            "nostrmash-publish-gateway",
-            "nostrmash",
-            "Nostr publish gateway",
-            "ENABLE_NOSTRMASH_PUBLISH_GATEWAY",
-            Severity::Warning,
-            false,
-            "/nostrmash/publish-gateway",
-            "NOSTRMASH_PUBLISH_GATEWAY_URL",
-            "/health",
-            &[200],
-            &[predicate("/status", json!("ok"))],
-            8_192,
-            None,
-            None,
-        ),
-        http(
-            "nostrmash-read-gateway-deep",
-            "nostrmash",
-            "Nostr read gateway upstream probe",
-            "ENABLE_NOSTRMASH_READ_GATEWAY_DEEP",
-            Severity::Warning,
-            false,
-            "/nostrmash/read-gateway",
-            "NOSTRMASH_READ_GATEWAY_DEEP_URL",
-            "/health/deep",
-            &[200, 503],
-            &[],
-            8_192,
-            Some("READ_GATEWAY_HEALTH_TOKEN"),
-            Some(HttpStatusMap {
+        http(HttpMonitor {
+            id: "nostrmash-read-gateway",
+            project_id: "nostrmash",
+            display_name: "Nostr read gateway",
+            enable_var: "ENABLE_NOSTRMASH_READ_GATEWAY",
+            severity: Severity::Warning,
+            incident_on_degraded: false,
+            runbook_path: "/nostrmash/read-gateway",
+            url_var: "NOSTRMASH_READ_GATEWAY_URL",
+            expected_path: "/health",
+            expected_statuses: &[200],
+            predicates: &[predicate("/status", json!("ok"))],
+            max_bytes: 8_192,
+            bearer_secret: None,
+            status_from_body: None,
+        }),
+        http(HttpMonitor {
+            id: "nostrmash-publish-gateway",
+            project_id: "nostrmash",
+            display_name: "Nostr publish gateway",
+            enable_var: "ENABLE_NOSTRMASH_PUBLISH_GATEWAY",
+            severity: Severity::Warning,
+            incident_on_degraded: false,
+            runbook_path: "/nostrmash/publish-gateway",
+            url_var: "NOSTRMASH_PUBLISH_GATEWAY_URL",
+            expected_path: "/health",
+            expected_statuses: &[200],
+            predicates: &[predicate("/status", json!("ok"))],
+            max_bytes: 8_192,
+            bearer_secret: None,
+            status_from_body: None,
+        }),
+        http(HttpMonitor {
+            id: "nostrmash-read-gateway-deep",
+            project_id: "nostrmash",
+            display_name: "Nostr read gateway upstream probe",
+            enable_var: "ENABLE_NOSTRMASH_READ_GATEWAY_DEEP",
+            severity: Severity::Warning,
+            incident_on_degraded: false,
+            runbook_path: "/nostrmash/read-gateway",
+            url_var: "NOSTRMASH_READ_GATEWAY_DEEP_URL",
+            expected_path: "/health/deep",
+            expected_statuses: &[200, 503],
+            predicates: &[],
+            max_bytes: 8_192,
+            bearer_secret: Some("READ_GATEWAY_HEALTH_TOKEN"),
+            status_from_body: Some(HttpStatusMap {
                 pointer: "/status",
                 healthy: "ok",
                 degraded: None,
                 down: Some("down"),
                 misconfigured: Some("misconfigured"),
             }),
-        ),
-        http(
-            "nostrmash-publish-gateway-deep",
-            "nostrmash",
-            "Nostr publish gateway relay probe",
-            "ENABLE_NOSTRMASH_PUBLISH_GATEWAY_DEEP",
-            Severity::Warning,
-            true,
-            "/nostrmash/publish-gateway",
-            "NOSTRMASH_PUBLISH_GATEWAY_DEEP_URL",
-            "/health/deep",
-            &[200, 503],
-            &[],
-            8_192,
-            Some("PUBLISH_GATEWAY_HEALTH_TOKEN"),
-            Some(HttpStatusMap {
+        }),
+        http(HttpMonitor {
+            id: "nostrmash-publish-gateway-deep",
+            project_id: "nostrmash",
+            display_name: "Nostr publish gateway relay probe",
+            enable_var: "ENABLE_NOSTRMASH_PUBLISH_GATEWAY_DEEP",
+            severity: Severity::Warning,
+            incident_on_degraded: true,
+            runbook_path: "/nostrmash/publish-gateway",
+            url_var: "NOSTRMASH_PUBLISH_GATEWAY_DEEP_URL",
+            expected_path: "/health/deep",
+            expected_statuses: &[200, 503],
+            predicates: &[],
+            max_bytes: 8_192,
+            bearer_secret: Some("PUBLISH_GATEWAY_HEALTH_TOKEN"),
+            status_from_body: Some(HttpStatusMap {
                 pointer: "/status",
                 healthy: "healthy",
                 degraded: Some("degraded"),
                 down: Some("down"),
                 misconfigured: Some("misconfigured"),
             }),
-        ),
+        }),
     ]
 }
 
@@ -267,7 +267,8 @@ fn heartbeat(
     }
 }
 
-fn http(
+/// One HTTP monitor with the common interval and thresholds.
+struct HttpMonitor<'a> {
     id: &'static str,
     project_id: &'static str,
     display_name: &'static str,
@@ -277,12 +278,42 @@ fn http(
     runbook_path: &'static str,
     url_var: &'static str,
     expected_path: &'static str,
-    expected_statuses: &[u16],
-    predicates: &[JsonPredicate],
+    expected_statuses: &'a [u16],
+    predicates: &'a [JsonPredicate],
     max_bytes: usize,
     bearer_secret: Option<&'static str>,
     status_from_body: Option<HttpStatusMap>,
-) -> MonitorDefinition {
+}
+
+/// Longest extra time any enabled HTTP check may need beyond the default
+/// probe timeout. A runtime with a fixed cycle budget adds this to it.
+pub fn extra_probe_budget_ms(get: &impl Fn(&str) -> String, default_timeout_ms: i64) -> i64 {
+    monitors()
+        .iter()
+        .filter(|monitor| get(monitor.enable_var) == "true")
+        .filter_map(|monitor| monitor.http.as_ref())
+        .map(|spec| spec.extra_budget_ms(default_timeout_ms))
+        .max()
+        .unwrap_or(0)
+}
+
+fn http(spec: HttpMonitor<'_>) -> MonitorDefinition {
+    let HttpMonitor {
+        id,
+        project_id,
+        display_name,
+        enable_var,
+        severity,
+        incident_on_degraded,
+        runbook_path,
+        url_var,
+        expected_path,
+        expected_statuses,
+        predicates,
+        max_bytes,
+        bearer_secret,
+        status_from_body,
+    } = spec;
     MonitorDefinition {
         id,
         project_id,
@@ -304,9 +335,52 @@ fn http(
             max_bytes,
             bearer_secret,
             status_from_body,
+            timeout_ms: None,
+            liveness: None,
+            dependencies: Vec::new(),
+            service: None,
         }),
         version_vendor: None,
     }
+}
+
+/// Blossom's readiness can take ten seconds and names its failing
+/// dependencies; `/health` answers `OK` while the process is up.
+fn blossom_readiness(mut monitor: MonitorDefinition) -> MonitorDefinition {
+    let dependency = |name, label, errors: &[(&'static str, &'static str)]| DependencyCheck {
+        name,
+        label,
+        errors: errors.to_vec(),
+    };
+    if let Some(spec) = monitor.http.as_mut() {
+        spec.service = Some("Blossom");
+        spec.timeout_ms = Some(10_000);
+        spec.liveness = Some(LivenessFallback {
+            path: "/health",
+            expected_body: "OK",
+            timeout_ms: 1_000,
+        });
+        spec.dependencies = vec![
+            dependency("db", "database", &[]),
+            dependency(
+                "storage",
+                "R2 storage unavailable",
+                &[
+                    ("timeout", "R2 storage timed out"),
+                    ("access_denied", "R2 storage access denied"),
+                    ("network", "R2 storage network error"),
+                ],
+            ),
+            dependency(
+                "policy",
+                "upload policy unavailable",
+                &[("timeout", "upload policy timed out")],
+            ),
+            dependency("pending_commits", "pending commit backlog", &[]),
+            dependency("dead_letter_commits", "dead-letter commit backlog", &[]),
+        ];
+    }
+    monitor
 }
 
 pub fn project_by_id(id: &str) -> Option<&'static ProjectDefinition> {
@@ -359,4 +433,30 @@ pub fn telegram_chat(raw: &str, project_id: &str) -> Option<String> {
 
 pub fn known_project(id: &str) -> bool {
     project_by_id(id).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cycle_budget_grows_only_for_enabled_checks_that_need_it() {
+        let none = |_: &str| String::new();
+        assert_eq!(extra_probe_budget_ms(&none, 5_000), 0);
+
+        let plain = |key: &str| String::from(if key == "ENABLE_SFS_WEB" { "true" } else { "" });
+        assert_eq!(extra_probe_budget_ms(&plain, 5_000), 0);
+
+        // Ten seconds of readiness plus one of liveness, less the five the
+        // cycle already allows.
+        let blossom = |key: &str| {
+            String::from(if key == "ENABLE_SFS_BLOSSOM" {
+                "true"
+            } else {
+                ""
+            })
+        };
+        assert_eq!(extra_probe_budget_ms(&blossom, 5_000), 6_000);
+        assert_eq!(extra_probe_budget_ms(&blossom, 12_000), 0);
+    }
 }

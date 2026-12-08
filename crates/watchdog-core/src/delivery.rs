@@ -7,6 +7,8 @@
 
 use serde_json::{json, Value};
 
+use crate::domain::Destination;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageState {
     NotSubmitted,
@@ -295,7 +297,7 @@ pub enum TransportOrigin {
 }
 
 pub struct LifecycleInput<'a> {
-    pub destination: &'a str,
+    pub destination: Destination,
     pub message_phase: Option<&'a str>,
     pub push_phase: Option<&'a str>,
     pub counters: AuthoritativeCounters,
@@ -362,7 +364,7 @@ fn decide_lifecycle(
             LifecycleDecision::Fail
         };
     }
-    if input.destination != "marmot" {
+    if input.destination != Destination::Marmot {
         if input.accepted {
             return LifecycleDecision::Accept;
         }
@@ -667,39 +669,6 @@ pub fn bounded_retry_ms(recommended_ms: Option<i64>, attempt: i64) -> Option<i64
     Some(requested)
 }
 
-pub fn operation_view(
-    project_id: &str,
-    operation_id: &str,
-    message: Option<MessageState>,
-    push: Option<PushState>,
-    message_event_id: Option<&str>,
-    error: Option<&str>,
-    settled: bool,
-    retry_at_ms: Option<i64>,
-) -> Value {
-    json!({
-        "projectId": project_id,
-        "operationId": operation_id,
-        "messageState": message.map(MessageState::as_str),
-        "messageEventId": message_event_id,
-        "pushState": push.map(PushState::as_str),
-        "pushEventId": Value::Null,
-        "evidence": if message == Some(MessageState::RelayAccepted) {
-            EvidenceClass::HelperJournal.as_str()
-        } else {
-            EvidenceClass::NotObserved.as_str()
-        },
-        "error": error,
-        "disposition": if settled {
-            OperationDisposition::Settled.as_str()
-        } else {
-            OperationDisposition::Reconcile.as_str()
-        },
-        "retryAtMs": retry_at_ms,
-        "phoneDelivery": false,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,7 +717,7 @@ mod tests {
     #[test]
     fn unknown_transport_state_retries_and_age_settles_without_a_counter() {
         let young = interpret(LifecycleInput {
-            destination: "marmot",
+            destination: Destination::Marmot,
             message_phase: Some("completion_unknown"),
             push_phase: None,
             counters: AuthoritativeCounters::unknown(),
@@ -767,7 +736,7 @@ mod tests {
             LifecycleDecision::Reconcile { .. }
         ));
         let aged = interpret(LifecycleInput {
-            destination: "marmot",
+            destination: Destination::Marmot,
             message_phase: Some("completion_unknown"),
             push_phase: None,
             counters: AuthoritativeCounters::unknown(),
@@ -782,7 +751,7 @@ mod tests {
         });
         assert_eq!(aged.decision, LifecycleDecision::Fail);
         let unknown = interpret(LifecycleInput {
-            destination: "marmot",
+            destination: Destination::Marmot,
             message_phase: Some("not-a-state"),
             push_phase: Some("relay_accepted"),
             counters: AuthoritativeCounters::unknown(),
@@ -808,7 +777,7 @@ mod tests {
         let mut counters = AuthoritativeCounters::unknown();
         counters.token_waits = Some(1);
         let waiting = interpret(LifecycleInput {
-            destination: "marmot",
+            destination: Destination::Marmot,
             message_phase: Some("message_accepted"),
             push_phase: Some("push_token_unavailable"),
             counters,
@@ -828,7 +797,7 @@ mod tests {
             LifecycleDecision::Reconcile { .. }
         ));
         let rejected = interpret(LifecycleInput {
-            destination: "marmot",
+            destination: Destination::Marmot,
             message_phase: Some("relay_accepted"),
             push_phase: Some("rejected"),
             counters: AuthoritativeCounters::unknown(),
@@ -866,7 +835,7 @@ mod tests {
         permanent: bool,
     ) -> LifecycleInput<'a> {
         LifecycleInput {
-            destination: "marmot",
+            destination: Destination::Marmot,
             message_phase: Some(message),
             push_phase: Some(push),
             counters,
@@ -917,7 +886,7 @@ mod tests {
     #[test]
     fn ordinary_delivery_stops_at_eight_attempts() {
         let young = interpret(LifecycleInput {
-            destination: "nostr",
+            destination: Destination::Nostr,
             message_phase: None,
             push_phase: None,
             counters: AuthoritativeCounters::unknown(),
@@ -935,7 +904,7 @@ mod tests {
             LifecycleDecision::Retry { retry_ms: 30_000 }
         );
         let last = interpret(LifecycleInput {
-            destination: "telegram",
+            destination: Destination::Telegram,
             message_phase: None,
             push_phase: None,
             counters: AuthoritativeCounters::unknown(),
@@ -1042,7 +1011,7 @@ mod tests {
         assert_eq!(permanent.counters.push_reconciles, Some(1));
         assert_eq!(
             interpret(LifecycleInput {
-                destination: "marmot",
+                destination: Destination::Marmot,
                 message_phase: permanent.message.map(MessageState::as_str),
                 push_phase: permanent.push.map(PushState::as_str),
                 counters: permanent.counters,
@@ -1079,7 +1048,7 @@ mod tests {
     #[test]
     fn a_reconcile_disposition_does_not_settle_on_an_aggregate_push_label() {
         let decision = interpret(LifecycleInput {
-            destination: "marmot",
+            destination: Destination::Marmot,
             message_phase: Some("relay_accepted"),
             push_phase: Some("relay_accepted"),
             counters: AuthoritativeCounters {
