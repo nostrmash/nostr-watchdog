@@ -43,6 +43,20 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             "live": true
         }));
     }
+    if req.method() == Method::Get && path == "/" {
+        let Ok(vars) = read_config(&env) else {
+            return Response::error("catalog_configuration_invalid", 503);
+        };
+        let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
+        if !settings.dashboard {
+            return Response::error("not_found", 404);
+        }
+        let mut url = req.url()?;
+        url.set_path("/dashboard");
+        url.set_query(None);
+        url.set_fragment(None);
+        return Response::redirect_with_status(url, 307);
+    }
     // The two pages need no database, and anyone may ask for the public
     // status, so a reusable answer is returned before D1 is read at all.
     if req.method() == Method::Get

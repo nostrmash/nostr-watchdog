@@ -322,6 +322,7 @@ assert 'watchdog_job_last_run_failed{job="checks"} 0\n' in metrics, metrics
 HISTORY
 
 echo "dashboard, monitor overview and public status on D1"
+curl -sS -D "$persist/root.headers" -o /dev/null "$base/"
 curl -sS -D "$persist/dashboard.headers" "$base/dashboard" -o "$persist/dashboard.html"
 curl -sS -D "$persist/status-page.headers" "$base/status" -o "$persist/status-page.html"
 curl -sS -H "$status_auth_header" "$base/v1/monitors?days=90" -o "$persist/overview.json"
@@ -339,6 +340,10 @@ for name, view, title in (
 ):
     headers = (persist / f"{name}.headers").read_text().lower()
     assert " 200" in headers.splitlines()[0], headers
+root = (persist / "root.headers").read_text().lower()
+assert " 307" in root.splitlines()[0], root
+location = next(line for line in root.splitlines() if line.startswith("location:"))
+assert location.endswith("/dashboard"), root
     assert "content-type: text/html; charset=utf-8" in headers, headers
     assert "content-security-policy: default-src 'none'; script-src 'sha256-" in headers, headers
     assert "x-content-type-options: nosniff" in headers, headers

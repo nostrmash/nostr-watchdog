@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -50,6 +50,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/monitors", get(monitors_overview))
         .route("/v1/public/status", get(public_status))
+        .route("/", get(root))
         .route("/dashboard", get(dashboard))
         .route("/status", get(status_page))
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -618,6 +619,15 @@ async fn public_status(State(state): State<Arc<AppState>>) -> (StatusCode, Heade
     let response = dispatch(&state, ApiRequest::PublicStatus, None).await;
     state.public_status.store(now, &response);
     signed(response)
+}
+
+async fn root(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
+    if settings.dashboard {
+        Redirect::temporary("/dashboard").into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 async fn dashboard(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMap, Bytes) {
