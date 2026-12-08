@@ -105,7 +105,7 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     let mut vendors = Vec::new();
     for monitor in watchdog_core::catalog::enabled_monitors(get) {
         if let Some(vendor) = monitor.version_vendor {
-            let previous = store.read_vendor(monitor.id).await?;
+            let previous = store.read_vendor(&monitor.id).await?;
             vendors.push((monitor, vendor, previous));
         }
     }
@@ -207,7 +207,7 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
     now: i64,
 ) -> Result<Outcome, watchdog_store::StoreError> {
     let (owner, repo) = vendor.github();
-    let installed = store.installed_version(monitor.id).await?;
+    let installed = store.installed_version(&monitor.id).await?;
     let token = get("GITHUB_TOKEN");
     let releases = load_feed(
         store,
@@ -239,7 +239,7 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
         parse_advisories,
     )
     .await?;
-    let previous = store.read_version(monitor.id).await?;
+    let previous = store.read_version(&monitor.id).await?;
     let release_state = source_state(&releases);
     let advisory_state = source_state(&advisories);
     let release_fresh = release_state == "fresh";
@@ -894,9 +894,9 @@ fn version_alerts(
     url: &str,
     now: i64,
 ) -> Vec<AlertDraft> {
-    let project = project_by_id(monitor.project_id)
-        .map(|item| item.display_name)
-        .unwrap_or(monitor.project_id);
+    let project = project_by_id(&monitor.project_id)
+        .map(|item| item.display_name.to_string())
+        .unwrap_or_else(|| monitor.project_id.to_string());
     routed_drafts(
         settings,
         get,
@@ -906,11 +906,11 @@ fn version_alerts(
         &format!("update:{}:{latest}", monitor.id),
         |destination, id| {
             if destination == Destination::Telegram {
-                format_compact_notice("ℹ️ Update available", monitor.display_name, project, id)
+                format_compact_notice("ℹ️ Update available", &monitor.display_name, &project, id)
             } else {
                 format_version_message(
-                    project,
-                    monitor.display_name,
+                    &project,
+                    &monitor.display_name,
                     installed,
                     latest,
                     url,
@@ -930,9 +930,9 @@ fn integrity_alerts(
     consecutive: i64,
     outcome: &Outcome,
 ) -> Vec<AlertDraft> {
-    let project = project_by_id(monitor.project_id)
-        .map(|item| item.display_name)
-        .unwrap_or(monitor.project_id);
+    let project = project_by_id(&monitor.project_id)
+        .map(|item| item.display_name.to_string())
+        .unwrap_or_else(|| monitor.project_id.to_string());
     let code = outcome.error_code.unwrap_or("unavailable");
     routed_drafts(
         settings,
@@ -945,14 +945,14 @@ fn integrity_alerts(
             if destination == Destination::Telegram {
                 format_compact_notice(
                     "⚠️ Advisory checks failing",
-                    monitor.display_name,
-                    project,
+                    &monitor.display_name,
+                    &project,
                     id,
                 )
             } else {
                 format_integrity_message(
-                    project,
-                    monitor.display_name,
+                    &project,
+                    &monitor.display_name,
                     consecutive,
                     code,
                     outcome.checked_at,
@@ -972,7 +972,7 @@ fn routed_drafts(
     logical_key: &str,
     text_for: impl Fn(Destination, &str) -> String,
 ) -> Vec<AlertDraft> {
-    let route = route_for(settings, get, monitor.project_id, severity);
+    let route = route_for(settings, get, &monitor.project_id, severity);
     let mut drafts = Vec::new();
     let mut push = |destination: Destination| {
         let id = format!("alt_{}", Uuid::new_v4());
@@ -996,11 +996,11 @@ fn routed_drafts(
     }
     if route.telegram
         && settings.telegram_mode == TelegramMode::Dual
-        && telegram_chat(&get("TELEGRAM_CHAT_IDS"), monitor.project_id).is_some()
+        && telegram_chat(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).is_some()
     {
         push(Destination::Telegram);
     }
-    if crate::webhook::webhook_wanted(settings, get, monitor.project_id, severity) {
+    if crate::webhook::webhook_wanted(settings, get, &monitor.project_id, severity) {
         push(Destination::Webhook);
     }
     drafts
@@ -1022,9 +1022,9 @@ fn security_alerts(
         summary,
         url,
     } = *finding;
-    let project = project_by_id(monitor.project_id)
-        .map(|item| item.display_name)
-        .unwrap_or(monitor.project_id);
+    let project = project_by_id(&monitor.project_id)
+        .map(|item| item.display_name.to_string())
+        .unwrap_or_else(|| monitor.project_id.to_string());
     let severity = if status == SecurityStatus::Affected {
         Severity::Critical
     } else {
@@ -1032,16 +1032,16 @@ fn security_alerts(
     };
     let reminder = class == AlertClass::Reminder;
     let label = security_label(status, reminder);
-    let route = route_for(settings, get, monitor.project_id, severity);
+    let route = route_for(settings, get, &monitor.project_id, severity);
     let mut drafts = Vec::new();
     let mut push = |destination: Destination| {
         let id = format!("alt_{}", Uuid::new_v4());
         let text = if destination == Destination::Telegram {
-            format_compact_notice(label, monitor.display_name, project, &id)
+            format_compact_notice(label, &monitor.display_name, &project, &id)
         } else {
             format_security_message(&SecurityMessage {
-                project_name: project,
-                display_name: monitor.display_name,
+                project_name: &project,
+                display_name: &monitor.display_name,
                 status,
                 installed,
                 summary,
@@ -1075,11 +1075,11 @@ fn security_alerts(
     }
     if route.telegram
         && settings.telegram_mode == TelegramMode::Dual
-        && telegram_chat(&get("TELEGRAM_CHAT_IDS"), monitor.project_id).is_some()
+        && telegram_chat(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).is_some()
     {
         push(Destination::Telegram);
     }
-    if crate::webhook::webhook_wanted(settings, get, monitor.project_id, severity) {
+    if crate::webhook::webhook_wanted(settings, get, &monitor.project_id, severity) {
         push(Destination::Webhook);
     }
     drafts
@@ -1192,8 +1192,8 @@ mod tests {
         );
         store
             .commit_check(&CheckCommit {
-                monitor_id: monitor.id,
-                project_id: monitor.project_id,
+                monitor_id: &monitor.id,
+                project_id: &monitor.project_id,
                 previous_generation: 0,
                 memory: &MonitorMemory {
                     observed_version: installed.observed_version.clone(),
@@ -1274,7 +1274,7 @@ mod tests {
                     .count(),
                 usize::from(now == 111000)
             );
-            let previous = store.read_vendor(monitor.id).unwrap();
+            let previous = store.read_vendor(&monitor.id).unwrap();
             assert!(
                 record_vendor(&store, &settings, &get, &monitor, previous, &outcome)
                     .await

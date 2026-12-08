@@ -412,7 +412,7 @@ pub(crate) fn assess(
             } else {
                 Severity::Critical
             };
-        let route = fallback(&channels, settings, get, project.id, excluded, severity);
+        let route = fallback(&channels, settings, get, &project.id, excluded, severity);
         if let (Some(notice), Some(destination)) = (notice, route) {
             if settings.enabled
                 && settings.alerts_enabled
@@ -440,7 +440,7 @@ pub(crate) fn assess(
                     capacity_subject: key == "capacity",
                     label,
                     subject,
-                    project: project.display_name,
+                    project: &project.display_name,
                     now,
                     alert_id: &id,
                     via: display(destination),

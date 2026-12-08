@@ -30,16 +30,17 @@ pub(super) async fn observe_transport_health(
     if !matches!(locked, Ok(true)) {
         return;
     }
-    futures_util::future::join_all(watchdog_core::catalog::projects().iter().map(|project| async {
+    let projects = watchdog_core::catalog::projects();
+    futures_util::future::join_all(projects.into_iter().map(|project| async move {
         let subjects = transport_health::subjects(
-            settings, get, project.id, notifier.marmot_identity(project.id).is_ok(),
+            settings, get, &project.id, notifier.marmot_identity(&project.id).is_ok(),
         );
-        let authority = if marmot_enabled_for(settings, get, project.id) {
-            notifier.marmot_evidence(project.id).await
+        let authority = if marmot_enabled_for(settings, get, &project.id) {
+            notifier.marmot_evidence(&project.id).await
         } else {
             Value::Null
         };
-        if transport_health::sample(store, settings, get, project, &subjects, &authority, started).await.is_err() {
+        if transport_health::sample(store, settings, get, &project, &subjects, &authority, started).await.is_err() {
             console_log!("{}", serde_json::json!({"event": "transport_health_sample_failed", "projectId": project.id, "observedAt": started}));
         }
     })).await;
@@ -148,73 +149,72 @@ pub(super) async fn drive_marmot_lifecycle(
         return;
     };
     let deadline = started + 18_000;
-    futures_util::future::join_all(watchdog_core::catalog::projects().iter().map(
-        |project| async move {
-            if !marmot_enabled_for(settings, get, project.id) {
-                return;
+    let projects = watchdog_core::catalog::projects();
+    futures_util::future::join_all(projects.into_iter().map(|project| async move {
+        if !marmot_enabled_for(settings, get, &project.id) {
+            return;
+        }
+        let Ok(conversation) = notifier.conversation_config(&project.id) else {
+            return;
+        };
+        let Ok((_, sender, recipient)) = notifier.marmot_identity(&project.id) else {
+            return;
+        };
+        let Ok(Some(row)) = store.marmot_project(&project.id).await else {
+            return;
+        };
+        if row.pubkey.as_deref() != Some(sender.as_str())
+            || row.peer_pubkey.as_deref() != Some(recipient.as_str())
+        {
+            return;
+        }
+        let Some(url) = watchdog_core::delivery::marmot_sender_url(&project.id) else {
+            return;
+        };
+        let owner = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        if !store
+            .acquire_lease(
+                &format!("marmot-sync:{}", project.id),
+                &owner,
+                now + settings.sync_interval_seconds * 1_000,
+                now,
+            )
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
+
+        let call = |op, publish| {
+            post_marmot(namespace, token, &url, serde_json::json!({
+            "op": op, "projectId": project.id, "senderPubkey": sender, "recipient": recipient,
+            "publish": publish, "conversation": conversation,
+        }).to_string(), remaining_timeout(deadline, notifier.timeout_ms))
+        };
+        let _ = call("establish", false).await;
+        let synced = call("sync", false).await;
+        if let MarmotCall::Response(200, value) = synced {
+            if value["ok"] == true && value["projectId"].as_str() == Some(project.id.as_ref()) {
+                let _ = store
+                    .record_marmot_sync(&project.id, &sender, &recipient, now_ms())
+                    .await;
             }
-            let Ok(conversation) = notifier.conversation_config(project.id) else {
-                return;
-            };
-            let Ok((_, sender, recipient)) = notifier.marmot_identity(project.id) else {
-                return;
-            };
-            let Ok(Some(row)) = store.marmot_project(project.id).await else {
-                return;
-            };
-            if row.pubkey.as_deref() != Some(sender.as_str())
-                || row.peer_pubkey.as_deref() != Some(recipient.as_str())
-            {
-                return;
-            }
-            let Some(url) = watchdog_core::delivery::marmot_sender_url(project.id) else {
-                return;
-            };
-            let owner = uuid::Uuid::new_v4().to_string();
-            let now = now_ms();
-            if !store
+        }
+        let now = now_ms();
+        if remaining_timeout(deadline, notifier.timeout_ms) >= 1_500
+            && store
                 .acquire_lease(
-                    &format!("marmot-sync:{}", project.id),
+                    &format!("marmot-maintain:{}", project.id),
                     &owner,
-                    now + settings.sync_interval_seconds * 1_000,
+                    now + 6 * 3_600_000,
                     now,
                 )
                 .await
                 .unwrap_or(false)
-            {
-                return;
-            }
-
-            let call = |op, publish| {
-                post_marmot(namespace, token, &url, serde_json::json!({
-            "op": op, "projectId": project.id, "senderPubkey": sender, "recipient": recipient,
-            "publish": publish, "conversation": conversation,
-        }).to_string(), remaining_timeout(deadline, notifier.timeout_ms))
-            };
-            let _ = call("establish", false).await;
-            let synced = call("sync", false).await;
-            if let MarmotCall::Response(200, value) = synced {
-                if value["ok"] == true && value["projectId"].as_str() == Some(project.id) {
-                    let _ = store
-                        .record_marmot_sync(project.id, &sender, &recipient, now_ms())
-                        .await;
-                }
-            }
-            let now = now_ms();
-            if remaining_timeout(deadline, notifier.timeout_ms) >= 1_500
-                && store
-                    .acquire_lease(
-                        &format!("marmot-maintain:{}", project.id),
-                        &owner,
-                        now + 6 * 3_600_000,
-                        now,
-                    )
-                    .await
-                    .unwrap_or(false)
-            {
-                let _ = call("maintain", true).await;
-            }
-        },
-    ))
+        {
+            let _ = call("maintain", true).await;
+        }
+    }))
     .await;
 }

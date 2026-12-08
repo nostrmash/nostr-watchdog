@@ -126,7 +126,7 @@ impl WorkerNotifier {
             configured_recipient(get("PROJECT_RECIPIENTS"), get("ADMIN_NPUB"), project)?;
         let recipient =
             watchdog_notify::recipient_pubkey(&recipient).map_err(|_| "recipient_invalid")?;
-        let secret = watchdog_notify::normalize_sender_secret(get(config.sender_secret))
+        let secret = watchdog_notify::normalize_sender_secret(get(&config.sender_secret))
             .map_err(|_| "sender_identity_invalid")?;
         let sender =
             watchdog_notify::public_key_hex(&secret).map_err(|_| "sender_identity_invalid")?;

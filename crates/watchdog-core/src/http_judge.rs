@@ -93,7 +93,7 @@ fn judge_response(spec: &HttpCheckSpec, observation: &HttpObservation) -> CheckR
     }
     let body = observation.body.as_ref().unwrap_or(&Value::Null);
     for predicate in &spec.predicates {
-        if read_pointer(body, predicate.pointer) != Some(&predicate.equals) {
+        if read_pointer(body, &predicate.pointer) != Some(&predicate.equals) {
             return check_result(
                 MonitorStatus::Down,
                 Some("predicate"),
@@ -103,7 +103,7 @@ fn judge_response(spec: &HttpCheckSpec, observation: &HttpObservation) -> CheckR
             );
         }
     }
-    if let Some(keyword) = spec.body_contains {
+    if let Some(keyword) = spec.body_contains.as_deref() {
         let found = observation
             .text
             .as_deref()
@@ -133,7 +133,7 @@ fn status_from_body(
     map: &crate::domain::HttpStatusMap,
 ) -> Option<CheckResult> {
     let body = observation.body.as_ref()?;
-    let value = read_pointer(body, map.pointer)?.as_str()?;
+    let value = read_pointer(body, &map.pointer)?.as_str()?;
     let latency = Some(observation.latency_ms);
     if value == map.healthy && spec.expected_statuses.contains(&observation.status) {
         return Some(check_result(
@@ -144,7 +144,7 @@ fn status_from_body(
             None,
         ));
     }
-    if map.degraded == Some(value) && observation.status == 200 {
+    if map.degraded.as_deref() == Some(value) && observation.status == 200 {
         return Some(check_result(
             MonitorStatus::Degraded,
             Some("partial"),
@@ -153,7 +153,7 @@ fn status_from_body(
             None,
         ));
     }
-    if map.down == Some(value) {
+    if map.down.as_deref() == Some(value) {
         return Some(check_result(
             MonitorStatus::Down,
             Some("http_status"),
@@ -162,7 +162,7 @@ fn status_from_body(
             None,
         ));
     }
-    if map.misconfigured == Some(value) {
+    if map.misconfigured.as_deref() == Some(value) {
         return Some(misconfigured(
             "The endpoint reported that it is misconfigured.",
             latency,
@@ -180,11 +180,11 @@ mod tests {
 
     fn spec() -> HttpCheckSpec {
         HttpCheckSpec {
-            url_var: "URL_FIXTURE",
-            expected_path: "/ready",
+            url_var: "URL_FIXTURE".into(),
+            expected_path: "/ready".into(),
             expected_statuses: vec![200],
             predicates: vec![JsonPredicate {
-                pointer: "/status",
+                pointer: "/status".into(),
                 equals: json!("ready"),
             }],
             max_bytes: 4_096,
@@ -205,11 +205,11 @@ mod tests {
             expected_statuses: vec![200, 503],
             predicates: Vec::new(),
             status_from_body: Some(HttpStatusMap {
-                pointer: "/state",
-                healthy: "ok",
-                degraded: Some("partial"),
-                down: Some("down"),
-                misconfigured: Some("setup"),
+                pointer: "/state".into(),
+                healthy: "ok".into(),
+                degraded: Some("partial".into()),
+                down: Some("down".into()),
+                misconfigured: Some("setup".into()),
             }),
             ..spec()
         }
@@ -362,8 +362,8 @@ mod tests {
     fn a_body_status_the_spec_does_not_name_is_not_matched_by_accident() {
         let spec = HttpCheckSpec {
             status_from_body: Some(HttpStatusMap {
-                pointer: "/state",
-                healthy: "ok",
+                pointer: "/state".into(),
+                healthy: "ok".into(),
                 degraded: None,
                 down: None,
                 misconfigured: None,
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn a_keyword_must_appear_in_the_body() {
         let spec = HttpCheckSpec {
-            body_contains: Some("Welcome"),
+            body_contains: Some("Welcome".into()),
             ..page()
         };
 

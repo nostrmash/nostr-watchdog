@@ -32,10 +32,11 @@ pub(crate) async fn project_view(
 }
 
 pub(crate) async fn status(store: &D1Store<'_>, now: i64) -> Result<Value, StoreError> {
+    let catalog = projects();
     let projects = futures_util::future::try_join_all(
-        projects()
+        catalog
             .iter()
-            .map(|project| project_view(store, project.id, now)),
+            .map(|project| project_view(store, &project.id, now)),
     )
     .await?;
     Ok(json!({"contract": "watchdog-transport-health-v1", "projects": projects}))
@@ -51,9 +52,9 @@ pub(crate) async fn sample(
     now: i64,
 ) -> Result<(), StoreError> {
     let (observations, previous, marmot) = futures_util::try_join!(
-        store.transport_observations(project.id, failure_threshold(get)),
-        cached(store, project.id),
-        store.marmot_project(project.id),
+        store.transport_observations(&project.id, failure_threshold(get)),
+        cached(store, &project.id),
+        store.marmot_project(&project.id),
     )?;
     let assessment = assess(
         settings,
@@ -71,7 +72,7 @@ pub(crate) async fn sample(
     );
     store
         .record_transport_observation(
-            &cache_key(project.id),
+            &cache_key(&project.id),
             &assessment.payload,
             &assessment.notices,
             now,

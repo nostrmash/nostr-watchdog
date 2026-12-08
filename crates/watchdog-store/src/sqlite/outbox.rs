@@ -35,7 +35,7 @@ impl SqliteStore {
             .iter()
             .map(|p| {
                 serde_json::json!({
-                    "projectId": p.id, "latestDeliveries": latest.remove(p.id).unwrap_or_default(),
+                    "projectId": p.id, "latestDeliveries": latest.remove(p.id.as_ref()).unwrap_or_default(),
                 })
             })
             .collect::<Vec<_>>();

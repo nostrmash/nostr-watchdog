@@ -354,10 +354,10 @@ pub fn monitor_diagnostics(
     let monitors: Vec<_> = watchdog_core::catalog::monitors()
             .into_iter()
             .map(|monitor| {
-                let enabled = get(monitor.enable_var) == "true";
+                let enabled = get(&monitor.enable_var) == "true";
                 let observed = observations
                     .iter()
-                    .find(|row| row["monitor_id"] == monitor.id);
+                    .find(|row| row["monitor_id"].as_str() == Some(monitor.id.as_ref()));
                 let heartbeat = (monitor.kind == watchdog_core::CheckKind::SignedHeartbeat).then(|| {
                     let value = |key| observed.and_then(|row| row[key].as_i64());
                     serde_json::json!({
@@ -464,7 +464,7 @@ async fn heartbeat<S: OperationalStore>(
     if (now - reported * 1000).abs() > settings.skew_seconds * 1000 {
         return json_response(401, json!({"error": "unauthorized"}));
     }
-    let current = key_for(&get("HEARTBEAT_KEYS"), monitor.id);
+    let current = key_for(&get("HEARTBEAT_KEYS"), &monitor.id);
     if current == KeyLookup::Invalid {
         return json_response(503, json!({"error": "not_configured"}));
     }
@@ -482,7 +482,7 @@ async fn heartbeat<S: OperationalStore>(
     let previous_ok = if current_ok {
         false
     } else {
-        match key_for(&get("HEARTBEAT_KEYS_PREVIOUS"), monitor.id) {
+        match key_for(&get("HEARTBEAT_KEYS_PREVIOUS"), &monitor.id) {
             KeyLookup::Value(previous) => verify_hmac_sha256(&previous, &canonical, signature),
             _ => false,
         }
@@ -498,8 +498,8 @@ async fn heartbeat<S: OperationalStore>(
     };
     match store
         .store_heartbeat(&HeartbeatReport {
-            monitor_id: monitor.id,
-            project_id: monitor.project_id,
+            monitor_id: &monitor.id,
+            project_id: &monitor.project_id,
             now,
             reported_at: reported * 1000,
             nonce,
@@ -580,7 +580,7 @@ where
         dedupe_key: format!("test:{project_id}:{}", Uuid::new_v4()),
         destination,
         severity: Severity::Info,
-        text: format_test_message(project.display_name, now, &id),
+        text: format_test_message(&project.display_name, now, &id),
     };
     let allowed = store
         .insert_alert_if_allowed(
@@ -705,9 +705,10 @@ async fn ready<S: OperationalStore>(
     let Ok((pending, recent)) = store.count_delivery_pressure(now).await else {
         return json_response(503, json!({"ready": false, "error": "outbox_unavailable"}));
     };
-    let mut marmot_projects = watchdog_core::catalog::projects()
+    let projects = watchdog_core::catalog::projects();
+    let mut marmot_projects = projects
         .iter()
-        .filter(|project| watchdog_core::settings::marmot_enabled_for(settings, get, project.id))
+        .filter(|project| watchdog_core::settings::marmot_enabled_for(settings, get, &project.id))
         .peekable();
     let marmot_requested = marmot_projects.peek().is_some();
     let marmot_state = if !marmot_requested {
@@ -1020,9 +1021,9 @@ fn valid_project_identity(
     project: &watchdog_core::ProjectDefinition,
     get: &impl Fn(&str) -> String,
 ) -> bool {
-    project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id)
+    project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), &project.id)
         .is_some_and(|recipient| watchdog_notify::recipient_pubkey(&recipient).is_ok())
-        && watchdog_notify::public_key_hex(&get(project.sender_secret)).is_ok()
+        && watchdog_notify::public_key_hex(&get(&project.sender_secret)).is_ok()
 }
 
 fn destination_flags(
@@ -1040,7 +1041,8 @@ fn destination_flags(
         !settings.emergency_disable_telegram && !get("TELEGRAM_BOT_TOKEN").is_empty();
     let mut flags = DestinationFlags::default();
     let mut all_nip17_configured = true;
-    for project in watchdog_core::catalog::projects().iter() {
+    let projects = watchdog_core::catalog::projects();
+    for project in &projects {
         if !enabled
             .iter()
             .any(|monitor| monitor.project_id == project.id)
@@ -1051,16 +1053,16 @@ fn destination_flags(
         let nip17 = !settings.emergency_disable_nip17 && bootstrap_ready && identity_ready;
         let marmot = !settings.emergency_disable_marmot && marmot_supported && identity_ready;
         let telegram = telegram_enabled
-            && watchdog_core::catalog::telegram_chat(&chat_ids, project.id).is_some();
+            && watchdog_core::catalog::telegram_chat(&chat_ids, &project.id).is_some();
         let routes = [Severity::Info, Severity::Warning, Severity::Critical]
-            .map(|severity| route_for(settings, get, project.id, severity));
+            .map(|severity| route_for(settings, get, &project.id, severity));
         if !settings.emergency_disable_nip17 && routes.iter().any(|route| route.nip17) {
             flags.nip17_required = true;
             all_nip17_configured &= nip17;
         }
         flags.telegram_configured |= telegram && routes.iter().any(|route| route.telegram);
         let webhook = !settings.emergency_disable_webhook
-            && watchdog_core::webhook::webhook_configured(get, project.id);
+            && watchdog_core::webhook::webhook_configured(get, &project.id);
         flags.webhook_configured |= webhook && routes.iter().any(|route| route.webhook);
         flags.marmot_configured |= marmot && routes.iter().any(|route| route.marmot);
         let [_, _, critical] = &routes;
@@ -1075,7 +1077,7 @@ fn destination_flags(
             || telegram_reachable
             || critical.webhook && webhook)
         {
-            flags.missing_critical_routes.push(project.id);
+            flags.missing_critical_routes.push(project.id.to_string());
         }
     }
     flags.nostr_ready = flags.nip17_required && all_nip17_configured;

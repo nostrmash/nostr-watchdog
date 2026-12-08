@@ -132,8 +132,8 @@ pub fn render(view: &MetricsView<'_>) -> String {
                 &mut out,
                 "watchdog_monitor_status",
                 &[
-                    ("project", monitor.project_id),
-                    ("monitor", monitor.id),
+                    ("project", &monitor.project_id),
+                    ("monitor", &monitor.id),
                     ("status", status.as_str()),
                 ],
                 i32::from(status == current),
@@ -150,7 +150,7 @@ pub fn render(view: &MetricsView<'_>) -> String {
         sample(
             &mut out,
             "watchdog_monitor_maintenance",
-            &[("project", monitor.project_id), ("monitor", monitor.id)],
+            &[("project", &monitor.project_id), ("monitor", &monitor.id)],
             i32::from(in_maintenance.iter().any(|id| id == monitor.id)),
         );
     }
@@ -165,7 +165,7 @@ pub fn render(view: &MetricsView<'_>) -> String {
                     sample(
                         &mut out,
                         name,
-                        &[("project", monitor.project_id), ("monitor", monitor.id)],
+                        &[("project", &monitor.project_id), ("monitor", &monitor.id)],
                         value,
                     );
                 }

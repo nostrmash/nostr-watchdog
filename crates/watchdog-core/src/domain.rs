@@ -1,4 +1,115 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
+
+/// Text owned by a catalog. A built-in definition borrows a static string.
+/// A catalog loaded from a file owns its text, so a reload can drop the
+/// previous catalog once the checks that cloned it have finished.
+#[derive(Clone, Debug, Eq)]
+pub struct Label(Cow<'static, str>);
+
+impl Label {
+    pub const fn borrowed(text: &'static str) -> Self {
+        Self(Cow::Borrowed(text))
+    }
+}
+
+impl std::ops::Deref for Label {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Label {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+impl std::borrow::Borrow<str> for Label {
+    fn borrow(&self) -> &str {
+        self
+    }
+}
+
+impl std::fmt::Display for Label {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self)
+    }
+}
+
+impl From<&'static str> for Label {
+    fn from(text: &'static str) -> Self {
+        Self::borrowed(text)
+    }
+}
+
+impl From<String> for Label {
+    fn from(text: String) -> Self {
+        Self(Cow::Owned(text))
+    }
+}
+
+impl From<Label> for String {
+    fn from(text: Label) -> Self {
+        text.0.into_owned()
+    }
+}
+
+impl PartialEq for Label {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl PartialEq<str> for Label {
+    fn eq(&self, other: &str) -> bool {
+        self.0.as_ref() == other
+    }
+}
+
+impl PartialEq<&str> for Label {
+    fn eq(&self, other: &&str) -> bool {
+        self.0.as_ref() == *other
+    }
+}
+
+impl PartialEq<Label> for str {
+    fn eq(&self, other: &Label) -> bool {
+        self == other.0.as_ref()
+    }
+}
+
+impl PartialEq<Label> for &str {
+    fn eq(&self, other: &Label) -> bool {
+        *self == other.0.as_ref()
+    }
+}
+
+impl PartialEq<String> for Label {
+    fn eq(&self, other: &String) -> bool {
+        self.0.as_ref() == other
+    }
+}
+
+impl PartialEq<Label> for String {
+    fn eq(&self, other: &Label) -> bool {
+        self == other.0.as_ref()
+    }
+}
+
+impl PartialEq<Label> for &String {
+    fn eq(&self, other: &Label) -> bool {
+        *self == other.0.as_ref()
+    }
+}
+
+impl Serialize for Label {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -491,27 +602,27 @@ pub struct AlertDraft {
 
 #[derive(Clone, Debug)]
 pub struct JsonPredicate {
-    pub pointer: &'static str,
+    pub pointer: Label,
     pub equals: serde_json::Value,
 }
 
 #[derive(Clone, Debug)]
 pub struct HttpStatusMap {
-    pub pointer: &'static str,
-    pub healthy: &'static str,
-    pub degraded: Option<&'static str>,
-    pub down: Option<&'static str>,
-    pub misconfigured: Option<&'static str>,
+    pub pointer: Label,
+    pub healthy: Label,
+    pub degraded: Option<Label>,
+    pub down: Option<Label>,
+    pub misconfigured: Option<Label>,
 }
 
 #[derive(Clone, Debug)]
 pub struct HttpCheckSpec {
-    pub url_var: &'static str,
-    pub expected_path: &'static str,
+    pub url_var: Label,
+    pub expected_path: Label,
     pub expected_statuses: Vec<u16>,
     pub predicates: Vec<JsonPredicate>,
     pub max_bytes: usize,
-    pub bearer_secret: Option<&'static str>,
+    pub bearer_secret: Option<Label>,
     pub status_from_body: Option<HttpStatusMap>,
     /// How long readiness may take. `None` uses the runtime's probe timeout.
     pub timeout_ms: Option<i64>,
@@ -522,9 +633,9 @@ pub struct HttpCheckSpec {
     /// body reaches an alert.
     pub dependencies: Vec<DependencyCheck>,
     /// The name probe summaries use for the service.
-    pub service: Option<&'static str>,
+    pub service: Option<Label>,
     /// Text the response body must contain.
-    pub body_contains: Option<&'static str>,
+    pub body_contains: Option<Label>,
     /// A passing response slower than this is degraded.
     pub max_latency_ms: Option<i64>,
 }
@@ -541,7 +652,7 @@ pub enum NetCheckSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TcpCheckSpec {
     /// Names the setting that holds `host:port`.
-    pub address_var: &'static str,
+    pub address_var: Label,
     /// `None` uses the runtime's probe timeout.
     pub timeout_ms: Option<i64>,
 }
@@ -549,16 +660,16 @@ pub struct TcpCheckSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsCheckSpec {
     /// Names the setting that holds the DNS name.
-    pub name_var: &'static str,
+    pub name_var: Label,
     pub record_type: DnsRecordType,
     /// Record values that must all be present. Empty accepts any answer.
-    pub expected: Vec<&'static str>,
+    pub expected: Vec<Label>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsCheckSpec {
     /// Names the setting that holds `host` or `host:port`. The port defaults to 443.
-    pub address_var: &'static str,
+    pub address_var: Label,
     /// The check is degraded when the certificate expires within this many days.
     pub warn_days: i64,
 }
@@ -607,9 +718,9 @@ impl DnsRecordType {
 /// A cheap endpoint that tells a slow or failing service from one that is gone.
 #[derive(Clone, Debug)]
 pub struct LivenessFallback {
-    pub path: &'static str,
+    pub path: Label,
     /// The trimmed response body that means the service is alive.
-    pub expected_body: &'static str,
+    pub expected_body: Label,
     pub timeout_ms: i64,
 }
 
@@ -618,10 +729,10 @@ pub struct LivenessFallback {
 /// `"unavailable"`.
 #[derive(Clone, Debug)]
 pub struct DependencyCheck {
-    pub name: &'static str,
-    pub label: &'static str,
+    pub name: Label,
+    pub label: Label,
     /// Labels for known values of `checks.<name>Error`.
-    pub errors: Vec<(&'static str, &'static str)>,
+    pub errors: Vec<(Label, Label)>,
 }
 
 impl HttpCheckSpec {
@@ -638,18 +749,18 @@ impl HttpCheckSpec {
 
 #[derive(Clone, Debug)]
 pub struct MonitorDefinition {
-    pub id: &'static str,
-    pub project_id: &'static str,
+    pub id: Label,
+    pub project_id: Label,
     pub kind: CheckKind,
-    pub display_name: &'static str,
-    pub enable_var: &'static str,
+    pub display_name: Label,
+    pub enable_var: Label,
     pub interval_seconds: i64,
     pub failure_threshold: i64,
     pub recovery_threshold: i64,
     pub unknown_threshold: i64,
     pub severity: Severity,
     pub incident_on_degraded: bool,
-    pub runbook_path: &'static str,
+    pub runbook_path: Label,
     pub http: Option<HttpCheckSpec>,
     /// Set for the `tcp`, `dns` and `tls_expiry` kinds.
     pub net: Option<NetCheckSpec>,
@@ -660,10 +771,10 @@ pub struct MonitorDefinition {
 
 #[derive(Clone, Debug)]
 pub struct ProjectDefinition {
-    pub id: &'static str,
-    pub display_name: &'static str,
-    pub contact_name: &'static str,
-    pub sender_secret: &'static str,
+    pub id: Label,
+    pub display_name: Label,
+    pub contact_name: Label,
+    pub sender_secret: Label,
 }
 
 pub fn clamp_i64(value: i64, min: i64, max: i64) -> i64 {

@@ -27,6 +27,7 @@
 - Repeat a failed check from other locations before it counts. On Cloudflare, bind the `ProbeLocation` Durable Object and name location hints in `PROBE_LOCATIONS`. On the native runtime, name peer instances in `PROBE_PEERS` and share a `PROBE_PEER_TOKEN`; a peer answers `POST /v1/probe/<monitorId>`. `PROBE_QUORUM` sets how many locations must fail, a majority by default. A location that does not answer counts toward the failure.
 - The secondary route and the maintenance windows add migration `0014_secondary_page_maintenance.sql`: on Cloudflare, run `wrangler d1 migrations apply` before deploying, or the Worker answers `schema_not_ready`.
 - Record a committed Marmot conversation migration on the native runtime after an alert has been delivered. The commit succeeded in the helper but the operator route answered `migration_projection_pending`, because a delivery clears the recorded conversation id and the update required it to match.
+- Reload a native catalog from `WATCHDOG_CATALOG_FILE` on `SIGHUP`. The new text is installed only after it validates; a file that cannot be read or a catalog that fails validation leaves the running catalog in place. `WATCHDOG_CATALOG` and the Cloudflare catalog still change only on restart or redeploy. Environment variables and the TOML file are not re-read.
 
 ## 0.3.0 - 2026-12-07
 

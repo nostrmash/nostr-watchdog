@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{heartbeat, http, HttpMonitor};
 use crate::{
-    CheckKind, DependencyCheck, DnsCheckSpec, DnsRecordType, JsonPredicate, LivenessFallback,
-    MonitorDefinition, NetCheckSpec, ProjectDefinition, Severity, TcpCheckSpec, TlsCheckSpec,
+    CheckKind, DependencyCheck, DnsCheckSpec, DnsRecordType, HttpCheckSpec, JsonPredicate,
+    LivenessFallback, MonitorDefinition, NetCheckSpec, ProjectDefinition, Severity, TcpCheckSpec,
+    TlsCheckSpec,
 };
 
 /// Where the catalog will run. Some check kinds need a runtime that can open
@@ -18,15 +18,22 @@ pub enum Runtime {
     Cloudflare,
 }
 
-// Both deployment targets bind one immutable configuration per process/isolate.
-// Definitions borrow from that configuration for the lifetime of the runtime.
-static ACTIVE: OnceLock<Active> = OnceLock::new();
+// The active catalog is owned, so a native process can replace it after a
+// validated reload. Readers clone the `Arc` and keep that generation for the
+// check they are already running. An empty source is the built-in catalog.
+static ACTIVE: RwLock<Option<Arc<Snapshot>>> = RwLock::new(None);
 
-struct Active {
+struct Snapshot {
     source: String,
-    custom: Option<Config>,
-    projects: OnceLock<Vec<ProjectDefinition>>,
-    monitors: OnceLock<Vec<MonitorDefinition>>,
+    projects: Vec<ProjectDefinition>,
+    monitors: Vec<MonitorDefinition>,
+}
+
+fn current() -> Option<Arc<Snapshot>> {
+    ACTIVE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 #[derive(Deserialize)]
@@ -418,151 +425,176 @@ impl Config {
 }
 
 impl Monitor {
-    fn definition(&'static self) -> MonitorDefinition {
-        let mut monitor = match &self.http {
-            Some(h) => http(HttpMonitor {
-                kind: if self.kind == Kind::Http {
-                    CheckKind::Http
-                } else {
-                    CheckKind::HttpJson
-                },
-                id: &self.id,
-                project_id: &self.project,
-                display_name: &self.name,
-                enable_var: &self.enable_var,
-                severity: self.severity,
-                incident_on_degraded: false,
-                runbook_path: &self.runbook_path,
-                url_var: &h.url_var,
-                expected_path: &h.path,
-                expected_statuses: h.expected_statuses.as_deref().unwrap_or(&[200]),
-                predicates: &h
-                    .predicates
-                    .iter()
-                    .map(|p| JsonPredicate {
-                        pointer: &p.pointer,
-                        equals: p.equals.clone(),
-                    })
-                    .collect::<Vec<_>>(),
-                max_bytes: h.max_bytes.unwrap_or(if self.kind == Kind::Http {
-                    PAGE_MAX_BYTES
-                } else {
-                    JSON_MAX_BYTES
-                }),
-                bearer_secret: h.bearer_secret.as_deref(),
-                status_from_body: None,
-            }),
-            None => heartbeat(
-                &self.id,
-                &self.project,
-                &self.name,
-                &self.enable_var,
-                &self.runbook_path,
-            ),
+    /// Owns every string, so the parsed config can be dropped.
+    fn definition(&self) -> MonitorDefinition {
+        let text = |value: &str| crate::domain::Label::from(value.to_string());
+        let kind = match self.kind {
+            Kind::Http => CheckKind::Http,
+            Kind::HttpJson => CheckKind::HttpJson,
+            Kind::Tcp => CheckKind::Tcp,
+            Kind::Dns => CheckKind::Dns,
+            Kind::TlsExpiry => CheckKind::TlsExpiry,
+            Kind::SignedHeartbeat => CheckKind::SignedHeartbeat,
         };
-        if let (Some(spec), Some(h)) = (monitor.http.as_mut(), &self.http) {
-            spec.body_contains = h.body_contains.as_deref();
-            spec.max_latency_ms = h.max_latency_ms;
-            spec.timeout_ms = h.timeout_ms;
-            spec.service = h.service.as_deref();
-            spec.liveness = h.liveness.as_ref().map(|liveness| LivenessFallback {
-                path: &liveness.path,
-                expected_body: &liveness.expected_body,
+        let http = self.http.as_ref().map(|spec| HttpCheckSpec {
+            url_var: text(&spec.url_var),
+            expected_path: text(&spec.path),
+            expected_statuses: spec.expected_statuses.clone().unwrap_or_else(|| vec![200]),
+            predicates: spec
+                .predicates
+                .iter()
+                .map(|predicate| JsonPredicate {
+                    pointer: text(&predicate.pointer),
+                    equals: predicate.equals.clone(),
+                })
+                .collect(),
+            max_bytes: spec.max_bytes.unwrap_or(if self.kind == Kind::Http {
+                PAGE_MAX_BYTES
+            } else {
+                JSON_MAX_BYTES
+            }),
+            bearer_secret: spec.bearer_secret.as_ref().map(|secret| text(secret)),
+            status_from_body: None,
+            timeout_ms: spec.timeout_ms,
+            liveness: spec.liveness.as_ref().map(|liveness| LivenessFallback {
+                path: text(&liveness.path),
+                expected_body: text(&liveness.expected_body),
                 timeout_ms: liveness.timeout_ms,
-            });
-            spec.dependencies = h
+            }),
+            dependencies: spec
                 .dependencies
                 .iter()
                 .map(|dependency| DependencyCheck {
-                    name: &dependency.name,
-                    label: &dependency.label,
+                    name: text(&dependency.name),
+                    label: text(&dependency.label),
                     errors: dependency
                         .errors
                         .iter()
-                        .map(|(code, label)| (code.as_str(), label.as_str()))
+                        .map(|(code, label)| (text(code), text(label)))
                         .collect(),
                 })
-                .collect();
-        }
-        if let Some(tcp) = &self.tcp {
-            monitor.kind = CheckKind::Tcp;
-            monitor.net = Some(NetCheckSpec::Tcp(TcpCheckSpec {
-                address_var: &tcp.address_var,
+                .collect(),
+            service: spec.service.as_ref().map(|service| text(service)),
+            body_contains: spec.body_contains.as_ref().map(|body| text(body)),
+            max_latency_ms: spec.max_latency_ms,
+        });
+        let net = if let Some(tcp) = &self.tcp {
+            Some(NetCheckSpec::Tcp(TcpCheckSpec {
+                address_var: text(&tcp.address_var),
                 timeout_ms: tcp.timeout_ms,
-            }));
-        }
-        if let Some(dns) = &self.dns {
-            monitor.kind = CheckKind::Dns;
-            monitor.net = Some(NetCheckSpec::Dns(DnsCheckSpec {
-                name_var: &dns.name_var,
+            }))
+        } else if let Some(dns) = &self.dns {
+            Some(NetCheckSpec::Dns(DnsCheckSpec {
+                name_var: text(&dns.name_var),
                 record_type: dns.record_type,
-                expected: dns.expected.iter().map(String::as_str).collect(),
-            }));
+                expected: dns.expected.iter().map(|value| text(value)).collect(),
+            }))
+        } else {
+            self.tls.as_ref().map(|tls| {
+                NetCheckSpec::TlsExpiry(TlsCheckSpec {
+                    address_var: text(&tls.address_var),
+                    warn_days: tls.warn_days,
+                })
+            })
+        };
+        MonitorDefinition {
+            id: text(&self.id),
+            project_id: text(&self.project),
+            kind,
+            display_name: text(&self.name),
+            enable_var: text(&self.enable_var),
+            interval_seconds: self.interval_seconds,
+            failure_threshold: self.failure_threshold,
+            recovery_threshold: self.recovery_threshold,
+            unknown_threshold: super::COMMON_UNKNOWN,
+            severity: self.severity,
+            incident_on_degraded: self
+                .incident_on_degraded
+                .unwrap_or(matches!(self.kind, Kind::SignedHeartbeat | Kind::TlsExpiry)),
+            runbook_path: text(&self.runbook_path),
+            http,
+            net,
+            version_vendor: None,
+            public: self.public,
         }
-        if let Some(tls) = &self.tls {
-            monitor.kind = CheckKind::TlsExpiry;
-            monitor.net = Some(NetCheckSpec::TlsExpiry(TlsCheckSpec {
-                address_var: &tls.address_var,
-                warn_days: tls.warn_days,
-            }));
-        }
-        monitor.incident_on_degraded = self
-            .incident_on_degraded
-            .unwrap_or(matches!(self.kind, Kind::SignedHeartbeat | Kind::TlsExpiry));
-        monitor.interval_seconds = self.interval_seconds;
-        monitor.severity = self.severity;
-        monitor.failure_threshold = self.failure_threshold;
-        monitor.recovery_threshold = self.recovery_threshold;
-        monitor.public = self.public;
-        monitor
     }
 }
 
+fn snapshot(raw: &str, runtime: Runtime) -> Result<Snapshot, String> {
+    let config = Config::parse(raw, runtime)?;
+    Ok(Snapshot {
+        source: raw.to_string(),
+        projects: config
+            .projects
+            .iter()
+            .map(|project| ProjectDefinition {
+                id: project.id.clone().into(),
+                display_name: project.name.clone().into(),
+                contact_name: project
+                    .contact_name
+                    .clone()
+                    .unwrap_or_else(|| project.name.clone())
+                    .into(),
+                sender_secret: project.sender_secret.clone().into(),
+            })
+            .collect(),
+        monitors: config.monitors.iter().map(Monitor::definition).collect(),
+    })
+}
+
+fn install(snapshot: Option<Snapshot>) {
+    *ACTIVE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.map(Arc::new);
+}
+
+/// Installs the catalog for this process. A second call with the same text
+/// succeeds. A different text is refused: use [`reload`] to replace it.
 pub fn configure(raw: Option<&str>, runtime: Runtime) -> Result<(), String> {
     let source = raw.unwrap_or("");
-    if ACTIVE.get().is_none() {
-        let custom = raw.map(|raw| Config::parse(raw, runtime)).transpose()?;
-        let _ = ACTIVE.set(Active {
-            source: source.into(),
-            custom,
-            projects: OnceLock::new(),
-            monitors: OnceLock::new(),
-        });
-    }
-    let current = ACTIVE.get().expect("catalog initialized");
-    if current.source != source || current.custom.is_some() != raw.is_some() {
+    if let Some(active) = current() {
+        if active.source == source {
+            return Ok(());
+        }
         return Err(
             "catalog changed in an active runtime; restart with the new configuration".into(),
         );
     }
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    install(Some(snapshot(raw, runtime)?));
     Ok(())
 }
 
-pub(super) fn projects() -> Option<&'static [ProjectDefinition]> {
-    let active = ACTIVE.get()?;
-    let custom = active.custom.as_ref()?;
-    Some(active.projects.get_or_init(|| {
-        custom
-            .projects
-            .iter()
-            .map(|p| ProjectDefinition {
-                id: &p.id,
-                display_name: &p.name,
-                contact_name: p.contact_name.as_deref().unwrap_or(&p.name),
-                sender_secret: &p.sender_secret,
-            })
-            .collect()
-    }))
+/// Replaces the active catalog after the new text validates. The previous
+/// catalog stays in place when validation fails, and an identical text is
+/// left as it is. `None` restores the built-in catalog.
+pub fn reload(raw: Option<&str>, runtime: Runtime) -> Result<(), String> {
+    let Some(raw) = raw else {
+        install(None);
+        return Ok(());
+    };
+    let next = snapshot(raw, runtime)?;
+    if current().is_some_and(|active| active.source == next.source) {
+        return Ok(());
+    }
+    install(Some(next));
+    Ok(())
 }
 
-pub(super) fn monitors() -> Option<&'static [MonitorDefinition]> {
-    let active = ACTIVE.get()?;
-    let custom = active.custom.as_ref()?;
-    Some(
-        active
-            .monitors
-            .get_or_init(|| custom.monitors.iter().map(Monitor::definition).collect()),
-    )
+pub(super) fn projects() -> Option<Vec<ProjectDefinition>> {
+    current().map(|active| active.projects.clone())
+}
+
+pub(super) fn monitors() -> Option<Vec<MonitorDefinition>> {
+    current().map(|active| active.monitors.clone())
+}
+
+/// The text of the catalog installed over the built-in one. `None` while the
+/// built-in catalog is active.
+pub fn active_source() -> Option<String> {
+    current().map(|active| active.source.clone())
 }
 
 #[cfg(test)]
@@ -595,15 +627,23 @@ mod tests {
             Box::leak(Box::new(Config::parse(&raw, Runtime::Native).unwrap()));
         let spec = config.monitors[0].definition().http.unwrap();
         assert_eq!(spec.timeout_ms, Some(10_000));
-        assert_eq!(spec.service, Some("Orders"));
+        assert_eq!(spec.service.as_deref(), Some("Orders"));
         let liveness = spec.liveness.as_ref().unwrap();
         assert_eq!(
-            (liveness.path, liveness.expected_body, liveness.timeout_ms),
+            (
+                liveness.path.as_ref(),
+                liveness.expected_body.as_ref(),
+                liveness.timeout_ms
+            ),
             ("/health", "OK", 1_000)
         );
         assert_eq!(spec.dependencies[0].name, "db");
         assert_eq!(
-            spec.dependencies[0].errors,
+            spec.dependencies[0]
+                .errors
+                .iter()
+                .map(|(code, label)| (code.as_ref(), label.as_ref()))
+                .collect::<Vec<_>>(),
             vec![("timeout", "database timed out")]
         );
         assert_eq!(spec.extra_budget_ms(5_000), 6_000);
@@ -687,7 +727,10 @@ mod tests {
         assert!(spec.predicates.is_empty());
         assert_eq!(spec.expected_statuses, vec![200]);
         assert_eq!(spec.max_bytes, PAGE_MAX_BYTES);
-        assert_eq!((spec.body_contains, spec.max_latency_ms), (None, None));
+        assert_eq!(
+            (spec.body_contains.as_ref(), spec.max_latency_ms),
+            (None, None)
+        );
         assert!(!page.incident_on_degraded);
 
         let tuned = definition(
@@ -699,7 +742,7 @@ mod tests {
         );
         let spec = tuned.http.as_ref().unwrap();
         assert_eq!(spec.expected_statuses, vec![200, 401]);
-        assert_eq!(spec.body_contains, Some("Sign in"));
+        assert_eq!(spec.body_contains.as_deref(), Some("Sign in"));
         assert_eq!(spec.max_latency_ms, Some(800));
         assert_eq!(spec.max_bytes, 4096);
         assert!(tuned.incident_on_degraded);
@@ -730,7 +773,7 @@ mod tests {
         assert_eq!(
             tcp.net,
             Some(NetCheckSpec::Tcp(TcpCheckSpec {
-                address_var: "SHOP_DB_ADDRESS",
+                address_var: "SHOP_DB_ADDRESS".into(),
                 timeout_ms: Some(2500),
             }))
         );
@@ -745,9 +788,9 @@ mod tests {
         assert_eq!(
             dns.net,
             Some(NetCheckSpec::Dns(DnsCheckSpec {
-                name_var: "SHOP_DNS_NAME",
+                name_var: "SHOP_DNS_NAME".into(),
                 record_type: DnsRecordType::Mx,
-                expected: vec!["10 mail.example.com"],
+                expected: vec!["10 mail.example.com".into()],
             }))
         );
         let plain = definition(
@@ -758,7 +801,7 @@ mod tests {
         assert_eq!(
             plain.net,
             Some(NetCheckSpec::Dns(DnsCheckSpec {
-                name_var: "SHOP_DNS_NAME",
+                name_var: "SHOP_DNS_NAME".into(),
                 record_type: DnsRecordType::A,
                 expected: Vec::new(),
             }))
@@ -776,7 +819,7 @@ mod tests {
         assert_eq!(
             tls.net,
             Some(NetCheckSpec::TlsExpiry(TlsCheckSpec {
-                address_var: "SHOP_TLS_ADDRESS",
+                address_var: "SHOP_TLS_ADDRESS".into(),
                 warn_days: 14,
             }))
         );

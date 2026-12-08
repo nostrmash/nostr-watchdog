@@ -61,12 +61,12 @@ pub async fn deliver_nip17<S: OperationalStore, R: RelayIo, C: Clock>(
     let Some(project) = project_by_id(&row.project_id) else {
         return terminal("project_invalid");
     };
-    let nsec = get(project.sender_secret);
+    let nsec = get(&project.sender_secret);
     if nsec.is_empty() {
         return terminal("sender_key_missing");
     }
     let Some(recipient_raw) =
-        project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id)
+        project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), &project.id)
     else {
         return terminal("recipient_missing");
     };
@@ -186,7 +186,7 @@ pub async fn deliver_nip17<S: OperationalStore, R: RelayIo, C: Clock>(
             &nsec,
             &recipient,
             &row.payload_text,
-            project.contact_name,
+            &project.contact_name,
             (row.created_at / 1000) as u64,
         ) else {
             return terminal("envelope_invalid");

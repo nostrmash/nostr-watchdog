@@ -40,6 +40,7 @@ pub fn spawn_all(
     }
     jobs.spawn(push_loop(state.clone(), stop.clone(), runtime_id.clone()));
     jobs.spawn(sync_loop(state.clone(), stop.clone()));
+    jobs.spawn(reload_loop(state.clone(), stop.clone()));
     jobs
 }
 
@@ -56,12 +57,14 @@ pub fn check_period(intervals_seconds: impl IntoIterator<Item = i64>) -> Duratio
 }
 
 pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBool>) {
-    let enabled = watchdog_core::catalog::enabled_monitors(|key: &str| {
-        state.vars.get(key).cloned().unwrap_or_default()
-    });
-    let mut ticker = tokio::time::interval(check_period(
-        enabled.iter().map(|monitor| monitor.interval_seconds),
-    ));
+    let period_for = |state: &AppState| {
+        let enabled = watchdog_core::catalog::enabled_monitors(|key: &str| {
+            state.vars.get(key).cloned().unwrap_or_default()
+        });
+        check_period(enabled.iter().map(|monitor| monitor.interval_seconds))
+    };
+    let mut period = period_for(&state);
+    let mut ticker = tokio::time::interval(period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -91,6 +94,16 @@ pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atomi
         .await
         {
             tracing::error!(%error, "check cycle failed");
+        }
+        // A reloaded catalog can add or remove a sub-minute monitor. The next
+        // tick uses the new period; reset so creating the ticker does not also
+        // fire one immediately.
+        let next = period_for(&state);
+        if next != period {
+            period = next;
+            ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.reset();
         }
     }
 }
@@ -221,25 +234,75 @@ pub async fn push_loop(
 }
 
 pub async fn sync_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBool>) {
-    let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
-    let settings = load_settings(get);
-    if !watchdog_core::catalog::projects()
-        .iter()
-        .any(|project| watchdog_core::settings::marmot_enabled_for(&settings, &get, project.id))
-    {
-        return;
-    }
-    let mut ticker =
-        tokio::time::interval(Duration::from_secs(settings.sync_interval_seconds as u64));
+    let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
+    let mut ticker = tokio::time::interval(Duration::from_secs(
+        settings.sync_interval_seconds.max(1) as u64,
+    ));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+        let settings = load_settings(get);
+        if !watchdog_core::catalog::projects().iter().any(|project| {
+            watchdog_core::settings::marmot_enabled_for(&settings, &get, &project.id)
+        }) {
+            continue;
+        }
         if let Err(error) = marmot::sync(&state.vars).await {
             tracing::warn!(%error, "marmot sync failed");
         }
+    }
+}
+
+/// `SIGHUP` re-reads the catalog file. The loop ends when the process is
+/// stopping. Other systems have no hangup signal; the catalog stays as it
+/// was loaded.
+pub async fn reload_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBool>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut hangup = match signal(SignalKind::hangup()) {
+            Ok(hangup) => hangup,
+            Err(error) => {
+                tracing::warn!(%error, "catalog reload is unavailable");
+                return;
+            }
+        };
+        loop {
+            tokio::select! {
+                _ = hangup.recv() => {}
+                _ = stopped(&stop) => break,
+            }
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            match crate::config::reload_catalog(&state.vars) {
+                Ok(true) => info!("catalog reloaded"),
+                Ok(false) => info!("catalog unchanged"),
+                Err(error) => {
+                    tracing::warn!(%error, "catalog reload rejected; the running catalog stays")
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        stopped(&stop).await;
+    }
+}
+
+/// Wakes a loop that otherwise waits on a signal, so shutdown is noticed
+/// without a hangup.
+async fn stopped(stop: &std::sync::atomic::AtomicBool) {
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 

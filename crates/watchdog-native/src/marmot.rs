@@ -45,9 +45,9 @@ pub async fn deliver(
     let Some(project) = project_by_id(&row.project_id) else {
         return failed("project_invalid");
     };
-    let nsec = get(project.sender_secret);
+    let nsec = get(&project.sender_secret);
     let recipient_raw =
-        match configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id) {
+        match configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), &project.id) {
             Ok(recipient) => recipient,
             Err("recipient_unconfigured") => return failed("recipient_missing"),
             Err(error) => return failed(error),
@@ -55,7 +55,7 @@ pub async fn deliver(
     let Ok(recipient) = recipient_pubkey(&recipient_raw) else {
         return failed("recipient_invalid");
     };
-    let conversation = match conversation_config(vars, project.id) {
+    let conversation = match conversation_config(vars, &project.id) {
         Ok(conversation) => conversation,
         Err(error) => return failed(error),
     };
@@ -73,7 +73,7 @@ pub async fn deliver(
     };
     let cached_sender = known.as_ref().and_then(|item| item.pubkey.as_deref());
     let cached_group = known.as_ref().and_then(|item| item.group_id_hex.clone());
-    let setup = onboard_request(&get, project.id, cached_sender.is_none());
+    let setup = onboard_request(&get, &project.id, cached_sender.is_none());
     let (account, group) = if let Some(setup) = setup {
         if !owns_claim(store, row, claim, &settings) {
             return pending("claim_lost");
@@ -897,12 +897,12 @@ pub async fn operator_onboard(
     let Some(project) = project_by_id(project_id) else {
         return Err("project_invalid".to_string());
     };
-    let nsec = get(project.sender_secret);
+    let nsec = get(&project.sender_secret);
     if nsec.is_empty() {
         return Err("sender_key_missing".to_string());
     }
     let recipient_raw =
-        configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project.id).map_err(
+        configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), &project.id).map_err(
             |error| {
                 if error == "recipient_unconfigured" {
                     "recipient_missing"
@@ -917,7 +917,7 @@ pub async fn operator_onboard(
         return Err("marmot_helper_unconfigured".to_string());
     };
     ensure_helper(vars, &socket).await?;
-    let conversation = conversation_config(vars, project.id)?;
+    let conversation = conversation_config(vars, &project.id)?;
     let settings = load_settings(get);
     let setup = OnboardRequest {
         operation_id: operation_id.to_string(),
@@ -988,7 +988,7 @@ pub async fn operator_migrate(
 ) -> Result<Value, String> {
     let config = project_by_id(project).ok_or("project_invalid")?;
     let get = |key: &str| vars.get(key).map(String::as_str).unwrap_or_default();
-    let account = public_key_hex(get(config.sender_secret)).map_err(|_| "sender_key_invalid")?;
+    let account = public_key_hex(get(&config.sender_secret)).map_err(|_| "sender_key_invalid")?;
     let recipient = configured_recipient(get("PROJECT_RECIPIENTS"), get("ADMIN_NPUB"), project)?;
     let recipient = recipient_pubkey(&recipient).map_err(|_| "recipient_invalid")?;
     let conversation = conversation_config(vars, project)?;

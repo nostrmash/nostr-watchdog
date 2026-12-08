@@ -907,21 +907,21 @@ mod tests {
             config_alias("STATUS_SIGNING_KEY"),
             Some("STATUS_SIGNING_SECRET")
         );
+        let listed = |name: &crate::domain::Label| {
+            let name = name.as_ref();
+            CONFIG_KEYS.contains(&name)
+        };
         for monitor in crate::catalog::monitors() {
-            assert!(
-                CONFIG_KEYS.contains(&monitor.enable_var),
-                "{}",
-                monitor.enable_var
-            );
+            assert!(listed(&monitor.enable_var), "{}", monitor.enable_var);
             if let Some(http) = &monitor.http {
-                assert!(CONFIG_KEYS.contains(&http.url_var), "{}", http.url_var);
-                if let Some(secret) = http.bearer_secret {
-                    assert!(CONFIG_KEYS.contains(&secret), "{secret}");
+                assert!(listed(&http.url_var), "{}", http.url_var);
+                if let Some(secret) = &http.bearer_secret {
+                    assert!(listed(secret), "{secret}");
                 }
             }
         }
         for project in crate::catalog::projects() {
-            assert!(CONFIG_KEYS.contains(&project.sender_secret));
+            assert!(listed(&project.sender_secret));
         }
         assert!(CONFIG_KEYS.contains(&"STATUS_READ_TOKEN"));
         assert!(CONFIG_KEYS.contains(&"STATUS_SIGNING_SECRET"));
