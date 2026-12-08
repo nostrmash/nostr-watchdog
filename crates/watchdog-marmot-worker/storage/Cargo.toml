@@ -1,6 +1,6 @@
 [package]
 name = "mdk-do-storage"
-version = "0.1.0"
+version.workspace = true
 description = "MDK StorageProvider for a Durable Object snapshot. Not SQLCipher."
 edition.workspace = true
 license.workspace = true

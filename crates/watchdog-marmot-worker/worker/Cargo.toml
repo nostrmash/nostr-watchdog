@@ -1,6 +1,6 @@
 [package]
 name = "marmot-worker"
-version = "0.1.0"
+version.workspace = true
 description = "Cloudflare Durable Object that runs official MDK for one sender."
 edition.workspace = true
 license.workspace = true

@@ -23,7 +23,7 @@ The native binary (`nostr-watchdog`) runs the shared monitoring core:
 
 Marmot delivery on the native process goes through `watchdog-marmot`, a separate executable that links official `marmot-app` at MDK `ca52a04`. It is a separate process because that crate's SQLCipher build and the operational SQLite database both export `links = "sqlite3"`, and Cargo can link only one of them. The helper reports application-message relay acceptance and native push uncertainty separately. Physical WhiteNoise acceptance remains pending.
 
-On Cloudflare, the Worker runs the shared engine and D1 outbox and calls its internal Marmot Durable Object through `MARMOT_SENDER`. Local workerd tests exercised a scheduled incident, independent MDK decryption, trigger recovery, and restart. [Integration evidence](docs/integration.md)
+On Cloudflare, the Worker runs the shared engine and D1 outbox and calls its internal Marmot Durable Object through `MARMOT_SENDER`. Local workerd tests exercised a scheduled incident, independent MDK decryption, trigger recovery, and restart. [Integration evidence](docs/internal/integration.md)
 
 New Marmot conversations are direct by default. WhiteNoise displays the project's existing Nostr identity as the chat peer. Set a project mode to `group` and supply a group name to create a named chat. Existing conversations keep receiving alerts until the operator explicitly switches the route. [Configuration and migration](docs/deployment.md#marmot-conversation-modes)
 
@@ -82,7 +82,7 @@ Every monitor stays off until its `ENABLE_*` flag is `true` and its URL or key i
 
 `cargo fmt --all -- --check`
 
-`cargo clippy --workspace --exclude watchdog-worker --all-targets -- -W clippy::all`
+`cargo clippy --workspace --exclude watchdog-worker --all-targets -- -D warnings`
 
 `cargo test --workspace --exclude watchdog-worker`
 
@@ -99,7 +99,8 @@ The MDK helper and the compile probe are outside the workspace. The helper needs
 ## Documentation
 
 - [Architecture](docs/architecture.md)
-- [Rust migration and test coverage](docs/parity.md)
+- [Delivery states](docs/delivery-states.md)
+- [Engineering records](docs/internal/README.md)
 - [MDK and Cloudflare compatibility](docs/mdk-compatibility.md)
 - [Marmot and push notifications](docs/marmot-push.md)
 - [Security model](docs/security.md)
@@ -110,4 +111,4 @@ The MDK helper and the compile probe are outside the workspace. The helper needs
 
 ## Release status
 
-See the [integration evidence](docs/integration.md) for the qualified runtime behavior. The [production and phone procedures](docs/acceptance.md) describe how to verify relay evidence and observe delivery on an iPhone.
+See the [integration evidence](docs/internal/integration.md) for the qualified runtime behavior. The [production and phone procedures](docs/acceptance.md) describe how to verify relay evidence and observe delivery on an iPhone.

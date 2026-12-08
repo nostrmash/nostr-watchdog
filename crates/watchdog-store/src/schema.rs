@@ -221,10 +221,6 @@ pub fn schema_status(applied: &[String], missing: &[String]) -> Result<(), &'sta
     Ok(())
 }
 
-pub fn column_name(table: &str, column: &str) -> String {
-    format!("{table}.{column}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

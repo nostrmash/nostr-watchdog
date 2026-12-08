@@ -4,7 +4,7 @@ Work happens on a branch. Cloudflare Workers Builds deploys the Rust Worker and 
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --exclude watchdog-worker --all-targets -- -W clippy::all
+cargo clippy --workspace --exclude watchdog-worker --all-targets -- -D warnings
 cargo test --workspace --exclude watchdog-worker
 ```
 

@@ -1,6 +1,6 @@
 [package]
 name = "watchdog-worker"
-version = "1.0.0-dev"
+version.workspace = true
 description = "Cloudflare Workers entrypoint for Nostr Watchdog."
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,6 @@ crate-type = ["cdylib"]
 serde_json = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-async-trait = { workspace = true }
 futures-util = "0.3"
 js-sys = "0.3"
 universal-time = "0.3"

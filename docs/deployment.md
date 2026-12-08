@@ -323,4 +323,4 @@ pnpm exec wrangler d1 migrations apply DB --local --config wrangler.install.toml
 pnpm exec wrangler dev --config wrangler.install.toml --test-scheduled
 ```
 
-Confirm the staging account supports the configured cron CPU budget. Measure startup time, isolate memory, CPU, remote D1 convergence, and recovery in the staging account. Local workerd evidence is recorded with the qualification results. [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/) · [Integration evidence](integration.md)
+Confirm the staging account supports the configured cron CPU budget. Measure startup time, isolate memory, CPU, remote D1 convergence, and recovery in the staging account. Local workerd evidence is recorded with the qualification results. [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/) · [Integration evidence](internal/integration.md)

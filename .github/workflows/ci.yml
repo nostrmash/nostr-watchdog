@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - main
-      - feat/rust-rewrite
-      - feat/rust-production-hardening
-      - feat/rust-integration
   pull_request:
   workflow_dispatch:
 
@@ -48,7 +45,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --locked --workspace --exclude watchdog-worker --all-targets -- -W clippy::all
+        run: cargo clippy --locked --workspace --exclude watchdog-worker --all-targets -- -D warnings
 
       - name: Test
         run: |

@@ -1,6 +1,6 @@
 [package]
 name = "watchdog-core"
-version = "1.0.0-dev"
+version.workspace = true
 description = "Shared monitoring, incident, and security logic for Nostr Watchdog."
 edition.workspace = true
 license.workspace = true

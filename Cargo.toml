@@ -13,13 +13,13 @@ exclude = ["probes/mdk-engine", "crates/watchdog-marmot"]
 # does not download OpenMLS. See probes/mdk-engine.
 
 [workspace.package]
+version = "0.3.0"
 edition = "2021"
 license = "Unlicense"
 publish = false
 rust-version = "1.91"
 
 [workspace.dependencies]
-async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 hex = "0.4"
 hmac = "0.12"

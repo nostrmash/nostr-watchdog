@@ -3,6 +3,7 @@
 //! The schema is the existing D1 migration chain plus additive Marmot
 //! metadata. MLS private keys are not stored here. Official MDK storage is a
 //! separate database.
+#![allow(clippy::too_many_arguments)]
 
 mod contract;
 pub mod incident_sql;
@@ -20,7 +21,7 @@ pub use model::{
 pub use schema::{
     schema_status, CHECK_SUCCESS_SQL, DELIVERY_ERRORS_SQL, INCIDENT_CONTROL_SQL, MIGRATIONS,
     MONITOR_OBSERVATIONS_SQL, OUTBOX_STATUS_SQL, REQUIRED_COLUMNS, REQUIRED_INDEXES,
-    SCHEMA_VERSION, SETTLEMENT_PREDICATE,
+    REQUIRED_TABLES, SCHEMA_VERSION, SETTLEMENT_PREDICATE,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;

@@ -1,6 +1,6 @@
 [package]
 name = "watchdog-native"
-version = "1.0.0-dev"
+version.workspace = true
 description = "Self-hosted Nostr Watchdog process."
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,6 @@ name = "nostr-watchdog"
 path = "src/main.rs"
 
 [dependencies]
-async-trait = { workspace = true }
 axum = "0.8"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

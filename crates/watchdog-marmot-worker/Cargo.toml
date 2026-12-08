@@ -3,6 +3,7 @@ resolver = "2"
 members = ["storage", "runtime", "interop", "worker"]
 
 [workspace.package]
+version = "0.3.0"
 edition = "2021"
 license = "Unlicense"
 publish = false

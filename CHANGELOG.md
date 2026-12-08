@@ -1,8 +1,29 @@
 # Changelog
 
-## 0.2.0 - unreleased
+## Unreleased
 
-This is a release candidate. It is not a published GitHub release and it has not been deployed.
+- Give release, advisory, and transport-failure notices the same alert frame as incidents.
+- Use one version, `0.3.0`, for every crate in the three Cargo workspaces. They previously reported `1.0.0-dev` and `0.1.0`.
+- Fail CI on any clippy warning.
+- Install the `wasm32-unknown-unknown` target and `llvm-tools` from `rust-toolchain.toml`.
+- Move the rewrite's engineering records to `docs/internal/` and add `docs/delivery-states.md` for the canonical state names.
+
+## 0.3.0 - 2026-12-07
+
+The first published release. The Linux amd64 image is on GHCR and attached to the GitHub release as a checksummed archive.
+
+- Replace the TypeScript Worker with a Rust workspace. One monitoring core runs as the native `nostr-watchdog` binary on SQLite and as a Cloudflare Worker on D1.
+- Make Marmot the primary alert transport, delivered to the project's WhiteNoise conversation. The native process calls the official MDK through the `watchdog-marmot` helper. On Cloudflare a Durable Object in the same Worker holds the MDK state.
+- Default new Marmot conversations to direct chats, with named groups as a per-project option.
+- Keep NIP-17 direct messages and Telegram as optional transports with per-project routing.
+- Load projects and monitors from a version 1 JSON catalog on both runtimes.
+- Escalate an open warning to critical on the same incident, and report transport health and Marmot storage capacity.
+- Report watchdog state from verified observations on `/v1/status`, `/readyz`, and the diagnostics routes.
+- Consolidate the production monitoring and Marmot Workers into one deployment.
+
+## 0.2.0 - not released
+
+This release candidate was never published or tagged. Its changes shipped as part of 0.3.0.
 
 - Open outbound Nostr sockets with the Workers `https` WebSocket upgrade. Relay configuration stays `wss://`. `ws://` is rejected.
 - Verify kind `10050` event ids and signatures before using inbox relays. Aggregate bootstrap relays and keep the newest valid event.

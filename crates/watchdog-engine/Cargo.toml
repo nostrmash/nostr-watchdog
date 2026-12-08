@@ -1,6 +1,6 @@
 [package]
 name = "watchdog-engine"
-version = "1.0.0-dev"
+version.workspace = true
 description = "Check cycle, incident commits, and alert dispatch for Nostr Watchdog."
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,6 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 futures-util = "0.3"
 regex = { workspace = true }
 serde = { workspace = true }

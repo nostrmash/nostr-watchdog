@@ -361,6 +361,22 @@ mod tests {
     }
 
     #[test]
+    fn positive_cache_is_reused_normalized_and_deduplicated() {
+        let cached = r#"["wss://Relay.Example/","wss://relay.example","wss://other.example"]"#;
+        assert_eq!(
+            interpret_cache(Some((cached.to_string(), false))),
+            CacheDecision::Fresh(vec![
+                "wss://relay.example".to_string(),
+                "wss://other.example".to_string()
+            ])
+        );
+        assert_eq!(
+            interpret_cache(Some(("not-json".to_string(), false))),
+            CacheDecision::Discover
+        );
+    }
+
+    #[test]
     fn negative_cache_is_not_rediscovery_and_partial_failure_is_not_negative() {
         assert_eq!(
             interpret_cache(Some(("[]".to_string(), true))),
