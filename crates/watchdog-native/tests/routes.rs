@@ -1,0 +1,427 @@
+//! The native HTTP routes, served on a loopback port and called over HTTP.
+//!
+//! These use the built-in catalog and an in-memory store. No monitor is
+//! enabled, so nothing here probes or delivers.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use reqwest::{Client, Response, StatusCode};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use watchdog_core::crypto::{canonical_heartbeat, hmac_sha256_hex, verify_hmac_sha256};
+use watchdog_native::http_client::ReqwestClient;
+use watchdog_native::{routes, AppState};
+use watchdog_store::SqliteStore;
+
+const OPERATOR: &str = "operator-token-for-route-tests";
+const HEARTBEAT_KEY: &str = "heartbeat-key-for-route-tests-0001";
+const STATUS_KEY: &str = "status-signing-key-for-route-tests";
+
+struct Server {
+    base: String,
+    store: SqliteStore,
+    client: Client,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Server {
+    async fn start(extra: &[(&str, &str)]) -> Self {
+        let mut vars: HashMap<String, String> = HashMap::from([
+            ("OPERATOR_TOKEN".to_string(), OPERATOR.to_string()),
+            (
+                "HEARTBEAT_KEYS".to_string(),
+                json!({"sfs-worker": HEARTBEAT_KEY}).to_string(),
+            ),
+        ]);
+        for (key, value) in extra {
+            vars.insert((*key).to_string(), (*value).to_string());
+        }
+        vars.retain(|_, value| !value.is_empty());
+        let store = SqliteStore::memory().unwrap();
+        let state = Arc::new(AppState {
+            store: store.clone(),
+            vars,
+            http: ReqwestClient,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = routes::router(state);
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            base,
+            store,
+            client: Client::builder().no_proxy().build().unwrap(),
+            task,
+        }
+    }
+
+    async fn get(&self, path: &str, token: Option<&str>) -> Response {
+        let mut request = self.client.get(format!("{}{path}", self.base));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.unwrap()
+    }
+
+    async fn post(&self, path: &str, token: Option<&str>, body: Value) -> Response {
+        let mut request = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.unwrap()
+    }
+
+    async fn heartbeat(&self, monitor: &str, key: &str, nonce: &str, body: &str) -> Response {
+        let timestamp = (watchdog_native::now_ms() / 1000).to_string();
+        let path = format!("/v1/heartbeats/{monitor}");
+        let canonical = canonical_heartbeat(&timestamp, nonce, "POST", &path, body.as_bytes());
+        self.client
+            .post(format!("{}{path}", self.base))
+            .header("content-type", "application/json")
+            .header("x-watchdog-timestamp", timestamp)
+            .header("x-watchdog-nonce", nonce)
+            .header("x-watchdog-signature", hmac_sha256_hex(key, &canonical))
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn body(response: Response) -> Value {
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn liveness_answers_without_credentials_and_unknown_paths_are_not_found() {
+    let server = Server::start(&[]).await;
+
+    let health = server.get("/healthz", None).await;
+    assert_eq!(health.status(), StatusCode::OK);
+    assert!(body(health).await.is_object());
+
+    assert_eq!(
+        server.get("/v1/nothing", None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // A route answers only the method it is registered for.
+    assert_eq!(
+        server.post("/healthz", None, json!({})).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+}
+
+#[tokio::test]
+async fn readiness_is_unavailable_until_a_check_cycle_has_run() {
+    let server = Server::start(&[]).await;
+
+    let ready = server.get("/readyz", None).await;
+
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let view = body(ready).await;
+    assert_eq!(view["ready"], false, "{view}");
+}
+
+#[tokio::test]
+async fn operator_routes_require_the_operator_token() {
+    let server = Server::start(&[]).await;
+    let reads = [
+        "/v1/diagnostics/monitors",
+        "/v1/status/transports",
+        "/v1/outbox/failed",
+        "/v1/outbox/alt_missing",
+        "/v1/diagnostics/relays?project=smartflowsocial",
+        "/v1/diagnostics/marmot?project=smartflowsocial",
+    ];
+    for path in reads {
+        for token in [None, Some("wrong-token")] {
+            assert_eq!(
+                server.get(path, token).await.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
+        }
+    }
+    let writes = [
+        "/v1/diagnostics/test-alert",
+        "/v1/outbox/alt_missing/ack",
+        "/v1/outbox/alt_missing/retry",
+        "/v1/incidents/inc_missing/ack",
+        "/v1/diagnostics/marmot/onboard",
+    ];
+    for path in writes {
+        assert_eq!(
+            server
+                .post(path, None, json!({"projectId": "smartflowsocial"}))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    // A migration request is refused before its action is even read.
+    assert_eq!(
+        server
+            .post(
+                "/v1/diagnostics/marmot/onboard",
+                Some("wrong-token"),
+                json!({"migration": "commit", "projectId": "smartflowsocial"}),
+            )
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn operator_routes_are_closed_when_no_token_is_configured() {
+    let server = Server::start(&[("OPERATOR_TOKEN", "")]).await;
+
+    let failed = server.get("/v1/outbox/failed", Some("anything")).await;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body(failed).await["error"], "not_configured");
+
+    // An empty configured token never equals an empty presented one.
+    assert_eq!(
+        server
+            .get("/v1/diagnostics/monitors", Some(""))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn an_operator_can_read_diagnostics_and_the_outbox() {
+    let server = Server::start(&[]).await;
+
+    let monitors = server.get("/v1/diagnostics/monitors", Some(OPERATOR)).await;
+    assert_eq!(monitors.status(), StatusCode::OK);
+    assert!(body(monitors).await.is_object());
+
+    let transports = server.get("/v1/status/transports", Some(OPERATOR)).await;
+    assert_eq!(transports.status(), StatusCode::OK);
+
+    let failed = server.get("/v1/outbox/failed", Some(OPERATOR)).await;
+    assert_eq!(failed.status(), StatusCode::OK);
+
+    assert_eq!(
+        server
+            .get("/v1/outbox/alt_missing", Some(OPERATOR))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_test_alert_is_queued_for_the_requested_transport_and_can_be_read_back() {
+    let server = Server::start(&[]).await;
+
+    let queued = server
+        .post(
+            "/v1/diagnostics/test-alert",
+            Some(OPERATOR),
+            json!({"projectId": "smartflowsocial", "transport": "telegram"}),
+        )
+        .await;
+    let status = queued.status();
+    let view = body(queued).await;
+    assert!(status.is_success(), "{status} {view}");
+    let id = view["alertId"]
+        .as_str()
+        .or_else(|| view["id"].as_str())
+        .unwrap_or_else(|| panic!("no alert id in {view}"))
+        .to_string();
+
+    let row = server
+        .store
+        .read_outbox_row(&id)
+        .unwrap()
+        .expect("queued row");
+    assert_eq!(row.project_id, "smartflowsocial");
+    assert_eq!(row.destination.as_str(), "telegram");
+
+    let read = server
+        .get(&format!("/v1/outbox/{id}"), Some(OPERATOR))
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+
+    for bad in [
+        json!({"projectId": "unknown-project"}),
+        json!({"projectId": "smartflowsocial", "transport": "carrier-pigeon"}),
+        json!({}),
+    ] {
+        assert_eq!(
+            server
+                .post("/v1/diagnostics/test-alert", Some(OPERATOR), bad)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_signed_heartbeat_is_stored_once_and_a_bad_one_is_refused() {
+    let server = Server::start(&[]).await;
+    let payload = r#"{"progress":"job-41","idle":false}"#;
+
+    let accepted = server
+        .heartbeat(
+            "sfs-worker",
+            HEARTBEAT_KEY,
+            "nonce-0000000000000001",
+            payload,
+        )
+        .await;
+    assert!(accepted.status().is_success(), "{}", accepted.status());
+    let stored = server
+        .store
+        .read_heartbeat("sfs-worker")
+        .unwrap()
+        .expect("stored heartbeat");
+    assert_eq!(stored.progress_token.as_deref(), Some("job-41"));
+
+    // The same nonce cannot be replayed.
+    let replayed = server
+        .heartbeat(
+            "sfs-worker",
+            HEARTBEAT_KEY,
+            "nonce-0000000000000001",
+            payload,
+        )
+        .await;
+    assert!(!replayed.status().is_success());
+
+    let forged = server
+        .heartbeat(
+            "sfs-worker",
+            "another-key-of-sufficient-length-0002",
+            "nonce-0000000000000002",
+            payload,
+        )
+        .await;
+    assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+
+    let malformed = server
+        .heartbeat(
+            "sfs-worker",
+            HEARTBEAT_KEY,
+            "nonce-0000000000000003",
+            r#"{"progress":{"nested":true}}"#,
+        )
+        .await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+    // Only heartbeat monitors accept heartbeats.
+    for monitor in ["sfs-web", "no-such-monitor"] {
+        let missing = server
+            .heartbeat(monitor, HEARTBEAT_KEY, "nonce-0000000000000004", payload)
+            .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND, "{monitor}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_body_above_the_limit_is_refused_before_the_handler_runs() {
+    let server = Server::start(&[]).await;
+
+    let oversized = server
+        .post(
+            "/v1/diagnostics/test-alert",
+            Some(OPERATOR),
+            json!({"projectId": "smartflowsocial", "padding": "x".repeat(17 * 1024)}),
+        )
+        .await;
+
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn status_is_signed_when_a_signing_key_is_configured() {
+    let server = Server::start(&[("STATUS_SIGNING_SECRET", STATUS_KEY)]).await;
+
+    assert_eq!(
+        server.get("/v1/status", None).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // No check cycle has run, so the watchdog reports itself unavailable.
+    let status = server.get("/v1/status", Some(OPERATOR)).await;
+    assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        status.headers()["content-type"].to_str().unwrap(),
+        "application/json"
+    );
+    let signature = status.headers()["x-watchdog-signature"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let bytes = status.bytes().await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(serde_json::from_str::<Value>(text).unwrap().is_object());
+    // The signature covers the exact bytes that were sent.
+    assert!(
+        verify_hmac_sha256(STATUS_KEY, text, &signature),
+        "signature does not cover the body"
+    );
+}
+
+#[tokio::test]
+async fn a_migration_request_names_a_known_action_and_an_onboarded_project() {
+    let server = Server::start(&[]).await;
+
+    let invalid = server
+        .post(
+            "/v1/diagnostics/marmot/onboard",
+            Some(OPERATOR),
+            json!({"migration": "erase", "projectId": "smartflowsocial"}),
+        )
+        .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body(invalid).await["error"], "invalid_migration_action");
+
+    // Nothing has been onboarded, so the helper is never reached.
+    let unbound = server
+        .post(
+            "/v1/diagnostics/marmot/onboard",
+            Some(OPERATOR),
+            json!({"migration": "prepare", "projectId": "smartflowsocial", "operationId": "mig-1"}),
+        )
+        .await;
+    assert_eq!(unbound.status(), StatusCode::CONFLICT);
+    assert!(body(unbound).await["error"].is_string());
+}
+
+#[tokio::test]
+async fn status_is_unsigned_without_a_signing_secret_and_readable_with_the_status_token() {
+    let server = Server::start(&[("STATUS_READ_TOKEN", "status-reader-token-0001")]).await;
+
+    let status = server
+        .get("/v1/status", Some("status-reader-token-0001"))
+        .await;
+    assert_ne!(status.status(), StatusCode::UNAUTHORIZED);
+    assert!(status.headers().get("x-watchdog-signature").is_none());
+
+    // The status token reads status and nothing else.
+    assert_eq!(
+        server
+            .get("/v1/outbox/failed", Some("status-reader-token-0001"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

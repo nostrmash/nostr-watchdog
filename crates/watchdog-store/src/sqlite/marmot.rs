@@ -79,6 +79,10 @@ impl SqliteStore {
         Ok(true)
     }
 
+    /// Records a committed migration. The row must belong to this sender and
+    /// recipient and must not name some other conversation. A row with no
+    /// conversation recorded, which is its state after every delivery, is
+    /// updated too.
     pub fn switch_marmot_conversation(
         &self,
         project: &str,
@@ -90,7 +94,8 @@ impl SqliteStore {
     ) -> Result<bool, StoreError> {
         let changed = self.lock()?.execute(
             "UPDATE marmot_projects SET group_id_hex = ?5, conversation_id = ?5, updated_at = MAX(updated_at, ?6)
-             WHERE project_id = ?1 AND pubkey = ?2 AND peer_pubkey = ?3 AND group_id_hex IN (?4, ?5)",
+             WHERE project_id = ?1 AND pubkey = ?2 AND peer_pubkey = ?3
+               AND (group_id_hex IS NULL OR group_id_hex IN (?4, ?5))",
             params![project, account, recipient, source, target, now],
         )?;
         Ok(changed != 0)

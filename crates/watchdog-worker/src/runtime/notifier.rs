@@ -22,6 +22,7 @@ use super::marmot_client::{
 };
 use super::relay::WorkerRelay;
 use super::{now_ms, remaining_timeout};
+use crate::logic::marmot::marmot_delivery_body;
 
 pub(super) struct WorkerNotifier {
     pub(super) db: D1Database,
@@ -299,26 +300,6 @@ impl Notifier for WorkerNotifier {
             ),
         }
     }
-}
-
-pub(super) fn marmot_delivery_body(
-    row: &OutboxRow,
-    admitted: bool,
-    sender: &str,
-    recipient: &str,
-) -> String {
-    let mut body = serde_json::json!({
-        "op": watchdog_core::delivery::marmot_transport_op(admitted),
-        "operationId": row.id,
-        "projectId": row.project_id,
-        "senderPubkey": sender,
-        "recipient": recipient,
-        "publish": true
-    });
-    if !admitted {
-        body["text"] = serde_json::json!(row.payload_text);
-    }
-    body.to_string()
 }
 
 pub(super) fn terminal(error: &str) -> DeliveryOutcome {

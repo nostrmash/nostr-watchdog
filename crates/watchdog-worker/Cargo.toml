@@ -12,6 +12,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 serde_json = { workspace = true }
+uuid = { workspace = true }
+watchdog-core = { workspace = true }
+watchdog-engine = { workspace = true }
+watchdog-store = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-util = "0.3"
@@ -20,9 +24,10 @@ universal-time = "0.3"
 serde = { workspace = true }
 uuid = { workspace = true, features = ["js"] }
 wasm-bindgen = "0.2"
-watchdog-core = { workspace = true }
-watchdog-engine = { workspace = true }
 watchdog-notify = { workspace = true }
 getrandom = { version = "0.4", features = ["wasm_js"] }
-watchdog-store = { workspace = true }
 worker = { version = "0.9", features = ["d1"] }
+
+# The Worker's decision logic also builds for the host, where its tests run.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+watchdog-store = { workspace = true, features = ["sqlite"] }

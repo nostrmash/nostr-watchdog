@@ -1660,3 +1660,56 @@ fn the_installed_version_is_the_one_the_check_reported() {
         Some("2.1.0")
     );
 }
+
+#[test]
+fn a_committed_migration_is_recorded_unless_the_row_names_another_conversation() {
+    let store = SqliteStore::memory().unwrap();
+    let bind = |group: Option<&str>| {
+        store
+            .upsert_marmot_project(
+                &crate::MarmotProjectRow {
+                    project_id: "smartflowsocial".to_string(),
+                    pubkey: Some("sender".to_string()),
+                    conversation_id: group.map(str::to_string),
+                    group_id_hex: group.map(str::to_string),
+                    peer_pubkey: Some("recipient".to_string()),
+                    last_sync_at: None,
+                    last_sync_error: None,
+                    key_package_published_at: None,
+                    engine_status: "mdk_helper".to_string(),
+                },
+                1,
+            )
+            .unwrap();
+    };
+    let switch = |account: &str, recipient: &str| {
+        store
+            .switch_marmot_conversation("smartflowsocial", account, recipient, "old", "new", 2)
+            .unwrap()
+    };
+    let group = || {
+        store
+            .marmot_project("smartflowsocial")
+            .unwrap()
+            .unwrap()
+            .group_id_hex
+    };
+
+    bind(Some("old"));
+    assert!(!switch("someone-else", "recipient"));
+    assert!(!switch("sender", "someone-else"));
+    assert_eq!(group().as_deref(), Some("old"));
+    assert!(switch("sender", "recipient"));
+    assert_eq!(group().as_deref(), Some("new"));
+    // A repeated commit is a no-op that still succeeds.
+    assert!(switch("sender", "recipient"));
+
+    bind(Some("unrelated"));
+    assert!(!switch("sender", "recipient"));
+    assert_eq!(group().as_deref(), Some("unrelated"));
+
+    // A delivery clears the recorded conversation. The commit still lands.
+    bind(None);
+    assert!(switch("sender", "recipient"));
+    assert_eq!(group().as_deref(), Some("new"));
+}

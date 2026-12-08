@@ -11,6 +11,7 @@
 - Apply the same retention on Cloudflare as on SQLite. The Worker now removes expired no-relay-list records, keeps a feed's cache row while its rate limit is active, and ages a closed incident from its close time.
 - Run the SQLite and D1 adapters from one copy of each shared SQL statement, and lint the Worker crate in CI.
 - Let any catalog HTTP check set `timeoutMs`, a `liveness` fallback, and the `dependencies` a 503 body may name. The bundled Blossom monitor now uses these fields instead of code written for its monitor id, and the Cloudflare cycle budget follows the enabled checks.
+- Record a committed Marmot conversation migration on the native runtime after an alert has been delivered. The commit succeeded in the helper but the operator route answered `migration_projection_pending`, because a delivery clears the recorded conversation id and the update required it to match.
 
 ## 0.3.0 - 2026-12-07
 

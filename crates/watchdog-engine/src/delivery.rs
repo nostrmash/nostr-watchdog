@@ -325,21 +325,37 @@ where
     S: OperationalStore,
     G: Fn(&str) -> String,
 {
+    let policy = queued_transport(
+        engine.settings,
+        engine.get,
+        &row.project_id,
+        row.destination,
+        row.severity,
+        row.alert_class,
+        availability_for(engine.get, row.destination),
+    );
+    apply_policy(engine, row, token, now, policy).await
+}
+
+/// Carries out one route decision for a claimed row. Only `Deliver` returns
+/// `true`, and only while the claim is still held.
+async fn apply_policy<S, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
+    row: &OutboxRow,
+    token: &str,
+    now: i64,
+    policy: QueuedTransport,
+) -> Result<bool, watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    G: Fn(&str) -> String,
+{
     let Engine {
         store,
         settings,
         get,
         ..
     } = *engine;
-    let policy = queued_transport(
-        settings,
-        get,
-        &row.project_id,
-        row.destination,
-        row.severity,
-        row.alert_class,
-        availability_for(get, row.destination),
-    );
     match policy {
         QueuedTransport::Suppress => {
             finish_terminal(store, row, token, "transport_disabled", now).await?;
@@ -732,3 +748,6 @@ fn fallback_draft(
         ),
     })
 }
+
+#[cfg(test)]
+mod tests;

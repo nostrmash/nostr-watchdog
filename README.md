@@ -29,7 +29,7 @@ New Marmot conversations are direct by default. WhiteNoise displays the project'
 
 ## Requirements
 
-- Rust 1.100.0, pinned in `rust-toolchain.toml`. The workspace MSRV is 1.91.
+- Rust 1.100.0, pinned in `rust-toolchain.toml`. The main workspace builds with Rust 1.91 and later. The Marmot helper and the Marmot Worker need 1.94, which OpenMLS requires.
 - No Node.js runtime for the native binary.
 - Cloudflare bundles use `worker-build` 0.9.0 and the Wrangler version pinned in the lockfile.
 
@@ -82,11 +82,11 @@ Every monitor stays off until its `ENABLE_*` flag is `true` and its URL or key i
 
 `cargo fmt --all -- --check`
 
-`cargo clippy --workspace --exclude watchdog-worker --all-targets -- -D warnings`
+`cargo clippy --workspace --all-targets -- -D warnings`
 
-`cargo test --workspace --exclude watchdog-worker`
+`cargo test --workspace`
 
-The Worker crate is excluded from host tests because its fetch handler is `wasm32` only:
+The Worker's handlers and D1 adapter build only for `wasm32`. The host commands above cover its decision logic in `crates/watchdog-worker/src/logic`. Lint the rest with:
 
 `cargo clippy -p watchdog-worker --target wasm32-unknown-unknown -- -D warnings`
 

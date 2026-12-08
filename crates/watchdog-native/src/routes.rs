@@ -1,0 +1,528 @@
+//! The HTTP routes. Most hand the request to the shared API in `watchdog-engine`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use watchdog_core::clock::SystemClock;
+use watchdog_core::settings::load_settings;
+use watchdog_engine::{handle, ApiRequest, ApiResponse, Engine};
+
+use crate::notifier::NativeNotifier;
+use crate::{marmot, now_ms, AppState};
+
+/// Every route of the native API, with the body limit and request deadline.
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/v1/status", get(status))
+        .route("/v1/status/transports", get(transport_evidence))
+        .route("/v1/diagnostics/monitors", get(monitor_diagnostics))
+        .route("/v1/heartbeats/{monitor_id}", post(heartbeat))
+        .route("/v1/diagnostics/test-alert", post(test_alert))
+        .route("/v1/diagnostics/marmot", get(marmot))
+        .route("/v1/diagnostics/relays", get(relays))
+        .route("/v1/outbox/failed", get(failed))
+        .route("/v1/outbox/{id}", get(alert_status))
+        .route("/v1/outbox/{id}/ack", post(ack_alert))
+        .route("/v1/outbox/{id}/retry", post(retry_outbox))
+        .route("/v1/diagnostics/marmot/onboard", post(onboard))
+        .route("/v1/incidents/{id}/{action}", post(incident))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(middleware::from_fn(request_deadline))
+        .with_state(state)
+}
+
+/// Starts the startup grace period that `/readyz` reports.
+pub fn mark_started() {
+    let _ = PROCESS_STARTED.set(std::time::Instant::now());
+}
+
+async fn request_deadline(request: Request<axum::body::Body>, next: Next) -> impl IntoResponse {
+    match tokio::time::timeout(Duration::from_secs(10), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "request_timeout").into_response(),
+    }
+}
+
+static PROCESS_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn startup_grace() -> bool {
+    PROCESS_STARTED
+        .get()
+        .map(|started| started.elapsed() < Duration::from_secs(180))
+        .unwrap_or(false)
+}
+
+async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(dispatch(&state, ApiRequest::Healthz, None).await.body)
+}
+
+async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::Ready {
+            marmot_supported: marmot::socket_path(&state.vars).is_some(),
+            startup_grace: startup_grace(),
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        Json(response.body),
+    )
+}
+
+fn operator_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    let authorization = header(headers, "authorization").unwrap_or_default();
+    let operator = state
+        .vars
+        .get("OPERATOR_TOKEN")
+        .map(String::as_str)
+        .unwrap_or("");
+    watchdog_core::crypto::operator_authorized(&authorization, operator)
+}
+
+async fn monitor_diagnostics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !operator_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        );
+    }
+    let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+    match state.store.monitor_observations() {
+        Ok(rows) => (
+            StatusCode::OK,
+            Json(watchdog_engine::monitor_diagnostics(
+                &load_settings(get),
+                &get,
+                &rows,
+            )),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"monitor_status_unavailable"})),
+        ),
+    }
+}
+
+async fn transport_evidence(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if !operator_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        );
+    }
+    match state.store.transport_evidence() {
+        Ok(view) => (StatusCode::OK, Json(view)),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"transport_status_unavailable"})),
+        ),
+    }
+}
+
+async fn status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let response = dispatch(
+        &state,
+        ApiRequest::Status {
+            marmot_supported: marmot::socket_path(&state.vars).is_some(),
+            authorization: header(&headers, "authorization"),
+        },
+        None,
+    )
+    .await;
+    signed(response)
+}
+
+async fn heartbeat(
+    State(state): State<Arc<AppState>>,
+    Path(monitor_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::Heartbeat {
+            monitor_id,
+            content_type: header(&headers, "content-type").unwrap_or_default(),
+            timestamp: header(&headers, "x-watchdog-timestamp").unwrap_or_default(),
+            nonce: header(&headers, "x-watchdog-nonce").unwrap_or_default(),
+            signature: header(&headers, "x-watchdog-signature").unwrap_or_default(),
+            body: body.to_vec(),
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn test_alert(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::TestAlert {
+            authorization: header(&headers, "authorization"),
+            body: body.to_vec(),
+            transport: None,
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn marmot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ProjectQuery>,
+) -> (StatusCode, Json<Value>) {
+    let project = query.project.unwrap_or_default();
+    let mut response = dispatch(
+        &state,
+        ApiRequest::MarmotDiagnostic {
+            authorization: header(&headers, "authorization"),
+            project: project.clone(),
+        },
+        None,
+    )
+    .await;
+    if response.status == 200 {
+        response.body["authority"] =
+            marmot::conversation_readiness(&state.store, &state.vars, &project).await;
+    }
+
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn alert_status(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::Alert {
+            authorization: header(&headers, "authorization"),
+            id,
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn ack_alert(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::AcknowledgeAlert {
+            authorization: header(&headers, "authorization"),
+            id,
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn onboard(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    if let Ok(request) = serde_json::from_slice::<Value>(&body) {
+        if let Some(action) = request.get("migration") {
+            if !operator_authorized(&state, &headers) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": "unauthorized"})),
+                );
+            }
+            let Some(action @ ("prepare" | "test" | "commit" | "cancel")) = action.as_str() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "invalid_migration_action"})),
+                );
+            };
+            let project = request["projectId"].as_str().unwrap_or_default();
+            let operation = request["operationId"].as_str().unwrap_or_default();
+            return match marmot::operator_migrate(
+                &state.store,
+                &state.vars,
+                project,
+                operation,
+                action,
+            )
+            .await
+            {
+                Ok(value) => (StatusCode::OK, Json(value)),
+                Err(error) => (StatusCode::CONFLICT, Json(json!({"error": error}))),
+            };
+        }
+    }
+    let response = dispatch(
+        &state,
+        ApiRequest::Onboard {
+            authorization: header(&headers, "authorization"),
+            body: body.to_vec(),
+        },
+        None,
+    )
+    .await;
+    if response.status != 202 {
+        return (
+            StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(response.body),
+        );
+    }
+    let request = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+    let project = request
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let operation = request
+        .get("operationId")
+        .or_else(|| request.get("idempotencyKey"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let replace = request
+        .get("replace")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut recorded = response.body;
+    match marmot::operator_onboard(&state.vars, project, operation, replace).await {
+        Ok(transport) => {
+            let persisted = state.store.complete_marmot_onboarding(
+                project,
+                operation,
+                transport["pubkey"].as_str().unwrap_or_default(),
+                transport["recipient"].as_str().unwrap_or_default(),
+                transport["group"].as_str().unwrap_or_default(),
+                now_ms(),
+            );
+            if !matches!(persisted, Ok(true)) {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "connected": false, "error": "onboarding_persistence_failed"
+                    })),
+                );
+            }
+            if let Some(object) = recorded.as_object_mut() {
+                object.insert("status".to_string(), json!("accepted"));
+                object.insert("connected".to_string(), json!(true));
+                object.insert(
+                    "phase".to_string(),
+                    transport
+                        .get("phase")
+                        .cloned()
+                        .unwrap_or(json!("established")),
+                );
+                object.insert(
+                    "accountPrefix".to_string(),
+                    transport
+                        .get("accountPrefix")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+                object.insert(
+                    "group".to_string(),
+                    transport.get("group").cloned().unwrap_or(Value::Null),
+                );
+                object.remove("dependency");
+                object.insert(
+                    "note".to_string(),
+                    json!("The helper recorded this onboarding operation. A group id is not proof the recipient accepted the Welcome."),
+                );
+            }
+        }
+        Err(error) => {
+            if let Some(object) = recorded.as_object_mut() {
+                object.insert("status".to_string(), json!("unavailable"));
+                object.insert("connected".to_string(), json!(false));
+                object.insert("error".to_string(), json!(error));
+                object.insert(
+                    "note".to_string(),
+                    json!("The operation id is stored. The helper did not establish the conversation."),
+                );
+            }
+        }
+    }
+    (StatusCode::ACCEPTED, Json(recorded))
+}
+
+async fn failed(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::FailedOutbox {
+            authorization: header(&headers, "authorization"),
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn retry_outbox(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::RetryOutbox {
+            authorization: header(&headers, "authorization"),
+            id,
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn incident(
+    State(state): State<Arc<AppState>>,
+    Path((id, action)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::Incident {
+            authorization: header(&headers, "authorization"),
+            id,
+            action,
+            body: body.to_vec(),
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn dispatch(state: &AppState, request: ApiRequest, _body: Option<Bytes>) -> ApiResponse {
+    let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
+    let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+    let notifier = NativeNotifier {
+        vars: state.vars.clone(),
+        store: state.store.clone(),
+        timeout_ms: settings.timeout_ms,
+        deadline_ms: None,
+    };
+    handle(
+        &Engine {
+            store: &state.store,
+            settings: &settings,
+            get: &get,
+            notifier: &notifier,
+            clock: &SystemClock,
+        },
+        request,
+        now_ms(),
+    )
+    .await
+}
+
+fn signed(response: ApiResponse) -> (StatusCode, HeaderMap, Bytes) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "application/json".parse().expect("content type"),
+    );
+    if let Some(signature) = response.signature {
+        if let Ok(value) = signature.parse() {
+            headers.insert("x-watchdog-signature", value);
+        }
+    }
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        headers,
+        Bytes::from(response.body_bytes),
+    )
+}
+
+async fn relays(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ProjectQuery>,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::Relays {
+            authorization: header(&headers, "authorization"),
+            project: query.project.unwrap_or_default(),
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+#[derive(Deserialize)]
+struct ProjectQuery {
+    project: Option<String>,
+}
