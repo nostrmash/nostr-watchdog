@@ -15,6 +15,17 @@ database_name = "nostr-watchdog-runtime-test"
 database_id = "00000000-0000-4000-8000-0000000000bb"
 migrations_dir = "migrations"
 
+# The location class is bound so the suite can repeat a failed check from
+# Durable Objects. The suite adds PROBE_LOCATIONS, which turns that on, for
+# its last section only.
+[[durable_objects.bindings]]
+name = "PROBE_LOCATION"
+class_name = "ProbeLocation"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProbeLocation"]
+
 [vars]
 ENVIRONMENT = "test"
 WATCHDOG_ENABLED = "true"
