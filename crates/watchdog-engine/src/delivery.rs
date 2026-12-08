@@ -13,6 +13,7 @@ use watchdog_core::settings::{
     emergency_disabled, fallback_required, fallback_wanted, logical_notification_key,
     queued_transport, route_for, QueuedTransport, Settings, TransportAvailability,
 };
+use watchdog_core::webhook::{webhook_configured, WebhookRequest};
 use watchdog_store::{
     ClaimKind, Completion, DeliveryFinish, OperationalStore, OutboxClaim, OutboxRow,
     TransportReport,
@@ -53,6 +54,16 @@ pub trait Notifier {
         row: &OutboxRow,
         claim: &str,
     ) -> impl std::future::Future<Output = DeliveryOutcome>;
+    /// Posts one webhook request without following redirects and returns the
+    /// response status. The engine builds the request and judges the answer.
+    /// A runtime that cannot post reports every webhook attempt as failed.
+    fn post_webhook(
+        &self,
+        request: WebhookRequest,
+    ) -> impl std::future::Future<Output = Result<u16, String>> {
+        let _ = request;
+        async { Err("webhook_unsupported".to_string()) }
+    }
 }
 
 /// Which half of a notification a dispatch pass works on.
@@ -126,7 +137,7 @@ pub async fn settle_due<S: OperationalStore, C: Clock>(
 }
 
 /// One pass over every transport, in the order a runtime without separate
-/// loops needs: settle, Telegram, NIP-17, Marmot messages, Marmot push.
+/// loops needs: settle, Telegram, webhook, NIP-17, Marmot messages, Marmot push.
 pub async fn dispatch_due<S, N, C, G>(
     engine: &Engine<'_, S, N, C, G>,
     runtime_id: &str,
@@ -141,6 +152,7 @@ where
     settle_due(engine.store, engine.settings, engine.get, engine.clock).await?;
     for (destination, max_critical, max_other, kind) in [
         (Destination::Telegram, 2, 1, DispatchKind::Delivery),
+        (Destination::Webhook, 2, 1, DispatchKind::Delivery),
         (Destination::Nostr, 2, 1, DispatchKind::Delivery),
         (Destination::Marmot, 1, 1, DispatchKind::Delivery),
         (Destination::Marmot, 1, 0, DispatchKind::Push),
@@ -307,7 +319,7 @@ where
     if !admit(engine, row, &token, now).await? {
         return Ok(());
     }
-    let outcome = send(engine.notifier, row, &token).await;
+    let outcome = send(engine, row, &token).await;
     let plan = plan_finish(row, &outcome, engine.clock.unix_ms());
     record(engine, row, &token, &outcome, &plan).await
 }
@@ -332,7 +344,7 @@ where
         row.destination,
         row.severity,
         row.alert_class,
-        availability_for(engine.get, row.destination),
+        availability_for(engine.get, row.destination, &row.project_id),
     );
     apply_policy(engine, row, token, now, policy).await
 }
@@ -414,9 +426,29 @@ where
 
 /// Hands the row to its transport. A Marmot answer that conflicts with, or is
 /// older than, what the row already records is replaced by the stored evidence.
-async fn send<N: Notifier>(notifier: &N, row: &OutboxRow, token: &str) -> DeliveryOutcome {
+async fn send<S, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
+    row: &OutboxRow,
+    token: &str,
+) -> DeliveryOutcome
+where
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let notifier = engine.notifier;
     let mut outcome = match row.destination {
         Destination::Telegram => notifier.deliver_telegram(row).await,
+        Destination::Webhook => {
+            crate::webhook::deliver_webhook(
+                notifier,
+                engine.settings,
+                engine.get,
+                row,
+                engine.clock.unix_ms(),
+            )
+            .await
+        }
         Destination::Marmot => notifier.deliver_marmot(row, token).await,
         Destination::Nostr => notifier.deliver_nostr(row, token).await,
     };
@@ -659,11 +691,17 @@ fn merge_marmot_observation(row: &OutboxRow, outcome: &mut DeliveryOutcome) {
 fn availability_for(
     get: &impl Fn(&str) -> String,
     destination: Destination,
+    project_id: &str,
 ) -> TransportAvailability {
-    if destination == Destination::Telegram && get("TELEGRAM_BOT_TOKEN").is_empty() {
-        TransportAvailability::NotConfigured
-    } else {
+    let configured = match destination {
+        Destination::Telegram => !get("TELEGRAM_BOT_TOKEN").is_empty(),
+        Destination::Webhook => webhook_configured(get, project_id),
+        Destination::Nostr | Destination::Marmot => true,
+    };
+    if configured {
         TransportAvailability::Ready
+    } else {
+        TransportAvailability::NotConfigured
     }
 }
 

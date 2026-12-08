@@ -23,6 +23,7 @@ pub fn spawn_all(
     jobs.spawn(vendor_loop(state.clone(), stop.clone()));
     for (destination, critical) in [
         (Destination::Telegram, 2),
+        (Destination::Webhook, 2),
         (Destination::Nostr, 2),
         (Destination::Marmot, 1),
     ] {
@@ -41,8 +42,25 @@ pub fn spawn_all(
     jobs
 }
 
+/// How often the check loop wakes: every ten seconds when an enabled monitor
+/// asks for an interval under a minute, and once a minute otherwise. A cycle
+/// probes only the monitors that are due, so the shorter period costs a
+/// catalog with no such monitor nothing, and this spares it the bookkeeping.
+pub fn check_period(intervals_seconds: impl IntoIterator<Item = i64>) -> Duration {
+    if intervals_seconds.into_iter().any(|seconds| seconds < 60) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
 pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBool>) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(60));
+    let enabled = watchdog_core::catalog::enabled_monitors(|key: &str| {
+        state.vars.get(key).cloned().unwrap_or_default()
+    });
+    let mut ticker = tokio::time::interval(check_period(
+        enabled.iter().map(|monitor| monitor.interval_seconds),
+    ));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {

@@ -73,6 +73,7 @@ pub(super) async fn run_operational_cycle(
     notifier.deadline_ms.set(message_deadline);
     for (destination, critical, other) in [
         (Destination::Telegram, 2_usize, 1_usize),
+        (Destination::Webhook, 2, 1),
         (Destination::Nostr, 2, 1),
         (Destination::Marmot, 1, 1),
     ] {

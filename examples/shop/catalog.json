@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "id": "shop",
+      "name": "Shop",
+      "senderSecret": "SHOP_BOT_NSEC"
+    }
+  ],
+  "monitors": [
+    {
+      "id": "shop-page",
+      "project": "shop",
+      "name": "Shop front page",
+      "kind": "http",
+      "enableVar": "ENABLE_SHOP_PAGE",
+      "severity": "critical",
+      "http": {
+        "urlVar": "SHOP_URL",
+        "path": "/",
+        "bodyContains": "Checkout",
+        "maxLatencyMs": 2000
+      }
+    },
+    {
+      "id": "shop-db",
+      "project": "shop",
+      "name": "Shop database port",
+      "kind": "tcp",
+      "enableVar": "ENABLE_SHOP_DB",
+      "severity": "critical",
+      "tcp": {
+        "addressVar": "SHOP_DB_ADDRESS",
+        "timeoutMs": 2000
+      }
+    },
+    {
+      "id": "shop-dns",
+      "project": "shop",
+      "name": "Shop DNS record",
+      "kind": "dns",
+      "enableVar": "ENABLE_SHOP_DNS",
+      "severity": "warning",
+      "dns": {
+        "nameVar": "SHOP_DNS_NAME",
+        "recordType": "A",
+        "expected": ["192.0.2.10"]
+      }
+    },
+    {
+      "id": "shop-cert",
+      "project": "shop",
+      "name": "Shop certificate",
+      "kind": "tls_expiry",
+      "enableVar": "ENABLE_SHOP_CERT",
+      "severity": "warning",
+      "tls": {
+        "addressVar": "SHOP_TLS_ADDRESS",
+        "warnDays": 14
+      }
+    }
+  ]
+}

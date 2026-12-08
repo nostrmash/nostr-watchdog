@@ -96,6 +96,7 @@ pub enum Destination {
     Nostr,
     Telegram,
     Marmot,
+    Webhook,
 }
 
 impl Destination {
@@ -104,6 +105,7 @@ impl Destination {
             Self::Nostr => "nostr",
             Self::Telegram => "telegram",
             Self::Marmot => "marmot",
+            Self::Webhook => "webhook",
         }
     }
 
@@ -112,6 +114,7 @@ impl Destination {
             "nostr" => Self::Nostr,
             "telegram" => Self::Telegram,
             "marmot" => Self::Marmot,
+            "webhook" => Self::Webhook,
             _ => return None,
         })
     }
@@ -233,7 +236,16 @@ impl MarmotPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckKind {
+    /// A readiness endpoint that answers with a JSON contract.
     HttpJson,
+    /// Any HTTP endpoint, judged by status, an optional keyword and latency.
+    Http,
+    /// A TCP port that accepts a connection.
+    Tcp,
+    /// A DNS name that resolves to the expected records.
+    Dns,
+    /// The days left on a TLS certificate. The native runtime only.
+    TlsExpiry,
     SignedHeartbeat,
     AlbyHub,
     Btcpay,
@@ -473,6 +485,85 @@ pub struct HttpCheckSpec {
     pub dependencies: Vec<DependencyCheck>,
     /// The name probe summaries use for the service.
     pub service: Option<&'static str>,
+    /// Text the response body must contain.
+    pub body_contains: Option<&'static str>,
+    /// A passing response slower than this is degraded.
+    pub max_latency_ms: Option<i64>,
+}
+
+/// What a `tcp`, `dns` or `tls_expiry` check looks at. The address or name
+/// itself comes from the deployment's configuration, as a probe URL does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetCheckSpec {
+    Tcp(TcpCheckSpec),
+    Dns(DnsCheckSpec),
+    TlsExpiry(TlsCheckSpec),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TcpCheckSpec {
+    /// Names the setting that holds `host:port`.
+    pub address_var: &'static str,
+    /// `None` uses the runtime's probe timeout.
+    pub timeout_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsCheckSpec {
+    /// Names the setting that holds the DNS name.
+    pub name_var: &'static str,
+    pub record_type: DnsRecordType,
+    /// Record values that must all be present. Empty accepts any answer.
+    pub expected: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsCheckSpec {
+    /// Names the setting that holds `host` or `host:port`. The port defaults to 443.
+    pub address_var: &'static str,
+    /// The check is degraded when the certificate expires within this many days.
+    pub warn_days: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum DnsRecordType {
+    #[serde(rename = "A")]
+    A,
+    #[serde(rename = "AAAA")]
+    Aaaa,
+    #[serde(rename = "CNAME")]
+    Cname,
+    #[serde(rename = "MX")]
+    Mx,
+    #[serde(rename = "NS")]
+    Ns,
+    #[serde(rename = "TXT")]
+    Txt,
+}
+
+impl DnsRecordType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::Aaaa => "AAAA",
+            Self::Cname => "CNAME",
+            Self::Mx => "MX",
+            Self::Ns => "NS",
+            Self::Txt => "TXT",
+        }
+    }
+
+    /// The numeric type a resolver uses for this record in its answers.
+    pub fn code(self) -> u64 {
+        match self {
+            Self::A => 1,
+            Self::Ns => 2,
+            Self::Cname => 5,
+            Self::Mx => 15,
+            Self::Txt => 16,
+            Self::Aaaa => 28,
+        }
+    }
 }
 
 /// A cheap endpoint that tells a slow or failing service from one that is gone.
@@ -522,6 +613,8 @@ pub struct MonitorDefinition {
     pub incident_on_degraded: bool,
     pub runbook_path: &'static str,
     pub http: Option<HttpCheckSpec>,
+    /// Set for the `tcp`, `dns` and `tls_expiry` kinds.
+    pub net: Option<NetCheckSpec>,
     pub version_vendor: Option<VendorId>,
 }
 

@@ -70,27 +70,104 @@ pub fn assert_probe_url(raw: &str, policy: UrlPolicy<'_>) -> Result<Url, UrlPoli
             message: "The probe URL uses a non-default port.",
         });
     }
-    let special = BLOCKED_HOSTS.contains(&host.as_str())
+    check_host(&host, policy.private_network)?;
+    Ok(url)
+}
+
+/// The destination rules every probe shares: no local, private, link-local
+/// or metadata host unless the private-network profile is on.
+fn check_host(host: &str, private_network: bool) -> Result<(), UrlPolicyError> {
+    let special = BLOCKED_HOSTS.contains(&host)
         || host.ends_with(".local")
         || host.ends_with(".localhost")
         || host.ends_with(".internal")
         || host.ends_with(".home.arpa");
-    if special && !policy.private_network {
+    if special && !private_network {
         return Err(UrlPolicyError {
             message: "The probe host is not a public destination.",
         });
     }
-    if is_blocked_address(&host) && !policy.private_network {
+    if is_blocked_address(host) && !private_network {
         return Err(UrlPolicyError {
             message: "The probe address is a private, link-local, or metadata destination.",
         });
     }
-    if looks_like_address(&host) && parse_address(&host) == AddressClass::Invalid {
+    if looks_like_address(host) && parse_address(host) == AddressClass::Invalid {
         return Err(UrlPolicyError {
             message: "The probe address could not be validated.",
         });
     }
-    Ok(url)
+    Ok(())
+}
+
+/// The target of a TCP or TLS check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeAddress {
+    /// A DNS name or an IP literal, without brackets.
+    pub host: String,
+    pub port: u16,
+}
+
+/// Parses `host:port`, or `host` alone when `default_port` is given, and
+/// applies the destination rules. An IPv6 literal is written `[::1]:443`.
+pub fn assert_probe_address(
+    raw: &str,
+    default_port: Option<u16>,
+    private_network: bool,
+) -> Result<ProbeAddress, UrlPolicyError> {
+    const INVALID: UrlPolicyError = UrlPolicyError {
+        message: "The probe address must be host:port.",
+    };
+    let raw = raw.trim();
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or(INVALID)?;
+        (host, after.strip_prefix(':'))
+    } else {
+        match raw.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (raw, None),
+        }
+    };
+    let port = match port {
+        Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            port.parse::<u16>().ok().filter(|port| *port != 0)
+        }
+        Some(_) => None,
+        None => default_port,
+    }
+    .ok_or(INVALID)?;
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let well_formed = if raw.starts_with('[') {
+        host.bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+    } else {
+        host.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    };
+    if host.is_empty() || host.len() > 253 || !well_formed {
+        return Err(INVALID);
+    }
+    check_host(&host, private_network)?;
+    Ok(ProbeAddress { host, port })
+}
+
+/// Normalizes a DNS name for a query: lower case, no trailing dot, at least
+/// two labels of letters, digits, hyphens and underscores.
+pub fn assert_dns_name(raw: &str) -> Result<String, UrlPolicyError> {
+    let name = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let labels_ok = name.split('.').count() >= 2
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+    if name.len() > 253 || !labels_ok {
+        return Err(UrlPolicyError {
+            message: "The DNS name is not valid.",
+        });
+    }
+    Ok(name)
 }
 
 pub fn assert_wss_url(raw: &str) -> Result<Url, UrlPolicyError> {
@@ -438,5 +515,109 @@ mod tests {
         assert!(workers_websocket_url("wss://relay.example/")
             .unwrap()
             .starts_with("https://"));
+    }
+
+    #[test]
+    fn a_probe_address_is_a_host_and_a_port() {
+        let parsed = |raw, default| assert_probe_address(raw, default, false);
+        let address = |host: &str, port| ProbeAddress {
+            host: host.to_string(),
+            port,
+        };
+
+        assert_eq!(
+            parsed("db.example:5432", None),
+            Ok(address("db.example", 5432))
+        );
+        assert_eq!(
+            parsed(" DB.Example.:5432 ", None),
+            Ok(address("db.example", 5432))
+        );
+        assert_eq!(parsed("1.1.1.1:25", None), Ok(address("1.1.1.1", 25)));
+        assert_eq!(
+            parsed("[2606:4700::1111]:853", None),
+            Ok(address("2606:4700::1111", 853))
+        );
+        // The port may be left out only where the check has a default.
+        assert_eq!(
+            parsed("app.example", Some(443)),
+            Ok(address("app.example", 443))
+        );
+        assert_eq!(
+            parsed("app.example:8443", Some(443)),
+            Ok(address("app.example", 8443))
+        );
+        assert_eq!(parsed("[2606:4700::1111]", Some(443)).unwrap().port, 443);
+        for raw in [
+            "",
+            "db.example",
+            "db.example:",
+            "db.example:0",
+            "db.example:65536",
+            "db.example:54a",
+            ":5432",
+            "2606:4700::1111:853",
+            "[2606:4700::1111",
+            "[db.example]:5432",
+            "https://db.example:5432",
+            "user@db.example:5432",
+            "db example:5432",
+            "db.example/path:5432",
+        ] {
+            assert!(parsed(raw, None).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_probe_address_follows_the_destination_rules() {
+        for raw in [
+            "localhost:5432",
+            "db.internal:5432",
+            "127.0.0.1:5432",
+            "10.0.0.5:5432",
+            "169.254.169.254:80",
+            "[::1]:5432",
+            "2130706433:80",
+        ] {
+            assert!(assert_probe_address(raw, None, false).is_err(), "{raw}");
+        }
+        for raw in [
+            "localhost:5432",
+            "10.0.0.5:5432",
+            "[::1]:5432",
+            "db.internal:5432",
+        ] {
+            assert!(assert_probe_address(raw, None, true).is_ok(), "{raw}");
+        }
+        // A malformed address is refused even in the private profile.
+        assert!(assert_probe_address("256.1.1.1:80", None, true).is_err());
+    }
+
+    #[test]
+    fn a_dns_name_is_normalized_and_must_have_two_labels() {
+        assert_eq!(
+            assert_dns_name(" WWW.Example.COM. ").unwrap(),
+            "www.example.com"
+        );
+        assert_eq!(
+            assert_dns_name("_dmarc.example.com").unwrap(),
+            "_dmarc.example.com"
+        );
+        let long_label = format!("{}.example", "a".repeat(64));
+        let long_name = format!("{}.example", "a.".repeat(130));
+        for raw in [
+            "",
+            "localhost",
+            "example..com",
+            ".example.com",
+            "exa mple.com",
+            "example.com/path",
+            "https://example.com",
+            "example.com?type=A",
+            long_label.as_str(),
+            long_name.as_str(),
+        ] {
+            assert!(assert_dns_name(raw).is_err(), "{raw}");
+        }
     }
 }

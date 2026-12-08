@@ -273,7 +273,11 @@ fn read_config(env: &Env) -> Result<HashMap<String, String>> {
     } else {
         Some(env.object_var::<Value>("WATCHDOG_CATALOG")?.to_string())
     };
-    watchdog_core::catalog::configure(source.as_deref()).map_err(worker::Error::RustError)?;
+    watchdog_core::catalog::configure(
+        source.as_deref(),
+        watchdog_core::catalog::Runtime::Cloudflare,
+    )
+    .map_err(worker::Error::RustError)?;
     let mut vars = HashMap::new();
     let mut keys: std::collections::BTreeSet<String> =
         CONFIG_KEYS.iter().map(|s| s.to_string()).collect();
@@ -282,7 +286,7 @@ fn read_config(env: &Env) -> Result<HashMap<String, String>> {
         for p in watchdog_core::catalog::projects() {
             keys.insert(p.sender_secret.into());
             let project = p.id.to_ascii_uppercase().replace('-', "_");
-            for channel in ["MARMOT", "NIP17", "TELEGRAM"] {
+            for channel in ["MARMOT", "NIP17", "TELEGRAM", "WEBHOOK"] {
                 keys.insert(format!("NOTIFY_{project}_{channel}"));
             }
             keys.insert(format!("MARMOT_{project}_GROUP_NAME"));
@@ -294,6 +298,14 @@ fn read_config(env: &Env) -> Result<HashMap<String, String>> {
                 keys.insert(h.url_var.into());
                 keys.extend(h.bearer_secret.map(str::to_string));
             }
+            match m.net {
+                Some(watchdog_core::NetCheckSpec::Tcp(tcp)) => keys.insert(tcp.address_var.into()),
+                Some(watchdog_core::NetCheckSpec::Dns(dns)) => keys.insert(dns.name_var.into()),
+                Some(watchdog_core::NetCheckSpec::TlsExpiry(tls)) => {
+                    keys.insert(tls.address_var.into())
+                }
+                None => false,
+            };
         }
     }
     for key in keys {

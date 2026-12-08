@@ -1,11 +1,11 @@
 mod config;
-pub use config::{configure, LIVENESS_MAX_BYTES};
+pub use config::{configure, Runtime, LIVENESS_MAX_BYTES};
 
 use serde_json::{json, Value};
 
 use crate::domain::{
     CheckKind, DependencyCheck, HttpCheckSpec, HttpStatusMap, JsonPredicate, LivenessFallback,
-    MonitorDefinition, ProjectDefinition, Severity, VendorId,
+    MonitorDefinition, NetCheckSpec, ProjectDefinition, Severity, VendorId,
 };
 
 const COMMON_INTERVAL: i64 = 60;
@@ -47,6 +47,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
     }
     vec![
         http(HttpMonitor {
+            kind: CheckKind::HttpJson,
             id: "sfs-web",
             project_id: "smartflowsocial",
             display_name: "SmartFlowSocial app readiness",
@@ -70,6 +71,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             "/smartflowsocial/worker",
         ),
         blossom_readiness(http(HttpMonitor {
+            kind: CheckKind::HttpJson,
             id: "sfs-blossom",
             project_id: "smartflowsocial",
             display_name: "Blossom gateway readiness",
@@ -86,6 +88,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             status_from_body: None,
         })),
         http(HttpMonitor {
+            kind: CheckKind::HttpJson,
             id: "sfs-blastr",
             project_id: "smartflowsocial",
             display_name: "Blastr readiness",
@@ -115,6 +118,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             incident_on_degraded: true,
             runbook_path: "/smartflowsocial/alby-hub",
             http: None,
+            net: None,
             version_vendor: Some(VendorId::AlbyHub),
         },
         MonitorDefinition {
@@ -131,9 +135,11 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             incident_on_degraded: true,
             runbook_path: "/smartflowsocial/btcpay",
             http: None,
+            net: None,
             version_vendor: Some(VendorId::BtcpayServer),
         },
         http(HttpMonitor {
+            kind: CheckKind::HttpJson,
             id: "nostrmash-api",
             project_id: "nostrmash",
             display_name: "NostrMash API readiness",
@@ -164,6 +170,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             "/nostrmash/worker",
         ),
         http(HttpMonitor {
+            kind: CheckKind::HttpJson,
             id: "nostrmash-read-gateway",
             project_id: "nostrmash",
             display_name: "Nostr read gateway",
@@ -180,6 +187,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             status_from_body: None,
         }),
         http(HttpMonitor {
+            kind: CheckKind::HttpJson,
             id: "nostrmash-publish-gateway",
             project_id: "nostrmash",
             display_name: "Nostr publish gateway",
@@ -196,6 +204,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             status_from_body: None,
         }),
         http(HttpMonitor {
+            kind: CheckKind::HttpJson,
             id: "nostrmash-read-gateway-deep",
             project_id: "nostrmash",
             display_name: "Nostr read gateway upstream probe",
@@ -218,6 +227,7 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             }),
         }),
         http(HttpMonitor {
+            kind: CheckKind::HttpJson,
             id: "nostrmash-publish-gateway-deep",
             project_id: "nostrmash",
             display_name: "Nostr publish gateway relay probe",
@@ -263,12 +273,14 @@ fn heartbeat(
         incident_on_degraded: true,
         runbook_path,
         http: None,
+        net: None,
         version_vendor: None,
     }
 }
 
 /// One HTTP monitor with the common interval and thresholds.
 struct HttpMonitor<'a> {
+    kind: CheckKind,
     id: &'static str,
     project_id: &'static str,
     display_name: &'static str,
@@ -291,14 +303,26 @@ pub fn extra_probe_budget_ms(get: &impl Fn(&str) -> String, default_timeout_ms: 
     monitors()
         .iter()
         .filter(|monitor| get(monitor.enable_var) == "true")
-        .filter_map(|monitor| monitor.http.as_ref())
-        .map(|spec| spec.extra_budget_ms(default_timeout_ms))
+        .map(|monitor| {
+            let http = monitor
+                .http
+                .as_ref()
+                .map_or(0, |spec| spec.extra_budget_ms(default_timeout_ms));
+            let tcp = match &monitor.net {
+                Some(NetCheckSpec::Tcp(spec)) => spec
+                    .timeout_ms
+                    .map_or(0, |timeout| (timeout - default_timeout_ms).max(0)),
+                _ => 0,
+            };
+            http.max(tcp)
+        })
         .max()
         .unwrap_or(0)
 }
 
 fn http(spec: HttpMonitor<'_>) -> MonitorDefinition {
     let HttpMonitor {
+        kind,
         id,
         project_id,
         display_name,
@@ -317,7 +341,7 @@ fn http(spec: HttpMonitor<'_>) -> MonitorDefinition {
     MonitorDefinition {
         id,
         project_id,
-        kind: CheckKind::HttpJson,
+        kind,
         display_name,
         enable_var,
         interval_seconds: COMMON_INTERVAL,
@@ -339,7 +363,10 @@ fn http(spec: HttpMonitor<'_>) -> MonitorDefinition {
             liveness: None,
             dependencies: Vec::new(),
             service: None,
+            body_contains: None,
+            max_latency_ms: None,
         }),
+        net: None,
         version_vendor: None,
     }
 }

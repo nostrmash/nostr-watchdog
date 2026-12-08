@@ -6,9 +6,17 @@ use serde_json::Value;
 
 use super::{heartbeat, http, HttpMonitor};
 use crate::{
-    DependencyCheck, JsonPredicate, LivenessFallback, MonitorDefinition, ProjectDefinition,
-    Severity,
+    CheckKind, DependencyCheck, DnsCheckSpec, DnsRecordType, JsonPredicate, LivenessFallback,
+    MonitorDefinition, NetCheckSpec, ProjectDefinition, Severity, TcpCheckSpec, TlsCheckSpec,
 };
+
+/// Where the catalog will run. Some check kinds need a runtime that can open
+/// its own sockets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    Native,
+    Cloudflare,
+}
 
 // Both deployment targets bind one immutable configuration per process/isolate.
 // Definitions borrow from that configuration for the lifetime of the runtime.
@@ -54,15 +62,39 @@ struct Monitor {
     failure_threshold: i64,
     #[serde(default = "default_threshold")]
     recovery_threshold: i64,
+    /// Whether a degraded result opens an incident. The default is `true`
+    /// for `signed_heartbeat` and `tls_expiry`, whose degraded state is the
+    /// warning they exist to give, and `false` for the other kinds.
+    incident_on_degraded: Option<bool>,
     kind: Kind,
     http: Option<Http>,
+    tcp: Option<Tcp>,
+    dns: Option<Dns>,
+    tls: Option<Tls>,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     HttpJson,
+    Http,
+    Tcp,
+    Dns,
+    TlsExpiry,
     SignedHeartbeat,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::HttpJson => "http_json",
+            Self::Http => "http",
+            Self::Tcp => "tcp",
+            Self::Dns => "dns",
+            Self::TlsExpiry => "tls_expiry",
+            Self::SignedHeartbeat => "signed_heartbeat",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -70,13 +102,43 @@ enum Kind {
 struct Http {
     url_var: String,
     path: String,
+    #[serde(default)]
     predicates: Vec<Predicate>,
+    expected_statuses: Option<Vec<u16>>,
+    body_contains: Option<String>,
+    max_latency_ms: Option<i64>,
+    max_bytes: Option<usize>,
     bearer_secret: Option<String>,
     timeout_ms: Option<i64>,
     liveness: Option<Liveness>,
     #[serde(default)]
     dependencies: Vec<Dependency>,
     service: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Tcp {
+    address_var: String,
+    timeout_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Dns {
+    name_var: String,
+    #[serde(default = "default_record_type")]
+    record_type: DnsRecordType,
+    #[serde(default)]
+    expected: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Tls {
+    address_var: String,
+    #[serde(default = "default_warn_days")]
+    warn_days: i64,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +179,17 @@ fn default_liveness_body() -> String {
 fn default_liveness_timeout() -> i64 {
     1_000
 }
+fn default_record_type() -> DnsRecordType {
+    DnsRecordType::A
+}
+fn default_warn_days() -> i64 {
+    14
+}
+
+/// The response size an `http_json` check reads when the catalog sets none.
+const JSON_MAX_BYTES: usize = 16_384;
+/// The same for an `http` check, whose target may be a whole page.
+const PAGE_MAX_BYTES: usize = 262_144;
 
 /// The liveness response is read up to this many bytes.
 pub const LIVENESS_MAX_BYTES: usize = 64;
@@ -161,6 +234,23 @@ impl Http {
                 .as_ref()
                 .is_none_or(|service| valid_short_label(service))
     }
+
+    /// The fields that say what a passing response looks like.
+    fn valid_expectations(&self) -> bool {
+        self.expected_statuses.as_ref().is_none_or(|statuses| {
+            (1..=10).contains(&statuses.len())
+                && statuses.iter().all(|status| (100..=599).contains(status))
+        }) && self
+            .body_contains
+            .as_ref()
+            .is_none_or(|text| valid_label(text))
+            && self
+                .max_latency_ms
+                .is_none_or(|limit| (1..=60_000).contains(&limit))
+            && self
+                .max_bytes
+                .is_none_or(|limit| (1_024..=1_048_576).contains(&limit))
+    }
 }
 
 fn valid_id(id: &str) -> bool {
@@ -194,6 +284,18 @@ fn valid_probe_secret(key: &str) -> bool {
         )
 }
 
+// The value of a target setting is sent to a resolver or opened as a
+// connection. It must not be a setting the watchdog itself reads, which may
+// hold a credential.
+fn valid_target_binding(key: &str) -> bool {
+    valid_binding(key)
+        && !crate::settings::CONFIG_KEYS.contains(&key)
+        && !matches!(
+            key,
+            "MARMOT_STORAGE_KEY" | "STATUS_READER_TOKEN" | "STATUS_SIGNING_KEY"
+        )
+}
+
 fn valid_label(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
@@ -206,7 +308,7 @@ fn valid_path(path: &str) -> bool {
 }
 
 impl Config {
-    fn parse(raw: &str) -> Result<Self, String> {
+    fn parse(raw: &str, runtime: Runtime) -> Result<Self, String> {
         if raw.len() > 262_144 {
             return Err("WATCHDOG_CATALOG exceeds 256 KiB".into());
         }
@@ -247,9 +349,25 @@ impl Config {
             {
                 return Err("invalid monitor ID, project, name, binding, interval, threshold or runbook path".into());
             }
-            if (m.kind == Kind::HttpJson) != m.http.is_some() {
+            let sections = [
+                (
+                    m.http.is_some(),
+                    matches!(m.kind, Kind::HttpJson | Kind::Http),
+                ),
+                (m.tcp.is_some(), m.kind == Kind::Tcp),
+                (m.dns.is_some(), m.kind == Kind::Dns),
+                (m.tls.is_some(), m.kind == Kind::TlsExpiry),
+            ];
+            if sections.iter().any(|(present, wanted)| present != wanted) {
                 return Err(format!(
-                    "monitor {} requires http settings only for http_json",
+                    "monitor {} must have exactly the settings its kind {} uses",
+                    m.id,
+                    m.kind.name()
+                ));
+            }
+            if m.kind == Kind::TlsExpiry && runtime == Runtime::Cloudflare {
+                return Err(format!(
+                    "monitor {} uses tls_expiry, which only the native runtime supports",
                     m.id
                 ));
             }
@@ -259,14 +377,37 @@ impl Config {
                     || h.bearer_secret
                         .as_ref()
                         .is_some_and(|s| !valid_probe_secret(s) || senders.contains(s))
-                    || h.predicates.is_empty()
+                    || (m.kind == Kind::HttpJson && h.predicates.is_empty())
                     || h.predicates.iter().any(|p| {
                         !p.pointer.starts_with('/') || p.pointer.chars().any(char::is_control)
                     })
                     || !h.valid_extensions()
+                    || !h.valid_expectations()
                 {
                     return Err(format!("invalid HTTP contract for monitor {}", m.id));
                 }
+            }
+            let target =
+                |binding: &String| valid_target_binding(binding) && !senders.contains(binding);
+            let valid_net = m.tcp.as_ref().is_none_or(|tcp| {
+                target(&tcp.address_var)
+                    && tcp
+                        .timeout_ms
+                        .is_none_or(|timeout| (100..=10_000).contains(&timeout))
+            }) && m.dns.as_ref().is_none_or(|dns| {
+                target(&dns.name_var)
+                    && dns.expected.len() <= 16
+                    && dns.expected.iter().all(|value| valid_label(value))
+            }) && m
+                .tls
+                .as_ref()
+                .is_none_or(|tls| target(&tls.address_var) && (1..=365).contains(&tls.warn_days));
+            if !valid_net {
+                return Err(format!(
+                    "invalid {} settings for monitor {}",
+                    m.kind.name(),
+                    m.id
+                ));
             }
         }
         Ok(config)
@@ -277,6 +418,11 @@ impl Monitor {
     fn definition(&'static self) -> MonitorDefinition {
         let mut monitor = match &self.http {
             Some(h) => http(HttpMonitor {
+                kind: if self.kind == Kind::Http {
+                    CheckKind::Http
+                } else {
+                    CheckKind::HttpJson
+                },
                 id: &self.id,
                 project_id: &self.project,
                 display_name: &self.name,
@@ -286,7 +432,7 @@ impl Monitor {
                 runbook_path: &self.runbook_path,
                 url_var: &h.url_var,
                 expected_path: &h.path,
-                expected_statuses: &[200],
+                expected_statuses: h.expected_statuses.as_deref().unwrap_or(&[200]),
                 predicates: &h
                     .predicates
                     .iter()
@@ -295,7 +441,11 @@ impl Monitor {
                         equals: p.equals.clone(),
                     })
                     .collect::<Vec<_>>(),
-                max_bytes: 16_384,
+                max_bytes: h.max_bytes.unwrap_or(if self.kind == Kind::Http {
+                    PAGE_MAX_BYTES
+                } else {
+                    JSON_MAX_BYTES
+                }),
                 bearer_secret: h.bearer_secret.as_deref(),
                 status_from_body: None,
             }),
@@ -308,6 +458,8 @@ impl Monitor {
             ),
         };
         if let (Some(spec), Some(h)) = (monitor.http.as_mut(), &self.http) {
+            spec.body_contains = h.body_contains.as_deref();
+            spec.max_latency_ms = h.max_latency_ms;
             spec.timeout_ms = h.timeout_ms;
             spec.service = h.service.as_deref();
             spec.liveness = h.liveness.as_ref().map(|liveness| LivenessFallback {
@@ -329,6 +481,31 @@ impl Monitor {
                 })
                 .collect();
         }
+        if let Some(tcp) = &self.tcp {
+            monitor.kind = CheckKind::Tcp;
+            monitor.net = Some(NetCheckSpec::Tcp(TcpCheckSpec {
+                address_var: &tcp.address_var,
+                timeout_ms: tcp.timeout_ms,
+            }));
+        }
+        if let Some(dns) = &self.dns {
+            monitor.kind = CheckKind::Dns;
+            monitor.net = Some(NetCheckSpec::Dns(DnsCheckSpec {
+                name_var: &dns.name_var,
+                record_type: dns.record_type,
+                expected: dns.expected.iter().map(String::as_str).collect(),
+            }));
+        }
+        if let Some(tls) = &self.tls {
+            monitor.kind = CheckKind::TlsExpiry;
+            monitor.net = Some(NetCheckSpec::TlsExpiry(TlsCheckSpec {
+                address_var: &tls.address_var,
+                warn_days: tls.warn_days,
+            }));
+        }
+        monitor.incident_on_degraded = self
+            .incident_on_degraded
+            .unwrap_or(matches!(self.kind, Kind::SignedHeartbeat | Kind::TlsExpiry));
         monitor.interval_seconds = self.interval_seconds;
         monitor.severity = self.severity;
         monitor.failure_threshold = self.failure_threshold;
@@ -337,10 +514,10 @@ impl Monitor {
     }
 }
 
-pub fn configure(raw: Option<&str>) -> Result<(), String> {
+pub fn configure(raw: Option<&str>, runtime: Runtime) -> Result<(), String> {
     let source = raw.unwrap_or("");
     if ACTIVE.get().is_none() {
-        let custom = raw.map(Config::parse).transpose()?;
+        let custom = raw.map(|raw| Config::parse(raw, runtime)).transpose()?;
         let _ = ACTIVE.set(Active {
             source: source.into(),
             custom,
@@ -398,7 +575,7 @@ mod tests {
 
     #[test]
     fn readiness_timing_and_dependency_fields_are_optional() {
-        let config = Config::parse(EXAMPLE).unwrap();
+        let config = Config::parse(EXAMPLE, Runtime::Native).unwrap();
         let http = config.monitors[0].http.as_ref().unwrap();
         assert!(http.timeout_ms.is_none() && http.liveness.is_none());
         assert!(http.dependencies.is_empty() && http.service.is_none());
@@ -410,7 +587,8 @@ mod tests {
             r#""timeoutMs": 10000, "service": "Orders", "liveness": {"path": "/health"},
                "dependencies": [{"name": "db", "label": "database", "errors": {"timeout": "database timed out"}}]"#,
         );
-        let config: &'static Config = Box::leak(Box::new(Config::parse(&raw).unwrap()));
+        let config: &'static Config =
+            Box::leak(Box::new(Config::parse(&raw, Runtime::Native).unwrap()));
         let spec = config.monitors[0].definition().http.unwrap();
         assert_eq!(spec.timeout_ms, Some(10_000));
         assert_eq!(spec.service, Some("Orders"));
@@ -444,7 +622,319 @@ mod tests {
             r#""dependencies": [{"name": "db", "label": "database", "errors": {"bad code": "x"}}]"#,
             r#""service": """#,
         ] {
-            assert!(Config::parse(&with_http(extra)).is_err(), "{extra}");
+            assert!(
+                Config::parse(&with_http(extra), Runtime::Native).is_err(),
+                "{extra}"
+            );
+        }
+    }
+
+    /// A catalog with one project and the given monitors.
+    fn catalog(monitors: &str) -> String {
+        format!(
+            r#"{{"version": 1,
+                "projects": [{{"id": "shop", "name": "Shop", "senderSecret": "SHOP_BOT_NSEC"}}],
+                "monitors": [{monitors}]}}"#
+        )
+    }
+
+    fn monitor(kind: &str, settings: &str) -> String {
+        format!(
+            r#"{{"id": "shop-check", "project": "shop", "name": "Shop check", "kind": "{kind}",
+                "enableVar": "ENABLE_SHOP_CHECK", "severity": "warning"{}{settings}}}"#,
+            if settings.is_empty() { "" } else { ", " }
+        )
+    }
+
+    fn definition(kind: &str, settings: &str, runtime: Runtime) -> MonitorDefinition {
+        let raw = catalog(&monitor(kind, settings));
+        let config: &'static Config = Box::leak(Box::new(Config::parse(&raw, runtime).unwrap()));
+        config.monitors[0].definition()
+    }
+
+    #[test]
+    fn a_page_check_needs_no_predicates_and_reads_a_larger_body() {
+        let page = definition(
+            "http",
+            r#""http": {"urlVar": "SHOP_URL", "path": "/"}"#,
+            Runtime::Cloudflare,
+        );
+        let spec = page.http.as_ref().unwrap();
+        assert_eq!(page.kind, CheckKind::Http);
+        assert!(spec.predicates.is_empty());
+        assert_eq!(spec.expected_statuses, vec![200]);
+        assert_eq!(spec.max_bytes, PAGE_MAX_BYTES);
+        assert_eq!((spec.body_contains, spec.max_latency_ms), (None, None));
+        assert!(!page.incident_on_degraded);
+
+        let tuned = definition(
+            "http",
+            r#""incidentOnDegraded": true,
+               "http": {"urlVar": "SHOP_URL", "path": "/login", "expectedStatuses": [200, 401],
+                        "bodyContains": "Sign in", "maxLatencyMs": 800, "maxBytes": 4096}"#,
+            Runtime::Native,
+        );
+        let spec = tuned.http.as_ref().unwrap();
+        assert_eq!(spec.expected_statuses, vec![200, 401]);
+        assert_eq!(spec.body_contains, Some("Sign in"));
+        assert_eq!(spec.max_latency_ms, Some(800));
+        assert_eq!(spec.max_bytes, 4096);
+        assert!(tuned.incident_on_degraded);
+
+        // An http_json check still needs at least one predicate.
+        let bare = monitor(
+            "http_json",
+            r#""http": {"urlVar": "SHOP_URL", "path": "/"}"#,
+        );
+        assert!(Config::parse(&catalog(&bare), Runtime::Native).is_err());
+        let example: &'static Config =
+            Box::leak(Box::new(Config::parse(EXAMPLE, Runtime::Native).unwrap()));
+        assert_eq!(
+            example.monitors[0].definition().http.unwrap().max_bytes,
+            JSON_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn tcp_dns_and_certificate_checks_carry_their_settings() {
+        let tcp = definition(
+            "tcp",
+            r#""tcp": {"addressVar": "SHOP_DB_ADDRESS", "timeoutMs": 2500}"#,
+            Runtime::Cloudflare,
+        );
+        assert_eq!(tcp.kind, CheckKind::Tcp);
+        assert!(tcp.http.is_none() && !tcp.incident_on_degraded);
+        assert_eq!(
+            tcp.net,
+            Some(NetCheckSpec::Tcp(TcpCheckSpec {
+                address_var: "SHOP_DB_ADDRESS",
+                timeout_ms: Some(2500),
+            }))
+        );
+
+        let dns = definition(
+            "dns",
+            r#""dns": {"nameVar": "SHOP_DNS_NAME", "recordType": "MX",
+                       "expected": ["10 mail.example.com"]}"#,
+            Runtime::Cloudflare,
+        );
+        assert_eq!(dns.kind, CheckKind::Dns);
+        assert_eq!(
+            dns.net,
+            Some(NetCheckSpec::Dns(DnsCheckSpec {
+                name_var: "SHOP_DNS_NAME",
+                record_type: DnsRecordType::Mx,
+                expected: vec!["10 mail.example.com"],
+            }))
+        );
+        let plain = definition(
+            "dns",
+            r#""dns": {"nameVar": "SHOP_DNS_NAME"}"#,
+            Runtime::Native,
+        );
+        assert_eq!(
+            plain.net,
+            Some(NetCheckSpec::Dns(DnsCheckSpec {
+                name_var: "SHOP_DNS_NAME",
+                record_type: DnsRecordType::A,
+                expected: Vec::new(),
+            }))
+        );
+
+        // A certificate close to expiry is degraded, and that opens an
+        // incident unless the catalog says otherwise.
+        let tls = definition(
+            "tls_expiry",
+            r#""tls": {"addressVar": "SHOP_TLS_ADDRESS"}"#,
+            Runtime::Native,
+        );
+        assert_eq!(tls.kind, CheckKind::TlsExpiry);
+        assert!(tls.incident_on_degraded);
+        assert_eq!(
+            tls.net,
+            Some(NetCheckSpec::TlsExpiry(TlsCheckSpec {
+                address_var: "SHOP_TLS_ADDRESS",
+                warn_days: 14,
+            }))
+        );
+        let quiet = definition(
+            "tls_expiry",
+            r#""incidentOnDegraded": false, "tls": {"addressVar": "SHOP_TLS_ADDRESS", "warnDays": 30}"#,
+            Runtime::Native,
+        );
+        assert!(!quiet.incident_on_degraded);
+        assert!(definition("signed_heartbeat", "", Runtime::Native).incident_on_degraded);
+    }
+
+    #[test]
+    fn the_network_checks_example_is_a_valid_native_catalog() {
+        let raw = include_str!("../../../../examples/shop/catalog.json");
+        let config = Config::parse(raw, Runtime::Native).unwrap();
+        let kinds: Vec<_> = config.monitors.iter().map(|m| m.kind.name()).collect();
+        assert_eq!(kinds, ["http", "tcp", "dns", "tls_expiry"]);
+        assert!(Config::parse(raw, Runtime::Cloudflare).is_err());
+    }
+
+    #[test]
+    fn a_certificate_check_is_refused_on_cloudflare() {
+        let raw = catalog(&monitor(
+            "tls_expiry",
+            r#""tls": {"addressVar": "SHOP_TLS_ADDRESS"}"#,
+        ));
+        assert!(Config::parse(&raw, Runtime::Native).is_ok());
+        assert_eq!(
+            Config::parse(&raw, Runtime::Cloudflare).err().unwrap(),
+            "monitor shop-check uses tls_expiry, which only the native runtime supports"
+        );
+    }
+
+    #[test]
+    fn a_monitor_has_exactly_the_settings_of_its_kind() {
+        let http = r#""http": {"urlVar": "SHOP_URL", "path": "/"}"#;
+        let tcp = r#""tcp": {"addressVar": "SHOP_DB_ADDRESS"}"#;
+        let dns = r#""dns": {"nameVar": "SHOP_DNS_NAME"}"#;
+        let tls = r#""tls": {"addressVar": "SHOP_TLS_ADDRESS"}"#;
+        for (kind, settings) in [
+            ("http", ""),
+            ("http", tcp),
+            ("tcp", ""),
+            ("tcp", http),
+            ("tcp", &format!("{tcp}, {dns}")),
+            ("dns", tls),
+            ("tls_expiry", dns),
+            ("signed_heartbeat", tcp),
+            ("signed_heartbeat", http),
+            ("ping", tcp),
+        ] {
+            let raw = catalog(&monitor(kind, settings));
+            assert!(
+                Config::parse(&raw, Runtime::Native).is_err(),
+                "{kind} {settings}"
+            );
+        }
+        assert_eq!(
+            Config::parse(&catalog(&monitor("dns", tls)), Runtime::Native)
+                .err()
+                .unwrap(),
+            "monitor shop-check must have exactly the settings its kind dns uses"
+        );
+    }
+
+    #[test]
+    fn out_of_range_expectations_and_network_settings_are_rejected() {
+        for (kind, settings) in [
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "expectedStatuses": []}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "expectedStatuses": [99]}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "expectedStatuses": [600]}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/",
+                            "expectedStatuses": [200, 201, 202, 203, 204, 205, 206, 207, 208, 226, 300]}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "bodyContains": " "}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "bodyContains": "a\nb"}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "maxLatencyMs": 0}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "maxLatencyMs": 60001}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "maxBytes": 1023}"#,
+            ),
+            (
+                "http",
+                r#""http": {"urlVar": "SHOP_URL", "path": "/", "maxBytes": 1048577}"#,
+            ),
+            (
+                "tcp",
+                r#""tcp": {"addressVar": "SHOP_DB_ADDRESS", "timeoutMs": 99}"#,
+            ),
+            (
+                "tcp",
+                r#""tcp": {"addressVar": "SHOP_DB_ADDRESS", "timeoutMs": 10001}"#,
+            ),
+            ("tcp", r#""tcp": {"addressVar": "shop_db"}"#),
+            (
+                "tcp",
+                r#""tcp": {"addressVar": "SHOP_DB_ADDRESS", "port": 5432}"#,
+            ),
+            (
+                "dns",
+                r#""dns": {"nameVar": "SHOP_DNS_NAME", "recordType": "SOA"}"#,
+            ),
+            (
+                "dns",
+                r#""dns": {"nameVar": "SHOP_DNS_NAME", "expected": [""]}"#,
+            ),
+            (
+                "tls_expiry",
+                r#""tls": {"addressVar": "SHOP_TLS_ADDRESS", "warnDays": 0}"#,
+            ),
+            (
+                "tls_expiry",
+                r#""tls": {"addressVar": "SHOP_TLS_ADDRESS", "warnDays": 366}"#,
+            ),
+        ] {
+            let raw = catalog(&monitor(kind, settings));
+            assert!(
+                Config::parse(&raw, Runtime::Native).is_err(),
+                "{kind} {settings}"
+            );
+        }
+        let many = format!(
+            r#""dns": {{"nameVar": "SHOP_DNS_NAME", "expected": [{}]}}"#,
+            vec![r#""192.0.2.1""#; 17].join(", ")
+        );
+        assert!(Config::parse(&catalog(&monitor("dns", &many)), Runtime::Native).is_err());
+    }
+
+    #[test]
+    fn a_target_cannot_be_a_setting_that_may_hold_a_credential() {
+        // The value of a target setting is sent to a resolver or connected
+        // to, so it must not be one the watchdog reads for itself.
+        for binding in [
+            "TELEGRAM_BOT_TOKEN",
+            "OPERATOR_TOKEN",
+            "STATUS_READER_TOKEN",
+            "STATUS_SIGNING_KEY",
+            "MARMOT_STORAGE_KEY",
+            "DNS_RESOLVER_URL",
+            "SHOP_BOT_NSEC",
+        ] {
+            for (kind, settings) in [
+                ("tcp", format!(r#""tcp": {{"addressVar": "{binding}"}}"#)),
+                ("dns", format!(r#""dns": {{"nameVar": "{binding}"}}"#)),
+                (
+                    "tls_expiry",
+                    format!(r#""tls": {{"addressVar": "{binding}"}}"#),
+                ),
+            ] {
+                let raw = catalog(&monitor(kind, &settings));
+                assert_eq!(
+                    Config::parse(&raw, Runtime::Native).err().unwrap(),
+                    format!("invalid {kind} settings for monitor shop-check"),
+                    "{binding}"
+                );
+            }
         }
     }
 }

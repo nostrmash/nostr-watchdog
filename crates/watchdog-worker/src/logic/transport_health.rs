@@ -12,6 +12,8 @@ use watchdog_core::transport_health::{
 };
 use watchdog_core::{Destination, ProjectDefinition, Severity};
 
+/// The transports whose health is sampled. The webhook is not one of them:
+/// its failures show in the outbox and in `/v1/status`.
 const CHANNELS: [Destination; 3] = [
     Destination::Nostr,
     Destination::Marmot,
@@ -84,6 +86,7 @@ fn allows(
         Destination::Nostr => route.nip17 && !settings.emergency_disable_nip17,
         Destination::Marmot => route.marmot && !settings.emergency_disable_marmot,
         Destination::Telegram => route.telegram && !settings.emergency_disable_telegram,
+        Destination::Webhook => route.webhook && !settings.emergency_disable_webhook,
     }
 }
 
@@ -202,6 +205,7 @@ fn display(destination: Destination) -> &'static str {
         Destination::Nostr => "NIP-17",
         Destination::Marmot => "Marmot",
         Destination::Telegram => "Telegram",
+        Destination::Webhook => "Webhook",
     }
 }
 

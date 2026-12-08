@@ -7,7 +7,10 @@ use serde::Deserialize;
 pub fn load_vars() -> Result<HashMap<String, String>, String> {
     let config = std::env::var("WATCHDOG_CONFIG").ok();
     let vars = merge_vars(config.as_deref(), std::env::vars())?;
-    watchdog_core::catalog::configure(catalog_source(&vars)?.as_deref())?;
+    watchdog_core::catalog::configure(
+        catalog_source(&vars)?.as_deref(),
+        watchdog_core::catalog::Runtime::Native,
+    )?;
     Ok(vars)
 }
 

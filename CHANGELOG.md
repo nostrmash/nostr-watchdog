@@ -11,6 +11,12 @@
 - Apply the same retention on Cloudflare as on SQLite. The Worker now removes expired no-relay-list records, keeps a feed's cache row while its rate limit is active, and ages a closed incident from its close time.
 - Run the SQLite and D1 adapters from one copy of each shared SQL statement, and lint the Worker crate in CI.
 - Let any catalog HTTP check set `timeoutMs`, a `liveness` fallback, and the `dependencies` a 503 body may name. The bundled Blossom monitor now uses these fields instead of code written for its monitor id, and the Cloudflare cycle budget follows the enabled checks.
+- Add the `http`, `tcp`, `dns` and `tls_expiry` monitor kinds to the catalog. `http` checks a page or an endpoint without JSON predicates. `tcp` checks that a port accepts a connection. `dns` checks a record through a DNS-over-HTTPS resolver (`DNS_RESOLVER_URL`). `tls_expiry` warns before a certificate expires and runs on the native runtime only.
+- Let an HTTP check set `expectedStatuses`, `bodyContains`, `maxLatencyMs` and `maxBytes`. A passing response slower than `maxLatencyMs` is `degraded`. A 401, 403, 404 or 429 that the catalog lists as expected now passes, and an expected redirect status is not followed.
+- Let a monitor set `incidentOnDegraded`.
+- Add a webhook transport on both runtimes. `WEBHOOKS` maps a project to an HTTPS endpoint that receives each alert as signed JSON, as a Slack message, or as a PagerDuty event that the recovery resolves. Route it with `NOTIFY_<PROJECT>_WEBHOOK` and stop it with `EMERGENCY_DISABLE_WEBHOOK`.
+- Run native check cycles every 10 seconds when an enabled monitor has an interval under a minute.
+- Check a monitor whose cycle starts slightly early in its interval. A cycle that started even a millisecond before the interval had passed skipped the monitor until the next cycle, so a 60-second monitor could be checked every two minutes.
 - Record a committed Marmot conversation migration on the native runtime after an alert has been delivered. The commit succeeded in the helper but the operator route answered `migration_projection_pending`, because a delivery clears the recorded conversation id and the update required it to match.
 
 ## 0.3.0 - 2026-12-07
