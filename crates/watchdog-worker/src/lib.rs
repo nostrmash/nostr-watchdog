@@ -11,6 +11,8 @@ mod logic;
 #[cfg(target_arch = "wasm32")]
 mod d1_store;
 #[cfg(target_arch = "wasm32")]
+mod primal;
+#[cfg(target_arch = "wasm32")]
 mod runtime;
 #[cfg(target_arch = "wasm32")]
 mod transport_health;

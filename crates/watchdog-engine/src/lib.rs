@@ -9,6 +9,7 @@ mod maintenance_api;
 mod metrics;
 mod net_probes;
 mod nip17;
+mod primal;
 mod probes;
 mod ui;
 mod updates;
@@ -27,6 +28,9 @@ pub use locations::{
     ProbeLocations, LOCATION_TIMEOUT_MS,
 };
 pub use nip17::{deliver_nip17, InboxFrames, RelayIo};
+pub use primal::{
+    run_primal_socket, PrimalExchange, PrimalFrame, PrimalIo, PrimalProgress, PrimalSocket,
+};
 pub use probes::{ConnectRequest, HttpClient, ProbeRequest, ProbeResponse, UNSUPPORTED};
 pub use ui::{page, Page, PublicStatusCache, DAILY_DAYS, HTML_CONTENT_TYPE, PUBLIC_STATUS_TTL_MS};
 pub use updates::run_update_cycle;

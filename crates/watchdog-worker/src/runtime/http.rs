@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::{future::Either, StreamExt};
 use serde_json::Value;
-use watchdog_engine::{ConnectRequest, HttpClient, ProbeRequest, ProbeResponse};
+use watchdog_engine::{ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse};
 use worker::{
     AbortController, Delay, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Result,
     Socket,
@@ -56,6 +56,17 @@ impl HttpClient for WorkerHttp {
         futures_util::pin_mut!(close);
         let _ = futures_util::future::select(close, Delay::from(Duration::from_millis(250))).await;
         outcome
+    }
+
+    async fn primal_cache(
+        &self,
+        url: &str,
+        note_id: &str,
+        timeout: Duration,
+    ) -> std::result::Result<(), String> {
+        crate::primal::WorkerPrimal
+            .converse(url, note_id, timeout)
+            .await
     }
 }
 
@@ -120,6 +131,7 @@ pub(super) async fn bounded_http(
         "retry-after",
         "x-ratelimit-reset",
         "x-ratelimit-remaining",
+        "cf-mitigated",
     ] {
         if let Ok(Some(value)) = response.headers().get(name) {
             kept.insert(name.to_string(), value);

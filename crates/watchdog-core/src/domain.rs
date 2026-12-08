@@ -370,6 +370,8 @@ pub enum CheckKind {
     SignedHeartbeat,
     AlbyHub,
     Btcpay,
+    /// Public NostrMash readiness, then the iOS Primal cache socket.
+    PrimalWs,
 }
 
 impl CheckKind {
@@ -384,6 +386,7 @@ impl CheckKind {
             Self::SignedHeartbeat => "signed_heartbeat",
             Self::AlbyHub => "alby_hub",
             Self::Btcpay => "btcpay",
+            Self::PrimalWs => "primal_ws",
         }
     }
 }

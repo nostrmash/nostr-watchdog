@@ -28,6 +28,7 @@ crons = ["* * * * *", "0 * * * *"]
 
 [vars]
 ENVIRONMENT = "production"
+ENABLE_NOSTRMASH_PRIMAL = "true"
 MARMOT_BOOTSTRAP_RELAYS = "wss://nos.lol,wss://relay.primal.net"
 MARMOT_ALLOW_LOOPBACK = "0"
 
