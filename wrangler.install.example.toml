@@ -47,3 +47,14 @@ class_name = "MarmotSender"
 [[migrations]]
 tag = "marmot-v1"
 new_sqlite_classes = ["MarmotSender"]
+
+# Optional: repeat a failed check from other Cloudflare locations before it
+# counts. Uncomment both blocks and set PROBE_LOCATIONS, for example to
+# "weur,enam". See docs/configuration.md, "More than one location".
+# [[durable_objects.bindings]]
+# name = "PROBE_LOCATION"
+# class_name = "ProbeLocation"
+#
+# [[migrations]]
+# tag = "locations-v1"
+# new_sqlite_classes = ["ProbeLocation"]

@@ -46,6 +46,8 @@ impl D1Store<'_> {
                 silenced_until: as_opt_i64(&incident["silenced_until"]),
                 acked_at: as_opt_i64(&incident["acked_at"]),
                 decision_generation: as_i64(&incident["decision_generation"]),
+                critical_at: as_opt_i64(&incident["critical_at"]),
+                secondary_paged_at: as_opt_i64(&incident["secondary_paged_at"]),
             };
             if open.kind == IncidentKind::Inconclusive {
                 memory.integrity_incident = Some(open);
@@ -185,24 +187,22 @@ impl D1Store<'_> {
                         text(&commit_token),
                     ],
                 )?,
+                NoticeEvent::Unacknowledged => self.prepare(
+                    sql::incident::PAGE_SECONDARY,
+                    &[
+                        number(now),
+                        text(&item.incident_id),
+                        number(item.decision_generation),
+                        text(monitor_id),
+                        number(next_generation),
+                        text(&commit_token),
+                    ],
+                )?,
             };
             statements.push(statement);
         }
         for alert in alerts {
-            let remind = notices.iter().find(|notice| {
-                notice.event == NoticeEvent::Remind
-                    && alert.incident_id.as_deref() == Some(notice.incident_id.as_str())
-                    && alert.alert_class == watchdog_core::domain::AlertClass::Reminder
-            });
-            let (is_reminder, decision, count_after, incident_id) = match remind {
-                Some(notice) => (
-                    1_i64,
-                    notice.decision_generation,
-                    notice.reminder_count + 1,
-                    notice.incident_id.clone(),
-                ),
-                None => (0, 0, 0, String::new()),
-            };
+            let guard = commit.enqueue_guard(alert);
             statements.push(self.prepare(
                 sql::incident::ENQUEUE,
                 &[
@@ -221,10 +221,10 @@ impl D1Store<'_> {
                     )),
                     number(next_generation),
                     text(&commit_token),
-                    number(is_reminder),
-                    text(&incident_id),
-                    number(decision),
-                    number(count_after),
+                    number(guard.kind),
+                    text(guard.incident_id),
+                    number(guard.decision_generation),
+                    number(guard.reminder_count_after),
                 ],
             )?);
         }

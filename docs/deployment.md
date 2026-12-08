@@ -75,7 +75,7 @@ Copy the tracked example to `wrangler.install.toml` in the repository root. Git 
 cp wrangler.install.example.toml wrangler.install.toml
 ```
 
-Set `name` to the Worker name you want in your account. If Wrangler has access to multiple accounts, add the intended `account_id` at the top level. The `marmot-v1` migration creates a namespace for this install.
+Set `name` to the Worker name you want in your account. If Wrangler has access to multiple accounts, add the intended `account_id` at the top level. The `marmot-v1` migration creates a namespace for this install. The example also has a commented binding for the optional `ProbeLocation` class, which repeats a failed check from [other Cloudflare locations](configuration.md#more-than-one-location).
 
 Create the D1 database, then paste its returned ID into `database_id`.
 

@@ -248,6 +248,7 @@ pub(crate) async fn incidents<S: OperationalStore>(
                 "reminderCount": incident.reminder_count,
                 "ackedAt": incident.acked_at,
                 "silencedUntil": incident.silenced_until,
+                "secondaryPagedAt": incident.secondary_paged_at,
             })
         })
         .collect();
@@ -259,17 +260,22 @@ pub(crate) async fn metrics_page<S: OperationalStore>(
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     authorization: Option<&str>,
+    now: i64,
 ) -> ApiResponse {
     if let Some(denied) = authorize(get, authorization, true) {
         return denied;
     }
-    let Ok(snapshot) = store.metrics().await else {
+    let (Ok(snapshot), Ok(in_maintenance)) = (
+        store.metrics().await,
+        store.monitors_in_maintenance(now).await,
+    ) else {
         return json_response(503, json!({"error": "metrics_unavailable"}));
     };
     let monitors = enabled_monitors(get);
     let text = metrics::render(&MetricsView {
         snapshot: &snapshot,
         monitors: &monitors,
+        in_maintenance: &in_maintenance,
         checks_enabled: settings.enabled,
         alerts_enabled: settings.alerts_enabled,
     });

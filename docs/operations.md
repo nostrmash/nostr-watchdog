@@ -2,28 +2,32 @@
 
 ## Routes
 
-| Route                                     | Auth                         | Returns                                                                                                                                                              |
-| ----------------------------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /healthz`                            | none                         | `status`, service name, and whether the cron flag is on. No D1 read. HTTP 200 means the process answered                                                             |
-| `GET /v1/status`                          | operator or read-only bearer | Operational contract `watchdog-status-v1`. HTTP 200 only when `status` is `healthy`. Other states return 503. The body is signed when `STATUS_SIGNING_SECRET` is set |
-| `GET /v1/status/transports`               | operator bearer              | Per-project transport and storage health with evidence timestamps                                                                                                    |
-| `GET /v1/diagnostics/monitors`            | operator bearer              | Effective enable flags, latest monitor results and signed heartbeat timing                                                                                           |
-| `GET /v1/outbox/failed`                   | operator bearer              | Up to 50 dead letters with sanitized diagnostics                                                                                                                     |
-| `GET /v1/outbox/:id/authority`            | operator bearer              | Read-only authenticated Marmot admission and publication evidence                                                                                                    |
-| `POST /v1/outbox/:id/retry`               | operator bearer              | Requeues one `failed` row and keeps its signed envelope. The id matches `alt_` plus hex                                                                              |
-| `POST /v1/heartbeats/:monitorId`          | HMAC                         | `{ "status": "ok" }` or a generic error                                                                                                                              |
-| `POST /v1/diagnostics/test-alert`         | operator bearer              | Queues a controlled test on the selected transport. Three per project per hour. Marmot supports scheduled dispatch                                                   |
-| `GET /v1/diagnostics/relays?project=<id>` | operator bearer              | Discovered inbox relay URLs and a non-secret error code                                                                                                              |
-| `POST /v1/incidents/:id/ack`              | operator bearer              | Stops reminders for that open incident                                                                                                                               |
-| `POST /v1/incidents/:id/silence`          | operator bearer              | Optional JSON `{ "minutes": 60 }`. Stops reminders until then                                                                                                        |
-| `GET /v1/incidents`                       | operator bearer              | Open and closed incidents, newest first. Optional `status=open` or `closed`, `monitor=<id>`, and `limit` (default 50, at most 200)                                   |
-| `GET /v1/monitors/:monitorId/history`     | operator or read-only bearer | The monitor's recent checks, newest first. Optional `limit` (default 100, at most 1000) and `before`                                                                 |
-| `GET /v1/monitors/:monitorId/uptime`      | operator or read-only bearer | Uptime, check counts and latency for the last 24 hours, 7, 30 and 90 days, and one entry per day                                                                     |
-| `GET /metrics`                            | operator or read-only bearer | Prometheus text format                                                                                                                                               |
-| `GET /v1/monitors`                        | operator or read-only bearer | Every catalog monitor with its current state. `days=90` adds 7, 30 and 90 day uptime and one value per day                                                           |
-| `GET /dashboard`                          | none for the page            | The operator dashboard, as one HTML page. It holds no data and asks for a token. `DASHBOARD_ENABLED=false` removes it                                                |
-| `GET /status`                             | none                         | The public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                                         |
-| `GET /v1/public/status`                   | none                         | The data behind the public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                         |
+| Route                                      | Auth                         | Returns                                                                                                                                                                           |
+| ------------------------------------------ | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /healthz`                             | none                         | `status`, service name, and whether the cron flag is on. No D1 read. HTTP 200 means the process answered                                                                          |
+| `GET /v1/status`                           | operator or read-only bearer | Operational contract `watchdog-status-v1`. HTTP 200 only when `status` is `healthy`. Other states return 503. The body is signed when `STATUS_SIGNING_SECRET` is set              |
+| `GET /v1/status/transports`                | operator bearer              | Per-project transport and storage health with evidence timestamps                                                                                                                 |
+| `GET /v1/diagnostics/monitors`             | operator bearer              | Effective enable flags, latest monitor results and signed heartbeat timing                                                                                                        |
+| `GET /v1/outbox/failed`                    | operator bearer              | Up to 50 dead letters with sanitized diagnostics                                                                                                                                  |
+| `GET /v1/outbox/:id/authority`             | operator bearer              | Read-only authenticated Marmot admission and publication evidence                                                                                                                 |
+| `POST /v1/outbox/:id/retry`                | operator bearer              | Requeues one `failed` row and keeps its signed envelope. The id matches `alt_` plus hex                                                                                           |
+| `POST /v1/heartbeats/:monitorId`           | HMAC                         | `{ "status": "ok" }` or a generic error                                                                                                                                           |
+| `POST /v1/diagnostics/test-alert`          | operator bearer              | Queues a controlled test on the selected transport. Three per project per hour. Marmot supports scheduled dispatch                                                                |
+| `GET /v1/diagnostics/relays?project=<id>`  | operator bearer              | Discovered inbox relay URLs and a non-secret error code                                                                                                                           |
+| `POST /v1/incidents/:id/ack`               | operator bearer              | Stops reminders for that open incident                                                                                                                                            |
+| `POST /v1/incidents/:id/silence`           | operator bearer              | Optional JSON `{ "minutes": 60 }`. Stops reminders until then                                                                                                                     |
+| `POST /v1/monitors/:monitorId/maintenance` | operator bearer              | Starts a [maintenance window](#maintenance-windows). Optional JSON `{ "minutes": 60, "startsAt": <ms>, "note": "..." }`                                                           |
+| `GET /v1/maintenance`                      | operator or read-only bearer | Maintenance windows that have not ended                                                                                                                                           |
+| `POST /v1/maintenance/:id/end`             | operator bearer              | Ends a window now, or cancels one that has not started                                                                                                                            |
+| `POST /v1/probe/:monitorId`                | peer bearer                  | Checks one of this instance's monitors for a peer and stores nothing. 404 unless `PROBE_PEER_TOKEN` is set. See [more than one location](configuration.md#more-than-one-location) |
+| `GET /v1/incidents`                        | operator bearer              | Open and closed incidents, newest first. Optional `status=open` or `closed`, `monitor=<id>`, and `limit` (default 50, at most 200)                                                |
+| `GET /v1/monitors/:monitorId/history`      | operator or read-only bearer | The monitor's recent checks, newest first. Optional `limit` (default 100, at most 1000) and `before`                                                                              |
+| `GET /v1/monitors/:monitorId/uptime`       | operator or read-only bearer | Uptime, check counts and latency for the last 24 hours, 7, 30 and 90 days, and one entry per day                                                                                  |
+| `GET /metrics`                             | operator or read-only bearer | Prometheus text format                                                                                                                                                            |
+| `GET /v1/monitors`                         | operator or read-only bearer | Every catalog monitor with its current state. `days=90` adds 7, 30 and 90 day uptime and one value per day                                                                        |
+| `GET /dashboard`                           | none for the page            | The operator dashboard, as one HTML page. It holds no data and asks for a token. `DASHBOARD_ENABLED=false` removes it                                                             |
+| `GET /status`                              | none                         | The public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                                                      |
+| `GET /v1/public/status`                    | none                         | The data behind the public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                                      |
 
 Use the project query parameter on the Marmot and relay diagnostics. The [dashboard and the status page](#dashboard-and-status-page) are the browser views of these routes.
 
@@ -88,6 +92,7 @@ Uptime here is a share of checks. A monitor checked once a minute that fails one
 | `watchdog_monitor_last_success_timestamp_seconds` | `project`, `monitor`           | When a check last passed                                       |
 | `watchdog_monitor_latency_seconds`                | `project`, `monitor`           | How long the last check took, when it measured a response      |
 | `watchdog_monitor_consecutive_failures`           | `project`, `monitor`           | Failed checks in a row                                         |
+| `watchdog_monitor_maintenance`                    | `project`, `monitor`           | 1 while the monitor is in a maintenance window                 |
 | `watchdog_incidents_open`                         | `project`, `severity`          | Open incidents                                                 |
 | `watchdog_outbox_alerts`                          | `destination`, `state`         | Stored alerts by delivery state                                |
 | `watchdog_job_last_start_timestamp_seconds`       | `job`                          | When a scheduled job last started                              |
@@ -123,6 +128,7 @@ Both pages are built into the binary and the Worker. Each is one HTML document w
 Open `/dashboard` and paste a token. The page shows every monitor with its state, last check, latency and daily uptime, and a monitor's name opens its recent checks. With the operator token it also lists open incidents, recent closed incidents and failed alerts, and it can:
 
 - acknowledge an open incident, or silence it for 1 hour, 4 hours, 24 hours or 7 days
+- start a [maintenance window](#maintenance-windows) of 30 minutes, 1 hour, 4 hours or 24 hours from a monitor's detail, and end it early
 - requeue a failed alert
 - send a test alert for a project on one transport
 
@@ -139,10 +145,10 @@ The status page is off until you set `PUBLIC_STATUS_PAGE=true`. It shows a monit
 For each public monitor, anyone who can reach `/status` sees:
 
 - the monitor's `name` and its project's `name` from the catalog
-- its state: `operational`, `degraded`, `outage` or `unknown`
+- its state: `operational`, `degraded`, `outage`, `maintenance` or `unknown`
 - its uptime over 7, 30 and 90 days and for each of the last 90 UTC days
 
-The page does not show monitor ids, URLs, error codes, incident text, latency or anything about a monitor that is not public. `unknown` covers a monitor that has not been checked, a result older than the stale limit, and `WATCHDOG_ENABLED=false`, so a watchdog that has stopped checking does not go on reporting "operational". Set the heading with `PUBLIC_STATUS_TITLE`.
+The page does not show monitor ids, URLs, error codes, incident text, latency or anything about a monitor that is not public. `unknown` covers a monitor that has not been checked, a result older than the stale limit, and `WATCHDOG_ENABLED=false`, so a watchdog that has stopped checking does not go on reporting "operational". A monitor in a [maintenance window](#maintenance-windows) shows `maintenance`, whatever its last result was. Set the heading with `PUBLIC_STATUS_TITLE`.
 
 Uptime on both pages is counted from whole UTC days, as the `7d`, `30d` and `90d` windows are. Days before recording started are shown without a value, and `CHECK_HISTORY=false` leaves the bars empty.
 
@@ -173,6 +179,29 @@ Use the [production runbook](deployment.md#cloudflare-production) for Cloudflare
 Ack when a person has seen a critical incident and further reminders would only add noise. Silence when the service is in a known window. Neither closes the incident. Recovery still sends one recovery message after the success threshold, including to Telegram when dual critical delivery is on.
 
 Both actions return 200 after the watchdog confirms the requested state on the open incident. Repeating an acknowledgement preserves its original time. A shorter silence preserves a longer one already in effect. A missing or closed incident returns 404, an open incident whose control could not be confirmed returns 409, and unavailable storage returns 503.
+
+With a [secondary route](configuration.md#secondary-route) configured, an acknowledgement also stops the page to the second webhook, and a silence postpones it. A page that was already sent is not withdrawn. Its alert reads `🔴 Not acknowledged` and carries the incident's id.
+
+## Maintenance windows
+
+A maintenance window stops the checks of one monitor for a set time. Use it for planned work, before the service goes down. Silence is for an incident that is already open.
+
+```sh
+curl -sS -X POST https://watchdog.example/v1/monitors/shop-page/maintenance \
+  -H "authorization: Bearer $OPERATOR_TOKEN" \
+  -H "content-type: application/json" \
+  -d '{"minutes":90,"note":"database upgrade"}'
+```
+
+- `minutes` defaults to 60 and may be 1 through 43200 (30 days). `startsAt` is a time in Unix milliseconds, up to 90 days ahead, and defaults to now. `note` is up to 200 characters.
+- The answer has the window's `id`. `POST /v1/maintenance/<id>/end` ends it now. `GET /v1/maintenance` lists the windows that have not ended, and the dashboard shows and controls them in a monitor's detail.
+- While a window is active the monitor is not checked. No result is recorded, so the time is absent from its uptime, and no incident opens, closes or sends a reminder. The first check after the window counts as any other check does.
+- An incident that was open when the window started stays open and quiet until the window ends. Close it by letting the service recover after the window, or acknowledge it.
+- `/v1/status` lists the monitors in `monitors.inMaintenance` and does not count them as stale. `/v1/monitors` and the dashboard mark them, the status page shows `maintenance`, and `watchdog_monitor_maintenance` is 1.
+- A heartbeat monitor still accepts heartbeats during a window. Only the judgement is paused.
+- At most 100 windows can be pending or active at once. Ended windows are removed after 7 days.
+
+On Cloudflare the check cycle, `/v1/status`, `/metrics` and the monitor overview each read the active windows with one more D1 query.
 
 ## Checklist before enabling a project
 

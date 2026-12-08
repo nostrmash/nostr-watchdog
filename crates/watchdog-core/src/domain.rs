@@ -97,6 +97,9 @@ pub enum Destination {
     Telegram,
     Marmot,
     Webhook,
+    /// The project's secondary webhook, paged when a critical incident stays
+    /// unacknowledged.
+    SecondaryWebhook,
 }
 
 impl Destination {
@@ -106,6 +109,7 @@ impl Destination {
             Self::Telegram => "telegram",
             Self::Marmot => "marmot",
             Self::Webhook => "webhook",
+            Self::SecondaryWebhook => "secondary_webhook",
         }
     }
 
@@ -115,6 +119,7 @@ impl Destination {
             "telegram" => Self::Telegram,
             "marmot" => Self::Marmot,
             "webhook" => Self::Webhook,
+            "secondary_webhook" => Self::SecondaryWebhook,
             _ => return None,
         })
     }
@@ -124,7 +129,10 @@ impl Destination {
 #[serde(rename_all = "snake_case")]
 pub enum AlertClass {
     Outage,
+    /// An open warning was raised to a critical outage.
     Escalation,
+    /// A critical incident stayed unacknowledged and the secondary route is paged.
+    Unacknowledged,
     Recovery,
     Reminder,
     Update,
@@ -139,6 +147,7 @@ impl AlertClass {
         match self {
             Self::Outage => "outage",
             Self::Escalation => "escalation",
+            Self::Unacknowledged => "unacknowledged",
             Self::Recovery => "recovery",
             Self::Reminder => "reminder",
             Self::Update => "update",
@@ -153,6 +162,7 @@ impl AlertClass {
         Some(match value {
             "outage" => Self::Outage,
             "escalation" => Self::Escalation,
+            "unacknowledged" => Self::Unacknowledged,
             "recovery" => Self::Recovery,
             "reminder" => Self::Reminder,
             "update" => Self::Update,
@@ -378,6 +388,12 @@ pub struct OpenIncident {
     /// Advances on acknowledgement and silence. A reminder commit must match
     /// the value observed before the probe.
     pub decision_generation: i64,
+    /// When the incident became critical: at opening, or when a warning was
+    /// raised. `None` for an incident that is not critical, and for one opened
+    /// by a release that did not record it.
+    pub critical_at: Option<i64>,
+    /// When the secondary route was paged. It is paged once.
+    pub secondary_paged_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -417,6 +433,8 @@ pub enum NoticeEvent {
     Escalate,
     Close,
     Remind,
+    /// A critical incident was not acknowledged within the configured delay.
+    Unacknowledged,
 }
 
 impl NoticeEvent {
@@ -426,6 +444,7 @@ impl NoticeEvent {
             Self::Escalate => "escalate",
             Self::Close => "close",
             Self::Remind => "remind",
+            Self::Unacknowledged => "unacknowledged",
         }
     }
 }
@@ -444,6 +463,9 @@ pub struct Notice {
     pub decision_generation: i64,
     /// Reminder count observed before this notice incremented it.
     pub reminder_count: i64,
+    /// Whether the secondary route was paged for this incident, so that it is
+    /// told about the recovery as well.
+    pub secondary_paged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

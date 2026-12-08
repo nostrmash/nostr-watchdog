@@ -23,6 +23,8 @@ pub struct MetricsView<'a> {
     /// The monitors that are switched on. A stored row for any other monitor
     /// is left out: nothing checks it, so its last result only goes stale.
     pub monitors: &'a [MonitorDefinition],
+    /// The monitors inside a maintenance window.
+    pub in_maintenance: &'a [String],
     pub checks_enabled: bool,
     pub alerts_enabled: bool,
 }
@@ -70,6 +72,7 @@ pub fn render(view: &MetricsView<'_>) -> String {
     let MetricsView {
         snapshot,
         monitors,
+        in_maintenance,
         checks_enabled,
         alerts_enabled,
     } = *view;
@@ -136,6 +139,20 @@ pub fn render(view: &MetricsView<'_>) -> String {
                 i32::from(status == current),
             );
         }
+    }
+
+    family(
+        &mut out,
+        "watchdog_monitor_maintenance",
+        "1 while the monitor is inside a maintenance window and is not checked, 0 otherwise.",
+    );
+    for monitor in monitors {
+        sample(
+            &mut out,
+            "watchdog_monitor_maintenance",
+            &[("project", monitor.project_id), ("monitor", monitor.id)],
+            i32::from(in_maintenance.iter().any(|id| id == monitor.id)),
+        );
     }
 
     let mut per_monitor =
@@ -267,9 +284,28 @@ mod tests {
         render(&MetricsView {
             snapshot,
             monitors,
+            in_maintenance: &[],
             checks_enabled: true,
             alerts_enabled: false,
         })
+    }
+
+    #[test]
+    fn every_monitor_says_whether_it_is_in_maintenance() {
+        let monitors = monitors();
+        let text = render(&MetricsView {
+            snapshot: &MetricsSnapshot::default(),
+            monitors: &monitors,
+            in_maintenance: &[monitors[1].id.to_string()],
+            checks_enabled: true,
+            alerts_enabled: true,
+        });
+        for (monitor, value) in [(&monitors[0], 0), (&monitors[1], 1)] {
+            assert!(text.contains(&format!(
+                "watchdog_monitor_maintenance{{project=\"{}\",monitor=\"{}\"}} {value}\n",
+                monitor.project_id, monitor.id
+            )));
+        }
     }
 
     #[test]

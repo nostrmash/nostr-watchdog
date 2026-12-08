@@ -1,6 +1,6 @@
 //! The check cycle: probe what is due, decide, and commit the result with its alerts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use futures_util::future::join_all;
 use uuid::Uuid;
@@ -16,6 +16,7 @@ use watchdog_notify::marmot_blocker;
 use watchdog_store::{CheckCommit, LoadedMemory, OperationalStore};
 
 use crate::delivery::Notifier;
+use crate::locations::{confirmed, NoLocations, ProbeLocations};
 use crate::probes::{probe_monitor, HttpClient, ProbeBudget, ProbeContext};
 
 /// What one engine pass borrows from its runtime. `get` reads one
@@ -36,6 +37,7 @@ impl<S, N, C, G> Clone for Engine<'_, S, N, C, G> {
 
 impl<S, N, C, G> Copy for Engine<'_, S, N, C, G> {}
 
+/// One check cycle from this location alone.
 pub async fn run_check_cycle<S, H, N, C, G>(
     engine: &Engine<'_, S, N, C, G>,
     http: &H,
@@ -45,6 +47,26 @@ pub async fn run_check_cycle<S, H, N, C, G>(
 where
     S: OperationalStore,
     H: HttpClient,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    run_check_cycle_with(engine, http, &NoLocations, now, deadline_ms).await
+}
+
+/// One check cycle. A check that fails here is repeated from `locations`
+/// before it counts, when there are any.
+pub async fn run_check_cycle_with<S, H, L, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
+    http: &H,
+    locations: &L,
+    now: i64,
+    deadline_ms: i64,
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    H: HttpClient,
+    L: ProbeLocations,
     N: Notifier,
     C: Clock,
     G: Fn(&str) -> String,
@@ -135,6 +157,14 @@ where
                     http,
                 )
                 .await;
+                let result = confirmed(
+                    locations,
+                    settings,
+                    monitor,
+                    result,
+                    deadline_ms.saturating_sub(clock.unix_ms()),
+                )
+                .await;
                 Ok::<_, &'static str>((monitor, before, result))
             }))
             .await;
@@ -185,8 +215,16 @@ async fn due_monitors<S: OperationalStore>(
     now: i64,
 ) -> Result<Vec<MonitorDefinition>, watchdog_store::StoreError> {
     let last: HashMap<_, _> = store.last_checks().await?.into_iter().collect();
+    // A monitor inside a maintenance window is not checked at all, so nothing
+    // is recorded for it and no incident opens or reminds.
+    let paused: HashSet<String> = store
+        .monitors_in_maintenance(now)
+        .await?
+        .into_iter()
+        .collect();
     Ok(watchdog_core::catalog::enabled_monitors(get)
         .into_iter()
+        .filter(|monitor| !paused.contains(monitor.id))
         .filter(|monitor| match last.get(monitor.id) {
             None | Some(None) => true,
             Some(Some(at)) => now - at >= due_after_ms(monitor.interval_seconds),
@@ -229,6 +267,15 @@ async fn apply_probe<S: OperationalStore>(
         incident_on_degraded: monitor.incident_on_degraded,
         unknown_threshold: settings.unknown_threshold,
         reminder_seconds: settings.reminder_seconds,
+        secondary_page_seconds: if crate::webhook::secondary_wanted(
+            settings,
+            get,
+            monitor.project_id,
+        ) {
+            settings.secondary_page_seconds
+        } else {
+            0
+        },
         new_incident_id: &incident_id,
         new_integrity_incident_id: &integrity_id,
     });
@@ -303,8 +350,30 @@ fn incident_alerts(
         NoticeEvent::Remind => format!("remind:{bucket}"),
         event => event.as_str().to_string(),
     };
+    let secondary = || {
+        draft(
+            monitor,
+            notice,
+            Destination::SecondaryWebhook,
+            &format!("{suffix}:secondary_webhook"),
+            &text,
+        )
+    };
+    // Only the secondary route hears that nobody acknowledged the incident.
+    // The first route was paged when it opened and is reminded on its own schedule.
+    if notice.event == NoticeEvent::Unacknowledged {
+        return vec![secondary()];
+    }
     let route = route_for(settings, get, monitor.project_id, notice.severity);
     let mut drafts = Vec::new();
+    // A route that was paged is told when the incident closes. A PagerDuty
+    // incident opened there would otherwise stay open.
+    if notice.event == NoticeEvent::Close
+        && notice.secondary_paged
+        && crate::webhook::secondary_wanted(settings, get, monitor.project_id)
+    {
+        drafts.push(secondary());
+    }
     if route.nip17 {
         drafts.push(draft(
             monitor,
@@ -363,6 +432,7 @@ fn draft(
         NoticeEvent::Remind => AlertClass::Reminder,
         NoticeEvent::Open => AlertClass::Outage,
         NoticeEvent::Escalate => AlertClass::Escalation,
+        NoticeEvent::Unacknowledged => AlertClass::Unacknowledged,
     };
     AlertDraft {
         id: format!("alt_{}", Uuid::new_v4()),

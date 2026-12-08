@@ -36,6 +36,7 @@ fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() 
             incident_on_degraded: false,
             unknown_threshold: 5,
             reminder_seconds: 0,
+            secondary_page_seconds: 0,
             new_incident_id: "inc_one",
             new_integrity_incident_id: "inc_integrity",
         });
@@ -875,6 +876,7 @@ fn an_acknowledged_incident_does_not_accept_a_stale_reminder() {
             incident_on_degraded: false,
             unknown_threshold: 5,
             reminder_seconds: 0,
+            secondary_page_seconds: 0,
             new_incident_id: "inc_one",
             new_integrity_incident_id: "inc_integrity",
         });
@@ -923,6 +925,7 @@ fn an_acknowledged_incident_does_not_accept_a_stale_reminder() {
         monitor_status: MonitorStatus::Down,
         decision_generation: incident.decision_generation,
         reminder_count: incident.reminder_count,
+        secondary_paged: false,
     };
     let reminder = AlertDraft {
         id: "remind_1".to_string(),
@@ -979,6 +982,7 @@ fn reminder_after_ack(store: &SqliteStore, loaded: &LoadedMemory, incident_id: &
         monitor_status: MonitorStatus::Down,
         decision_generation: incident.decision_generation,
         reminder_count: incident.reminder_count,
+        secondary_paged: false,
     };
     let reminder = AlertDraft {
         id: "remind_stale".to_string(),
@@ -1575,9 +1579,8 @@ fn an_interrupted_migration_does_not_leave_the_new_columns() {
     let tx = conn.unchecked_transaction().unwrap();
     tx.execute_batch(last_sql).unwrap();
     tx.rollback().unwrap();
-    let missing = conn
-        .prepare("SELECT error_class FROM check_history")
-        .is_err();
+    let missing = conn.prepare("SELECT critical_at FROM incidents").is_err()
+        && conn.prepare("SELECT id FROM maintenance_windows").is_err();
     assert!(missing);
     let tx = conn.unchecked_transaction().unwrap();
     tx.execute_batch(last_sql).unwrap();

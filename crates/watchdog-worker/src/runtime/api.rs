@@ -82,6 +82,29 @@ pub(super) async fn api_request(
         (Method::Get, ["v1", "outbox", "failed"]) => {
             Some(ApiRequest::FailedOutbox { authorization })
         }
+        (Method::Get, ["v1", "maintenance"]) => Some(ApiRequest::MaintenanceList { authorization }),
+        (Method::Post, ["v1", "maintenance", id, "end"]) => Some(ApiRequest::MaintenanceEnd {
+            authorization,
+            id: (*id).to_string(),
+        }),
+        (Method::Post, ["v1", "monitors", monitor_id, "maintenance"]) => {
+            let monitor_id = (*monitor_id).to_string();
+            if !operator_authorized(&authorization, operator) {
+                return Some(ApiRequest::MaintenanceStart {
+                    authorization,
+                    monitor_id,
+                    body: Vec::new(),
+                });
+            }
+            match read_limited(req, 2_048).await {
+                Ok(body) => Some(ApiRequest::MaintenanceStart {
+                    authorization,
+                    monitor_id,
+                    body,
+                }),
+                Err(error) => Some(ApiRequest::Rejected { status: 413, error }),
+            }
+        }
         (Method::Get, ["v1", "diagnostics", "relays"]) => {
             let project = req
                 .url()

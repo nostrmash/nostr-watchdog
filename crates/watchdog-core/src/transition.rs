@@ -13,6 +13,9 @@ pub struct TransitionInput<'a> {
     pub incident_on_degraded: bool,
     pub unknown_threshold: i64,
     pub reminder_seconds: i64,
+    /// How long a critical incident may stay unacknowledged before the
+    /// secondary route is paged. Zero never pages it.
+    pub secondary_page_seconds: i64,
     pub new_incident_id: &'a str,
     pub new_integrity_incident_id: &'a str,
 }
@@ -81,6 +84,8 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
             silenced_until: None,
             acked_at: None,
             decision_generation: 0,
+            critical_at: (severity == Severity::Critical).then_some(input.now),
+            secondary_paged_at: None,
         };
         notices.push(notice(
             NoticeEvent::Open,
@@ -101,6 +106,7 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
             open.kind = kind;
             open.severity = Severity::Critical;
             open.last_reminder_at = Some(input.now);
+            open.critical_at = Some(input.now);
             notices.push(notice(
                 NoticeEvent::Escalate,
                 open,
@@ -133,6 +139,27 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
             item.reminder_count = reminder_count;
             notices.push(item);
         }
+        if open.kind == IncidentKind::Outage
+            && open.severity == Severity::Critical
+            && input.secondary_page_seconds > 0
+            && open.acked_at.is_none()
+            && open.secondary_paged_at.is_none()
+            && open.silenced_until.is_none_or(|until| until <= input.now)
+            && input.now - open.critical_at.unwrap_or(open.opened_at)
+                >= input.secondary_page_seconds.saturating_mul(1000)
+        {
+            let decision_generation = open.decision_generation;
+            open.secondary_paged_at = Some(input.now);
+            let mut item = notice(
+                NoticeEvent::Unacknowledged,
+                open,
+                input.result.summary.clone(),
+                input.now,
+                input.result.status,
+            );
+            item.decision_generation = decision_generation;
+            notices.push(item);
+        }
     }
     done(memory, notices)
 }
@@ -163,6 +190,8 @@ fn apply_unknown(memory: &mut MonitorMemory, input: &TransitionInput<'_>) -> Tra
             silenced_until: None,
             acked_at: None,
             decision_generation: 0,
+            critical_at: None,
+            secondary_paged_at: None,
         };
         let opened = notice(
             NoticeEvent::Open,
@@ -253,6 +282,7 @@ fn notice(
         monitor_status,
         decision_generation: 0,
         reminder_count: 0,
+        secondary_paged: incident.secondary_paged_at.is_some(),
     }
 }
 
@@ -282,6 +312,16 @@ mod tests {
         now: i64,
         reminder_seconds: i64,
     ) -> TransitionResult {
+        paged_step(memory, status, now, reminder_seconds, 0)
+    }
+
+    fn paged_step(
+        memory: &MonitorMemory,
+        status: MonitorStatus,
+        now: i64,
+        reminder_seconds: i64,
+        secondary_page_seconds: i64,
+    ) -> TransitionResult {
         transition(TransitionInput {
             memory,
             result: &check(status),
@@ -292,6 +332,7 @@ mod tests {
             incident_on_degraded: true,
             unknown_threshold: 3,
             reminder_seconds,
+            secondary_page_seconds,
             new_incident_id: &format!("inc_{now}"),
             new_integrity_incident_id: &format!("inc_integrity_{now}"),
         })
@@ -469,6 +510,115 @@ mod tests {
         assert!(!text.contains("nsec1"));
         assert!(!text.contains("token=abc"));
         assert!(text.contains("inc_00000000-0000-4000-8000-000000000001"));
+    }
+
+    fn events(result: &TransitionResult) -> Vec<NoticeEvent> {
+        result.notices.iter().map(|item| item.event).collect()
+    }
+
+    fn critical_outage(secondary_page_seconds: i64) -> TransitionResult {
+        let first = paged_step(
+            &MonitorMemory::empty(),
+            MonitorStatus::Down,
+            1_000,
+            0,
+            secondary_page_seconds,
+        );
+        paged_step(
+            &first.memory,
+            MonitorStatus::Down,
+            2_000,
+            0,
+            secondary_page_seconds,
+        )
+    }
+
+    #[test]
+    fn an_unacknowledged_critical_outage_pages_the_secondary_route_once_after_the_delay() {
+        let opened = critical_outage(60);
+        assert_eq!(events(&opened), [NoticeEvent::Open]);
+        assert!(!opened.notices[0].secondary_paged);
+        let early = paged_step(&opened.memory, MonitorStatus::Down, 61_999, 0, 60);
+        assert!(early.notices.is_empty());
+        let paged = paged_step(&early.memory, MonitorStatus::Down, 62_000, 0, 60);
+        assert_eq!(events(&paged), [NoticeEvent::Unacknowledged]);
+        let incident = paged.memory.open_incident.as_ref().unwrap();
+        assert_eq!(incident.secondary_paged_at, Some(62_000));
+        assert_eq!(
+            paged.notices[0].decision_generation,
+            incident.decision_generation
+        );
+        let later = paged_step(&paged.memory, MonitorStatus::Down, 600_000, 0, 60);
+        assert!(later.notices.is_empty());
+
+        let first_up = paged_step(&later.memory, MonitorStatus::Healthy, 601_000, 0, 60);
+        let closed = paged_step(&first_up.memory, MonitorStatus::Healthy, 602_000, 0, 60);
+        assert_eq!(events(&closed), [NoticeEvent::Close]);
+        assert!(closed.notices[0].secondary_paged);
+    }
+
+    #[test]
+    fn a_reminder_and_the_secondary_page_can_fall_on_the_same_check() {
+        let opened = critical_outage(60);
+        let both = paged_step(&opened.memory, MonitorStatus::Down, 70_000, 60, 60);
+        assert_eq!(
+            events(&both),
+            [NoticeEvent::Remind, NoticeEvent::Unacknowledged]
+        );
+    }
+
+    #[test]
+    fn the_secondary_route_is_not_paged_when_it_is_off_or_the_incident_is_handled() {
+        let opened = critical_outage(60);
+        let off = paged_step(&opened.memory, MonitorStatus::Down, 900_000, 0, 0);
+        assert!(off.notices.is_empty());
+
+        let mut acknowledged = opened.memory.clone();
+        acknowledged.open_incident.as_mut().unwrap().acked_at = Some(3_000);
+        let result = paged_step(&acknowledged, MonitorStatus::Down, 900_000, 0, 60);
+        assert!(result.notices.is_empty());
+
+        let mut silenced = opened.memory.clone();
+        silenced.open_incident.as_mut().unwrap().silenced_until = Some(1_000_000);
+        let quiet = paged_step(&silenced, MonitorStatus::Down, 900_000, 0, 60);
+        assert!(quiet.notices.is_empty());
+        let after = paged_step(&quiet.memory, MonitorStatus::Down, 1_000_000, 0, 60);
+        assert_eq!(events(&after), [NoticeEvent::Unacknowledged]);
+    }
+
+    #[test]
+    fn a_warning_incident_is_not_paged_and_the_delay_counts_from_when_it_became_critical() {
+        let first = paged_step(
+            &MonitorMemory::empty(),
+            MonitorStatus::Degraded,
+            1_000,
+            0,
+            60,
+        );
+        let warning = paged_step(&first.memory, MonitorStatus::Degraded, 2_000, 0, 60);
+        assert_eq!(events(&warning), [NoticeEvent::Open]);
+        assert_eq!(
+            warning.memory.open_incident.as_ref().unwrap().critical_at,
+            None
+        );
+        let still = paged_step(&warning.memory, MonitorStatus::Degraded, 500_000, 0, 60);
+        assert!(still.notices.is_empty());
+
+        let first_down = paged_step(&still.memory, MonitorStatus::Down, 501_000, 0, 60);
+        let raised = paged_step(&first_down.memory, MonitorStatus::Down, 502_000, 0, 60);
+        assert_eq!(events(&raised), [NoticeEvent::Escalate]);
+        let early = paged_step(&raised.memory, MonitorStatus::Down, 561_999, 0, 60);
+        assert!(early.notices.is_empty());
+        let paged = paged_step(&early.memory, MonitorStatus::Down, 562_000, 0, 60);
+        assert_eq!(events(&paged), [NoticeEvent::Unacknowledged]);
+    }
+
+    #[test]
+    fn an_incident_without_a_critical_time_counts_the_delay_from_its_opening() {
+        let mut memory = critical_outage(60).memory;
+        memory.open_incident.as_mut().unwrap().critical_at = None;
+        let paged = paged_step(&memory, MonitorStatus::Down, 62_000, 0, 60);
+        assert_eq!(events(&paged), [NoticeEvent::Unacknowledged]);
     }
 
     #[test]

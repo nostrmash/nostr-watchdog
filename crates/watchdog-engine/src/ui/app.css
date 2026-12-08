@@ -12,6 +12,8 @@
   --warn: #b45309;
   --bad: #b91c1c;
   --none: #c5cad3;
+  --info: #1d4ed8;
+  --info-soft: #dbeafe;
   --ok-soft: #dcfce7;
   --warn-soft: #fef3c7;
   --bad-soft: #fee2e2;
@@ -33,6 +35,8 @@
     --warn: #fbbf24;
     --bad: #f87171;
     --none: #3b4659;
+    --info: #93c5fd;
+    --info-soft: #172a4a;
     --ok-soft: #12301f;
     --warn-soft: #3a2c0c;
     --bad-soft: #3d1717;
@@ -328,6 +332,15 @@ button.link:hover:not(:disabled) {
   background: var(--bad);
 }
 
+.pill.info {
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.pill.info::before {
+  background: var(--info);
+}
+
 .pill.plain::before {
   display: none;
 }
@@ -364,6 +377,10 @@ button.link:hover:not(:disabled) {
 
 .tile.bad .value {
   color: var(--bad);
+}
+
+.tile.info .value {
+  color: var(--info);
 }
 
 .scroll {
@@ -420,6 +437,17 @@ tr.detail > td {
 td.right,
 th.right {
   text-align: right;
+}
+
+/* The status column sizes to its text, so "until <time>" stays on one line. */
+th.status,
+td.status {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.until {
+  white-space: nowrap;
 }
 
 .bars {
@@ -533,6 +561,21 @@ th.right {
 
 .banner.bad::before {
   background: var(--bad);
+}
+
+.banner.info {
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.banner.info::before {
+  background: var(--info);
+}
+
+.maintenance {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
 }
 
 .service {

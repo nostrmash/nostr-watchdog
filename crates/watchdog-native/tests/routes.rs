@@ -152,6 +152,7 @@ async fn operator_routes_require_the_operator_token() {
         "/v1/monitors/sfs-web/uptime",
         "/v1/monitors",
         "/v1/monitors?days=90",
+        "/v1/maintenance",
         "/metrics",
     ];
     for path in reads {
@@ -169,6 +170,8 @@ async fn operator_routes_require_the_operator_token() {
         "/v1/outbox/alt_missing/retry",
         "/v1/incidents/inc_missing/ack",
         "/v1/diagnostics/marmot/onboard",
+        "/v1/monitors/sfs-web/maintenance",
+        "/v1/maintenance/mw_missing/end",
     ];
     for path in writes {
         assert_eq!(
@@ -433,6 +436,75 @@ async fn the_public_status_is_off_by_default_and_reused_for_a_short_time_when_on
     let second = server.get("/v1/public/status", None).await;
     assert_eq!(second.headers()["cache-control"], "public, max-age=30");
     assert_eq!(second.text().await.unwrap(), first);
+}
+
+#[tokio::test]
+async fn a_maintenance_window_is_started_listed_and_ended_over_http() {
+    let server = Server::start(&[]).await;
+
+    let started = server
+        .post(
+            "/v1/monitors/sfs-web/maintenance",
+            Some(OPERATOR),
+            json!({"minutes": 45, "note": "relay move"}),
+        )
+        .await;
+    assert_eq!(started.status(), StatusCode::CREATED);
+    let window = body(started).await;
+    assert_eq!(window["monitorId"], "sfs-web");
+    assert_eq!(window["active"], true);
+    assert_eq!(
+        window["endsAt"].as_i64().unwrap() - window["startsAt"].as_i64().unwrap(),
+        45 * 60_000
+    );
+    let id = window["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        server
+            .store
+            .monitors_in_maintenance(watchdog_native::now_ms())
+            .unwrap(),
+        ["sfs-web"]
+    );
+
+    let listed = body(server.get("/v1/maintenance", Some(OPERATOR)).await).await;
+    assert_eq!(listed["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["windows"][0]["note"], "relay move");
+    let overview = body(server.get("/v1/monitors", Some(OPERATOR)).await).await;
+    let monitor = overview["monitors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|monitor| monitor["id"] == "sfs-web")
+        .unwrap();
+    assert_eq!(monitor["maintenance"]["id"], id.as_str());
+
+    for (path, expected) in [
+        (
+            "/v1/monitors/no-such-monitor/maintenance",
+            StatusCode::NOT_FOUND,
+        ),
+        ("/v1/monitors/sfs-web/maintenance", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            server
+                .post(path, Some(OPERATOR), json!({"minutes": 0}))
+                .await
+                .status(),
+            expected,
+            "{path}"
+        );
+    }
+
+    let end = format!("/v1/maintenance/{id}/end");
+    let ended = server.post(&end, Some(OPERATOR), json!({})).await;
+    assert_eq!(ended.status(), StatusCode::OK);
+    assert_eq!(body(ended).await["status"], "ended");
+    assert_eq!(
+        server.post(&end, Some(OPERATOR), json!({})).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let listed = body(server.get("/v1/maintenance", Some(OPERATOR)).await).await;
+    assert_eq!(listed["windows"], json!([]));
 }
 
 #[tokio::test]

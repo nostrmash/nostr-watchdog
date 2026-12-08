@@ -115,17 +115,38 @@ class Handler(BaseHTTPRequestHandler):
         override = port_path.with_name("probe-status")
         if override.exists():
             status = int(override.read_text())
+        # One request gets this status and the ones after it do not: a fault
+        # that the first location to ask sees and the others do not.
+        once = port_path.with_name("probe-once")
+        try:
+            status = int(once.read_text())
+            once.unlink()
+        except (FileNotFoundError, ValueError):
+            pass
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
     def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("content-length", "0")))
+        if self.path == "/hook":
+            record = {
+                "body": raw.decode(),
+                "timestamp": self.headers.get("x-watchdog-timestamp"),
+                "signature": self.headers.get("x-watchdog-signature"),
+            }
+            with open(port_path.with_name("hook.jsonl"), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
         if self.path != "/telegram":
             self.send_response(404)
             self.end_headers()
             return
-        message = json.loads(self.rfile.read(int(self.headers.get("content-length", "0"))))
+        message = json.loads(raw)
         body = json.dumps({"ok": message.get("chat_id") == "1" and bool(message.get("text"))}).encode()
         self.send_response(200)
         self.send_header("content-type", "application/json")
@@ -177,26 +198,29 @@ test -f crates/watchdog-worker/build/worker/shim.mjs
 echo "applying D1 migrations"
 npx --yes wrangler@4.166.0 d1 migrations apply "$db" --local --persist-to "$persist" --config "$config"
 
+# Starts the Worker with the current config and waits until it answers.
 # The port is chosen here, after the build and the migrations, so that nothing
 # else has minutes in which to take it.
-worker_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
-npx --yes wrangler@4.166.0 dev --test-scheduled --config "$config" --port "$worker_port" --ip 127.0.0.1 --persist-to "$persist" >"$persist/wrangler.log" 2>&1 &
-worker_pid=$!
-
-i=0
-while [ "$i" -lt 60 ]; do
-  if curl -fsS "http://127.0.0.1:${worker_port}/healthz" >/dev/null 2>&1; then
-    break
-  fi
-  if ! kill -0 "$worker_pid" 2>/dev/null; then
-    echo "workerd exited during startup" >&2
-    cat "$persist/wrangler.log" >&2
-    exit 1
-  fi
-  i=$((i + 1))
-  sleep 1
-done
-curl -fsS "http://127.0.0.1:${worker_port}/healthz" | grep -F '"live":true'
+start_worker() {
+  worker_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+  npx --yes wrangler@4.166.0 dev --test-scheduled --config "$config" --port "$worker_port" --ip 127.0.0.1 --persist-to "$persist" >>"$persist/wrangler.log" 2>&1 &
+  worker_pid=$!
+  i=0
+  while [ "$i" -lt 60 ]; do
+    if curl -fsS "http://127.0.0.1:${worker_port}/healthz" >/dev/null 2>&1; then
+      break
+    fi
+    if ! kill -0 "$worker_pid" 2>/dev/null; then
+      echo "workerd exited during startup" >&2
+      cat "$persist/wrangler.log" >&2
+      exit 1
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  curl -fsS "http://127.0.0.1:${worker_port}/healthz" | grep -F '"live":true'
+}
+start_worker
 
 ready=$(curl -sS -o "$persist/ready-before.json" -w "%{http_code}" "http://127.0.0.1:${worker_port}/readyz")
 test "$ready" = "503"
@@ -523,6 +547,9 @@ import json, sys
 reply = json.loads(sys.argv[1])
 assert reply["error"] == "marmot_engine_unavailable" and reply["connected"] is False, reply
 UNBOUND
+# Without a peer token this Worker has no peer route, whatever is sent.
+no_peer_route=$(curl -sS -o /dev/null -w "%{http_code}" -X POST -H "$status_auth_header" "http://127.0.0.1:${worker_port}/v1/probe/sfs-web")
+test "$no_peer_route" = "404"
 oversized=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:${worker_port}/v1/heartbeats/sfs-worker" -H "content-type: application/json" --data "$(python3 -c 'print("{" + "a"*20000 + "}")')")
 test "$oversized" = "413"
 
@@ -648,5 +675,140 @@ ready=$(curl -sS -o "$persist/schema-drift.txt" -w "%{http_code}" "http://127.0.
 test "$ready" = "503"
 grep -q 'schema_not_ready' "$persist/schema-drift.txt"
 d1 "CREATE INDEX relay_list_cache_expiry ON relay_list_cache (expires_at)" >/dev/null
+
+# The last sections need settings that would change what the sections above
+# observe, so the Worker is started again with them added.
+echo "restarting with a secondary route, other locations and a peer token"
+printf '0\n' >"$slow"
+stop_tree "$worker_pid"
+wait "$worker_pid" 2>/dev/null || true
+cat >>"$config" <<SETTINGS
+PROBE_LOCATIONS = "weur,enam"
+PROBE_PEER_TOKEN = "runtime-peer-token-not-a-real-token-0001"
+WEBHOOK_SIGNING_SECRET = "runtime-webhook-secret-32chars-min"
+SECONDARY_WEBHOOKS = "{\\"smartflowsocial\\":\\"http://${fixture_host}:${fixture_port}/hook\\"}"
+SECONDARY_PAGE_SECONDS = "60"
+SETTINGS
+start_worker
+base="http://127.0.0.1:${worker_port}"
+
+# The first value of the first row a query returns.
+scalar() {
+  d1 "$1" | python3 -c 'import json, sys; print(list(json.load(sys.stdin)[0]["results"][0].values())[0])'
+}
+# One scheduled run in which the readiness check is due.
+tick() {
+  d1 "UPDATE monitor_state SET last_check_at = 0 WHERE monitor_id = 'sfs-web'" >/dev/null
+  curl -fsS --max-time 25 "$base/__scheduled?cron=*+*+*+*+*" >/dev/null
+}
+web_checks="SELECT COUNT(*) FROM check_history WHERE monitor_id = 'sfs-web'"
+last_check="SELECT status || ':' || COALESCE(error_class, '') FROM check_history WHERE monitor_id = 'sfs-web' ORDER BY checked_at DESC LIMIT 1"
+
+echo "a maintenance window pauses the checks of one monitor"
+checks_before=$(scalar "$web_checks")
+reader_start=$(curl -sS -o /dev/null -w "%{http_code}" -X POST -H "$status_auth_header" -H "content-type: application/json" --data '{"minutes":30}' "$base/v1/monitors/sfs-web/maintenance")
+test "$reader_start" = "401"
+curl -sS -X POST -H "$monitor_auth_header" -H "content-type: application/json" \
+  --data '{"minutes":30,"note":"runtime suite"}' "$base/v1/monitors/sfs-web/maintenance" -o "$persist/window.json"
+window=$(python3 - "$persist/window.json" <<'WINDOW'
+import json, sys
+body = json.load(open(sys.argv[1]))
+assert body["monitorId"] == "sfs-web" and body["active"] is True, body
+assert body["endsAt"] - body["startsAt"] == 30 * 60000 and body["note"] == "runtime suite", body
+print(body["id"])
+WINDOW
+)
+tick
+test "$(scalar "$web_checks")" = "$checks_before"
+curl -sS -H "$status_auth_header" "$base/v1/maintenance" -o "$persist/windows.json"
+curl -sS -H "$status_auth_header" "$base/metrics" -o "$persist/metrics-window.txt"
+curl -sS -H "$status_auth_header" "$base/v1/monitors" -o "$persist/overview-window.json"
+python3 - "$persist" "$window" <<'LISTED'
+import json, sys
+from pathlib import Path
+persist, window = Path(sys.argv[1]), sys.argv[2]
+windows = json.loads((persist / "windows.json").read_text())["windows"]
+assert [item["id"] for item in windows] == [window], windows
+metrics = (persist / "metrics-window.txt").read_text()
+assert 'watchdog_monitor_maintenance{project="smartflowsocial",monitor="sfs-web"} 1\n' in metrics, metrics
+overview = json.loads((persist / "overview-window.json").read_text())
+web = next(monitor for monitor in overview["monitors"] if monitor["id"] == "sfs-web")
+assert web["maintenance"]["id"] == window, web
+LISTED
+curl -fsS -X POST -H "$monitor_auth_header" "$base/v1/maintenance/${window}/end" | grep -F '"status":"ended"'
+# The fixture answers 200 again, and the first check after the window counts.
+tick
+test "$(scalar "$web_checks")" = "$((checks_before + 1))"
+test "$(scalar "$last_check")" = "healthy:"
+
+echo "a failure that only this location sees does not count"
+echo 503 >"$persist/probe-once"
+tick
+test ! -e "$persist/probe-once"
+test "$(scalar "$last_check")" = "healthy:location_disagreement"
+# Two passing results in a row close the incident the earlier sections left open.
+test "$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'")" = "0"
+
+echo "a failure that the other locations also see counts"
+echo 503 >"$persist/probe-status"
+tick
+tick
+case "$(scalar "$last_check")" in
+  down:location_disagreement | healthy:*) exit 1 ;;
+  down:*) ;;
+  *) exit 1 ;;
+esac
+d1 "SELECT last_summary FROM monitor_state WHERE monitor_id = 'sfs-web'" >"$persist/confirmed.json"
+python3 - "$persist/confirmed.json" <<'CONFIRMED'
+import json, sys
+summary = json.load(open(sys.argv[1]))[0]["results"][0]["last_summary"]
+assert summary.endswith("Other locations: 2 failed, 0 passed, 0 gave no answer."), summary
+CONFIRMED
+incident=$(scalar "SELECT id FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open' AND severity = 'critical'")
+
+echo "an unacknowledged critical incident pages the secondary route once"
+pages="SELECT COUNT(*) FROM alert_outbox WHERE incident_id = '${incident}' AND destination = 'secondary_webhook'"
+tick
+test "$(scalar "$pages")" = "0"
+d1 "UPDATE incidents SET critical_at = critical_at - 120000 WHERE id = '${incident}'" >/dev/null
+tick
+tick
+d1 "SELECT alert_class, state, (SELECT secondary_paged_at FROM incidents WHERE id = '${incident}') AS paged_at
+    FROM alert_outbox WHERE incident_id = '${incident}' AND destination = 'secondary_webhook'" >"$persist/pages.json"
+python3 - "$persist/pages.json" "$persist/hook.jsonl" "$incident" <<'PAGED'
+import hashlib, hmac, json, sys
+rows = json.load(open(sys.argv[1]))[0]["results"]
+assert len(rows) == 1, rows
+assert rows[0]["alert_class"] == "unacknowledged" and rows[0]["state"] == "relay_accepted", rows
+assert rows[0]["paged_at"], rows
+posts = [json.loads(line) for line in open(sys.argv[2])]
+assert len(posts) == 1, posts
+body = json.loads(posts[0]["body"])
+assert body["event"] == "unacknowledged" and body["severity"] == "critical", body
+assert body["incidentId"] == sys.argv[3] and body["monitor"]["id"] == "sfs-web", body
+signed = f'{posts[0]["timestamp"]}.{posts[0]["body"]}'.encode()
+expected = "sha256=" + hmac.new(b"runtime-webhook-secret-32chars-min", signed, hashlib.sha256).hexdigest()
+assert posts[0]["signature"] == expected, posts
+PAGED
+
+echo "the peer route repeats a check for the peer token only"
+checks_before=$(scalar "$web_checks")
+peer="$base/v1/probe"
+test "$(curl -sS -o /dev/null -w "%{http_code}" -X POST "$peer/sfs-web")" = "401"
+test "$(curl -sS -o /dev/null -w "%{http_code}" -X POST -H "$monitor_auth_header" "$peer/sfs-web")" = "401"
+peer_auth_header="authorization: Bearer runtime-peer-token-not-a-real-token-0001"
+test "$(curl -sS -o /dev/null -w "%{http_code}" -X POST -H "$peer_auth_header" "$peer/no-such-monitor")" = "404"
+# A heartbeat is judged from what this instance stored, so it is not repeated.
+test "$(curl -sS -o /dev/null -w "%{http_code}" -X POST -H "$peer_auth_header" "$peer/sfs-worker")" = "404"
+curl -fsS -X POST -H "$peer_auth_header" "$peer/sfs-web" -o "$persist/peer.json"
+python3 - "$persist/peer.json" <<'PEER'
+import json, sys
+answer = json.load(open(sys.argv[1]))
+assert sorted(answer) == ["checkedAt", "errorClass", "latencyMs", "monitorId", "status"], answer
+assert answer["monitorId"] == "sfs-web" and answer["status"] == "down", answer
+PEER
+# Answering a peer stores nothing.
+test "$(scalar "$web_checks")" = "$checks_before"
+rm "$persist/probe-status"
 
 echo "workerd suite passed"

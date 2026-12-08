@@ -6,7 +6,8 @@
 
 use watchdog_core::delivery::AuthoritativeCounters;
 use watchdog_core::domain::{
-    AlertDraft, CheckResult, DeliveryState, Destination, MonitorMemory, Notice,
+    AlertClass, AlertDraft, CheckResult, DeliveryState, Destination, MonitorMemory, Notice,
+    NoticeEvent,
 };
 use watchdog_core::status::VendorView;
 
@@ -27,6 +28,52 @@ pub struct CheckCommit<'a> {
     pub alerts: &'a [AlertDraft],
     /// Whether to add this check to the monitor's history and daily totals.
     pub record_history: bool,
+}
+
+/// The condition under which one alert of a check may be queued, as the
+/// values `sql::incident::ENQUEUE` binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnqueueGuard<'a> {
+    /// 0 for no condition, 1 for a reminder, 2 for a page of the secondary route.
+    pub kind: i64,
+    pub incident_id: &'a str,
+    pub decision_generation: i64,
+    /// The reminder count the incident must show once the reminder is counted.
+    pub reminder_count_after: i64,
+}
+
+impl<'a> CheckCommit<'a> {
+    /// A reminder or a page of the secondary route is queued only when the
+    /// incident update that goes with it took effect. Every other alert is
+    /// queued with the check.
+    pub fn enqueue_guard(&self, alert: &AlertDraft) -> EnqueueGuard<'a> {
+        let (event, kind) = match alert.alert_class {
+            AlertClass::Reminder => (NoticeEvent::Remind, 1),
+            AlertClass::Unacknowledged => (NoticeEvent::Unacknowledged, 2),
+            _ => return EnqueueGuard::NONE,
+        };
+        self.notices
+            .iter()
+            .find(|notice| {
+                notice.event == event
+                    && alert.incident_id.as_deref() == Some(notice.incident_id.as_str())
+            })
+            .map_or(EnqueueGuard::NONE, |notice| EnqueueGuard {
+                kind,
+                incident_id: &notice.incident_id,
+                decision_generation: notice.decision_generation,
+                reminder_count_after: notice.reminder_count + 1,
+            })
+    }
+}
+
+impl EnqueueGuard<'_> {
+    const NONE: Self = Self {
+        kind: 0,
+        incident_id: "",
+        decision_generation: 0,
+        reminder_count_after: 0,
+    };
 }
 
 /// Which incidents to list. `None` matches every status or every monitor.

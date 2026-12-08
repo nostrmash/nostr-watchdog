@@ -37,13 +37,17 @@ Canonical message and push states are defined in [delivery-states.md](delivery-s
 
 ## State
 
-SQLite (native) and D1 use migrations `0001` through `0013`. `0006` is left as it was. `0007` adds the push-record identity `(group, member, leaf, platform, server)` and does not treat a fingerprint as a primary key. `0008` through `0012` are additive and are described in [internal/hardening.md](internal/hardening.md). `0013` adds the check history and daily totals behind the uptime routes. The application database is plaintext, mode `0600` on Unix. It stores operational rows and Marmot metadata. MLS private keys stay in the helper's SQLCipher database. Push-token plaintext is not stored here.
+SQLite (native) and D1 use migrations `0001` through `0014`. `0006` is left as it was. `0007` adds the push-record identity `(group, member, leaf, platform, server)` and does not treat a fingerprint as a primary key. `0008` through `0012` are additive and are described in [internal/hardening.md](internal/hardening.md). `0013` adds the check history and daily totals behind the uptime routes. `0014` adds the maintenance windows and the two incident times behind the secondary route. The application database is plaintext, mode `0600` on Unix. It stores operational rows and Marmot metadata. MLS private keys stay in the helper's SQLCipher database. Push-token plaintext is not stored here.
 
 Claim tokens fence outbox updates. A stale claimant cannot finish or replace an envelope. Gift-wrap JSON is written only while `envelope_json` is null. Delivery is at least once. It is not exactly once. A lost response after a relay accepted an event can be retried and the relay may see a duplicate of the same event id.
 
 ## Scheduling
 
 The native process wakes about once a minute, runs due monitors with the configured concurrency, and attempts delivery even when the check lease is already held. The check lease grows with the number of probe waves and stays between 50 and 180 seconds. Vendor checks run when the last update attempt is missing or older than one hour. A separate native loop asks the helper to catch up on `MARMOT_SYNC_SECONDS` when an effective project route enables Marmot. A sync failure does not stop monitoring.
+
+## More than one location
+
+A check that fails can be repeated from other locations before the transition logic sees it. The check cycle asks a `ProbeLocations` implementation, and `watchdog-core` decides from the answers whether the failure stands. A location is asked by monitor id only. It looks the monitor up in its own catalog and probes the target its own configuration names, so the request cannot make it fetch anything else. On Cloudflare the locations are `ProbeLocation` Durable Objects created with location hints and reached through a binding. On native they are peer instances reached at `POST /v1/probe/<monitorId>` with a shared bearer token. A location stores nothing: the instance that asked records the result. [Configuration](configuration.md#more-than-one-location)
 
 ## Cloudflare
 

@@ -96,6 +96,7 @@ impl D1Store<'_> {
                     count: as_i64(&row["count"]),
                 })
                 .collect(),
+            in_maintenance: Vec::new(),
         })
     }
 }
