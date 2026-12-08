@@ -340,10 +340,6 @@ for name, view, title in (
 ):
     headers = (persist / f"{name}.headers").read_text().lower()
     assert " 200" in headers.splitlines()[0], headers
-root = (persist / "root.headers").read_text().lower()
-assert " 307" in root.splitlines()[0], root
-location = next(line for line in root.splitlines() if line.startswith("location:"))
-assert location.endswith("/dashboard"), root
     assert "content-type: text/html; charset=utf-8" in headers, headers
     assert "content-security-policy: default-src 'none'; script-src 'sha256-" in headers, headers
     assert "x-content-type-options: nosniff" in headers, headers
@@ -351,6 +347,10 @@ assert location.endswith("/dashboard"), root
     assert html.startswith("<!doctype html>"), html[:80]
     assert f'<body data-view="{view}">' in html and f"<title>{title}</title>" in html, name
     assert "runtime-operator-token" not in html and "runtime-status-token" not in html, name
+root = (persist / "root.headers").read_text().lower()
+assert " 307" in root.splitlines()[0], root
+location = next(line for line in root.splitlines() if line.startswith("location:"))
+assert location.endswith("/dashboard"), root
 overview = json.loads((persist / "overview.json").read_text())
 assert overview["operator"] is False and overview["recording"] is True, overview
 web = next(monitor for monitor in overview["monitors"] if monitor["id"] == "sfs-web")
