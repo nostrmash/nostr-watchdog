@@ -128,12 +128,12 @@ where
             }
             let probed = join_all(chunk.iter().map(|monitor| async move {
                 let before = store
-                    .load_memory(monitor.id)
+                    .load_memory(&monitor.id)
                     .await
                     .map_err(|_| "monitor_load_failed")?;
                 let heartbeat = if monitor.kind == watchdog_core::CheckKind::SignedHeartbeat {
                     store
-                        .read_heartbeat(monitor.id)
+                        .read_heartbeat(&monitor.id)
                         .await
                         .map_err(|_| "heartbeat_read_failed")?
                 } else {
@@ -224,8 +224,8 @@ async fn due_monitors<S: OperationalStore>(
         .collect();
     Ok(watchdog_core::catalog::enabled_monitors(get)
         .into_iter()
-        .filter(|monitor| !paused.contains(monitor.id))
-        .filter(|monitor| match last.get(monitor.id) {
+        .filter(|monitor| !paused.contains(monitor.id.as_ref()))
+        .filter(|monitor| match last.get(monitor.id.as_ref()) {
             None | Some(None) => true,
             Some(Some(at)) => now - at >= due_after_ms(monitor.interval_seconds),
         })
@@ -270,7 +270,7 @@ async fn apply_probe<S: OperationalStore>(
         secondary_page_seconds: if crate::webhook::secondary_wanted(
             settings,
             get,
-            monitor.project_id,
+            &monitor.project_id,
         ) {
             settings.secondary_page_seconds
         } else {
@@ -296,8 +296,8 @@ async fn apply_probe<S: OperationalStore>(
         .collect::<Vec<_>>();
     let outcome = store
         .commit_check(&CheckCommit {
-            monitor_id: monitor.id,
-            project_id: monitor.project_id,
+            monitor_id: &monitor.id,
+            project_id: &monitor.project_id,
             previous_generation: loaded.generation,
             memory: &next.memory,
             check,
@@ -319,7 +319,7 @@ fn incident_alerts(
     healthy_checks: i64,
     now: i64,
 ) -> Vec<AlertDraft> {
-    let Some(project) = project_by_id(monitor.project_id) else {
+    let Some(project) = project_by_id(&monitor.project_id) else {
         return Vec::new();
     };
     let runbook = settings
@@ -327,8 +327,8 @@ fn incident_alerts(
         .as_ref()
         .map(|base| format!("{base}{}", monitor.runbook_path));
     let text = format_incident_message(IncidentMessage {
-        project_name: project.display_name,
-        display_name: monitor.display_name,
+        project_name: &project.display_name,
+        display_name: &monitor.display_name,
         severity: notice.severity,
         kind: notice.kind,
         event: notice.event,
@@ -364,13 +364,13 @@ fn incident_alerts(
     if notice.event == NoticeEvent::Unacknowledged {
         return vec![secondary()];
     }
-    let route = route_for(settings, get, monitor.project_id, notice.severity);
+    let route = route_for(settings, get, &monitor.project_id, notice.severity);
     let mut drafts = Vec::new();
     // A route that was paged is told when the incident closes. A PagerDuty
     // incident opened there would otherwise stay open.
     if notice.event == NoticeEvent::Close
         && notice.secondary_paged
-        && crate::webhook::secondary_wanted(settings, get, monitor.project_id)
+        && crate::webhook::secondary_wanted(settings, get, &monitor.project_id)
     {
         drafts.push(secondary());
     }
@@ -395,9 +395,10 @@ fn incident_alerts(
     if route.telegram
         && settings.telegram_mode == TelegramMode::Dual
         && !settings.emergency_disable_telegram
-        && telegram_chat(&get("TELEGRAM_CHAT_IDS"), monitor.project_id).is_some()
+        && telegram_chat(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).is_some()
     {
-        let compact = format_telegram_incident(project.display_name, monitor.display_name, notice);
+        let compact =
+            format_telegram_incident(&project.display_name, &monitor.display_name, notice);
         drafts.push(draft(
             monitor,
             notice,
@@ -406,7 +407,7 @@ fn incident_alerts(
             &compact,
         ));
     }
-    if crate::webhook::webhook_wanted(settings, get, monitor.project_id, notice.severity) {
+    if crate::webhook::webhook_wanted(settings, get, &monitor.project_id, notice.severity) {
         drafts.push(draft(
             monitor,
             notice,

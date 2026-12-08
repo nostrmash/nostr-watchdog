@@ -766,9 +766,11 @@ fn fallback_draft(
         return None;
     }
     let class = row.alert_class;
-    let display = monitor_by_id(&row.monitor_id)
-        .map(|m| m.display_name)
-        .unwrap_or(&row.monitor_id);
+    let found = monitor_by_id(&row.monitor_id);
+    let display = found
+        .as_ref()
+        .map(|monitor| monitor.display_name.as_ref())
+        .unwrap_or(row.monitor_id.as_str());
     Some(AlertDraft {
         id: format!("alt_{}", Uuid::new_v4()),
         alert_class: class,
@@ -779,7 +781,7 @@ fn fallback_draft(
         destination: Destination::Telegram,
         severity,
         text: format_telegram_fallback(
-            project.display_name,
+            &project.display_name,
             display,
             class,
             severity,

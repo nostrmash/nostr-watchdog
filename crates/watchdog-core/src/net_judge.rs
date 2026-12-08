@@ -153,9 +153,9 @@ mod tests {
 
     fn spec(record_type: DnsRecordType, expected: &[&'static str]) -> DnsCheckSpec {
         DnsCheckSpec {
-            name_var: "NAME_FIXTURE",
+            name_var: "NAME_FIXTURE".into(),
             record_type,
-            expected: expected.to_vec(),
+            expected: expected.iter().copied().map(Into::into).collect(),
         }
     }
 

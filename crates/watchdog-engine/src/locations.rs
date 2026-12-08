@@ -70,7 +70,7 @@ pub(crate) async fn confirmed<L: ProbeLocations>(
     }
     let timeout = (remaining_ms - 500).min(settings.timeout_ms.max(1_000));
     let answers = locations
-        .confirm(monitor.id, Duration::from_millis(timeout as u64))
+        .confirm(&monitor.id, Duration::from_millis(timeout as u64))
         .await;
     weigh(&local, &answers, settings.probe_quorum)
 }
@@ -86,7 +86,7 @@ pub async fn probe_once<H: HttpClient>(
     now: i64,
 ) -> Option<CheckResult> {
     let monitor = monitor_by_id(monitor_id)?;
-    if monitor.kind == CheckKind::SignedHeartbeat || get(monitor.enable_var) != "true" {
+    if monitor.kind == CheckKind::SignedHeartbeat || get(&monitor.enable_var) != "true" {
         return None;
     }
     let timeout_ms = settings.timeout_ms.min(LOCATION_TIMEOUT_MS);

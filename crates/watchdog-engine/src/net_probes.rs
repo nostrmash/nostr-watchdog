@@ -239,7 +239,7 @@ mod tests {
 
     fn tcp(timeout_ms: Option<i64>) -> TcpCheckSpec {
         TcpCheckSpec {
-            address_var: "ADDRESS_FIXTURE",
+            address_var: "ADDRESS_FIXTURE".into(),
             timeout_ms,
         }
     }
@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(seen(&result), (MonitorStatus::Unknown, "unsupported"));
 
         let spec = TlsCheckSpec {
-            address_var: "ADDRESS_FIXTURE",
+            address_var: "ADDRESS_FIXTURE".into(),
             warn_days: 14,
         };
         let result = run_tls(&spec, "app.example", false, BUDGET, 0, &HttpOnly).await;
@@ -359,9 +359,9 @@ mod tests {
 
     fn dns(expected: &[&'static str]) -> DnsCheckSpec {
         DnsCheckSpec {
-            name_var: "NAME_FIXTURE",
+            name_var: "NAME_FIXTURE".into(),
             record_type: DnsRecordType::A,
-            expected: expected.to_vec(),
+            expected: expected.iter().copied().map(Into::into).collect(),
         }
     }
 
@@ -472,7 +472,7 @@ mod tests {
 
     fn tls(warn_days: i64) -> TlsCheckSpec {
         TlsCheckSpec {
-            address_var: "ADDRESS_FIXTURE",
+            address_var: "ADDRESS_FIXTURE".into(),
             warn_days,
         }
     }

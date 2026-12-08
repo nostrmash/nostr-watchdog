@@ -24,9 +24,9 @@ fn reader<'a>(vars: Vars<'a>) -> impl Fn(&str) -> String + 'a {
     }
 }
 
-fn project() -> &'static ProjectDefinition {
+fn project() -> ProjectDefinition {
     projects()
-        .iter()
+        .into_iter()
         .find(|project| project.id == "smartflowsocial")
         .expect("the bundled project")
 }
@@ -429,10 +429,11 @@ impl<'a> Sampler<'a> {
         let settings = load_settings(&get);
         let subjects = subjects(&settings, &get, "smartflowsocial", true);
         let issued = &mut self.issued;
+        let project = project();
         let assessment = assess(
             &settings,
             &get,
-            project(),
+            &project,
             &subjects,
             &Evidence {
                 observations,

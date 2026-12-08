@@ -237,7 +237,7 @@ pub(crate) async fn overview<S: OperationalStore>(
     let monitors: Vec<Value> = monitors()
         .iter()
         .map(|monitor| {
-            let enabled = get(monitor.enable_var) == "true";
+            let enabled = get(&monitor.enable_var) == "true";
             let gauge = gauges.iter().find(|gauge| gauge.monitor_id == monitor.id);
             let status = if !enabled {
                 "disabled"
@@ -256,9 +256,9 @@ pub(crate) async fn overview<S: OperationalStore>(
                 "enabled": enabled,
                 "public": monitor.public,
                 "status": status,
-                "maintenance": active(monitor.id).map(|window| window_json(window, now)),
+                "maintenance": active(&monitor.id).map(|window| window_json(window, now)),
                 "stale": enabled
-                    && active(monitor.id).is_none()
+                    && active(&monitor.id).is_none()
                     && stale(settings, monitor, gauge, now),
                 "lastCheckAt": gauge.and_then(|gauge| gauge.last_check_at),
                 "lastSuccessAt": gauge.and_then(|gauge| gauge.last_success_at),
@@ -267,8 +267,8 @@ pub(crate) async fn overview<S: OperationalStore>(
                 "errorClass": gauge.and_then(|gauge| gauge.last_error_class.as_deref()),
             });
             if let Some(daily) = &daily {
-                value["uptime"] = daily.windows(monitor.id);
-                value["dailyUptime"] = json!(daily.uptime_by_day(monitor.id));
+                value["uptime"] = daily.windows(&monitor.id);
+                value["dailyUptime"] = json!(daily.uptime_by_day(&monitor.id));
             }
             value
         })
@@ -340,7 +340,7 @@ pub(crate) async fn public_status<S: OperationalStore>(
     }
     let published: Vec<MonitorDefinition> = monitors()
         .into_iter()
-        .filter(|monitor| monitor.public && get(monitor.enable_var) == "true")
+        .filter(|monitor| monitor.public && get(&monitor.enable_var) == "true")
         .collect();
     let first_day = day_of(now) - (DAILY_DAYS - 1) * DAY_MS;
     let (gauges, daily, paused) = if published.is_empty() {
@@ -382,8 +382,8 @@ pub(crate) async fn public_status<S: OperationalStore>(
                 json!({
                     "name": monitor.display_name,
                     "status": state,
-                    "uptime": daily.windows(monitor.id),
-                    "dailyUptime": daily.uptime_by_day(monitor.id),
+                    "uptime": daily.windows(&monitor.id),
+                    "dailyUptime": daily.uptime_by_day(&monitor.id),
                 })
             })
             .collect();

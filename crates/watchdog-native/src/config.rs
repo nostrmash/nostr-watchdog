@@ -32,6 +32,28 @@ pub fn merge_vars(
     Ok(vars)
 }
 
+/// Re-reads `WATCHDOG_CATALOG_FILE` and installs it when the text validates.
+/// An unchanged file and the bundled catalog report `false`. A file that
+/// cannot be read, or a catalog that does not validate, leaves the running
+/// catalog in place. `WATCHDOG_CATALOG` is the process environment, so it
+/// cannot change here.
+pub fn reload_catalog(vars: &HashMap<String, String>) -> Result<bool, String> {
+    if vars.contains_key("WATCHDOG_CATALOG") {
+        return Err(
+            "WATCHDOG_CATALOG is fixed for this process; use WATCHDOG_CATALOG_FILE to reload"
+                .into(),
+        );
+    }
+    let Some(path) = vars.get("WATCHDOG_CATALOG_FILE") else {
+        return Ok(false);
+    };
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("cannot read catalog: {error}"))?;
+    let before = watchdog_core::catalog::active_source();
+    watchdog_core::catalog::reload(Some(&text), watchdog_core::catalog::Runtime::Native)?;
+    Ok(watchdog_core::catalog::active_source().as_deref() != before.as_deref())
+}
+
 /// The catalog JSON the configuration names: inline, from a file, or none
 /// for the bundled catalog.
 pub fn catalog_source(vars: &HashMap<String, String>) -> Result<Option<String>, String> {

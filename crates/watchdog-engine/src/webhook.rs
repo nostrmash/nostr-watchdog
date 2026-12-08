@@ -75,9 +75,11 @@ pub(crate) fn request_for(
             project_id: &row.project_id,
             project_name: project
                 .as_ref()
-                .map_or(row.project_id.as_str(), |project| project.display_name),
+                .map_or(row.project_id.as_str(), |project| &project.display_name),
             monitor_id: &row.monitor_id,
-            monitor_name: monitor.as_ref().map(|monitor| monitor.display_name),
+            monitor_name: monitor
+                .as_ref()
+                .map(|monitor| monitor.display_name.as_ref()),
             incident_id: row.incident_id.as_deref(),
             dedupe_key: &row.dedupe_key,
             text: &row.payload_text,

@@ -1760,7 +1760,7 @@ async fn executable_exchange() {
         operator,
         &log,
     );
-    wait_http(&format!("http://{listen}/healthz"));
+    wait_http(&format!("http://{listen}/healthz"), &log);
     verify_operator_onboarding(&listen, operator, &db, &group);
 
     let alert = wait_monitor_alert(&db, false).await;
@@ -1868,7 +1868,7 @@ async fn executable_exchange() {
         operator,
         &log,
     );
-    wait_http(&format!("http://{listen}/healthz"));
+    wait_http(&format!("http://{listen}/healthz"), &log);
     wait_outbox_settled(&db, &alert).await;
     let mut reconciled = false;
     for _ in 0..40 {
@@ -2185,7 +2185,7 @@ async fn image_exchange() {
         )
     };
     let mut watchdog = start(container.as_ref());
-    wait_http(&format!("http://{listen}/healthz"));
+    wait_http(&format!("http://{listen}/healthz"), &log);
     verify_operator_onboarding(&listen, operator, &db, group);
 
     let alert = wait_monitor_alert(&db, false).await;
@@ -2224,7 +2224,7 @@ async fn image_exchange() {
     helper = start_fixture_helper(container.as_ref(), &helper_bin, &root, &socket, &relay.url);
     wait_health(&root.join("health.sock"));
     watchdog = start(container.as_ref());
-    wait_http(&format!("http://{listen}/healthz"));
+    wait_http(&format!("http://{listen}/healthz"), &log);
     wait_image_message_receipt(&db, &alert).await;
     assert_eq!(read(&alert, "message_event_id"), first_id);
     assert_eq!(journal_ids(&root, &alert), [first_id]);
@@ -2657,12 +2657,13 @@ fn start_watchdog(
         ("BOOTSTRAP_RELAYS", relay),
         ("SFS_BOT_NSEC", sender_nsec),
         ("ADMIN_NPUB", recipient),
+        ("RUST_LOG", "info"),
     ];
     let mut command = if let Some(container) = container {
         let mut command = Command::new("docker");
         command.arg("exec");
-        for (name, _) in vars {
-            command.args(["--env", name]);
+        for (name, value) in vars {
+            command.args(["--env", &format!("{name}={value}")]);
         }
         command
             .args(["--env", "HOME=/tmp", &container.name])
@@ -2710,8 +2711,8 @@ fn wait_health(path: &Path) {
     panic!("helper health did not answer");
 }
 
-fn wait_http(url: &str) {
-    for _ in 0..50 {
+fn wait_http(url: &str, log: &Path) {
+    for _ in 0..100 {
         let status = Command::new("curl")
             .args(["-fsS", "--max-time", "1", url])
             .stdout(Stdio::null())
@@ -2722,7 +2723,10 @@ fn wait_http(url: &str) {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    panic!("watchdog did not listen");
+    let recorded = std::fs::read_to_string(log).unwrap_or_else(|error| format!("log unavailable: {error}"));
+    let tail: String = recorded.chars().rev().take(4000).collect();
+    let tail: String = tail.chars().rev().collect();
+    panic!("watchdog did not listen at {url}\n{tail}");
 }
 
 fn helper_ipc(socket: &Path, request: Value) -> Value {

@@ -110,7 +110,7 @@ pub struct DestinationFlags {
     pub telegram_configured: bool,
     pub marmot_configured: bool,
     pub webhook_configured: bool,
-    pub missing_critical_routes: Vec<&'static str>,
+    pub missing_critical_routes: Vec<String>,
 }
 
 pub struct DerivedStatus {
@@ -131,7 +131,7 @@ pub fn derive_operational_status(
     destinations: DestinationFlags,
 ) -> DerivedStatus {
     let enabled_ids: std::collections::HashSet<&str> =
-        enabled.iter().map(|monitor| monitor.id).collect();
+        enabled.iter().map(|monitor| monitor.id.as_ref()).collect();
     let mut counts = std::collections::BTreeMap::from([
         ("healthy", 0_i64),
         ("degraded", 0),
@@ -180,7 +180,10 @@ pub fn derive_operational_status(
     }
     let checks = run_of(snapshot, "checks");
     let updates = run_of(snapshot, "updates");
-    let enabled_projects = enabled.iter().map(|monitor| monitor.project_id).collect();
+    let enabled_projects = enabled
+        .iter()
+        .map(|monitor| monitor.project_id.as_ref())
+        .collect();
     let (delivery_counts, inactive_dead, oldest_pending_at) =
         delivery_counts(snapshot, &enabled_ids, &enabled_projects);
     let critical_pending_age = oldest_pending_at.map(|at| now.saturating_sub(at).max(0));
@@ -329,7 +332,10 @@ pub fn derive_operational_status(
             "projectsWithoutCriticalRoute": destinations.missing_critical_routes,
             "recentErrors": errors,
         },
-        "projects": projects().iter().map(|project| project.id).collect::<Vec<_>>(),
+        "projects": projects()
+            .into_iter()
+            .map(|project| project.id)
+            .collect::<Vec<_>>(),
     });
     DerivedStatus {
         status,

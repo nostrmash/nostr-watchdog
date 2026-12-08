@@ -140,12 +140,12 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
         | watchdog_core::CheckKind::Dns
         | watchdog_core::CheckKind::TlsExpiry => match &monitor.net {
             Some(NetCheckSpec::Tcp(spec)) => {
-                run_tcp(spec, &get(spec.address_var), private_network, budget, http).await
+                run_tcp(spec, &get(&spec.address_var), private_network, budget, http).await
             }
             Some(NetCheckSpec::Dns(spec)) => {
                 run_dns(
                     spec,
-                    &get(spec.name_var),
+                    &get(&spec.name_var),
                     dns_resolver,
                     private_network,
                     timeout_ms,
@@ -156,7 +156,7 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
             Some(NetCheckSpec::TlsExpiry(spec)) => {
                 run_tls(
                     spec,
-                    &get(spec.address_var),
+                    &get(&spec.address_var),
                     private_network,
                     budget,
                     now,
@@ -170,14 +170,14 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
             let Some(spec) = &monitor.http else {
                 return unknown_result("This monitor kind is not implemented.", "schema", None);
             };
-            if let Some(secret) = spec.bearer_secret {
+            if let Some(secret) = spec.bearer_secret.as_deref() {
                 if get(secret).is_empty() {
                     return misconfigured("The health probe token is not configured.", None);
                 }
             }
             run_http(
                 spec,
-                &get(spec.url_var),
+                &get(&spec.url_var),
                 private_network,
                 budget,
                 &get,
@@ -257,7 +257,7 @@ async fn run_http<H: HttpClient>(
             None,
         );
     }
-    let bearer = spec.bearer_secret.map(get).unwrap_or_default();
+    let bearer = spec.bearer_secret.as_deref().map(get).unwrap_or_default();
     if spec.timeout_ms.is_none() && spec.liveness.is_none() {
         return fetch_checked(
             spec,
@@ -277,14 +277,14 @@ async fn run_http<H: HttpClient>(
 }
 
 /// The name summaries use for the service a check watches.
-struct Subject(Option<&'static str>);
+struct Subject<'a>(Option<&'a str>);
 
-impl Subject {
-    fn leading(&self) -> &'static str {
+impl Subject<'_> {
+    fn leading(&self) -> &str {
         self.0.unwrap_or("The service")
     }
 
-    fn inline(&self) -> &'static str {
+    fn inline(&self) -> &str {
         self.0.unwrap_or("the service")
     }
 }
@@ -307,7 +307,7 @@ async fn run_budgeted<H: HttpClient>(
     bearer: &str,
     http: &H,
 ) -> CheckResult {
-    let subject = Subject(spec.service);
+    let subject = Subject(spec.service.as_deref());
     let full_timeout_ms = spec.timeout_ms.unwrap_or(budget.default_timeout_ms);
     let liveness_reserve_ms = spec.liveness.as_ref().map_or(0, |item| item.timeout_ms);
     let available_ms = budget.cycle_remaining_ms;
@@ -365,7 +365,7 @@ async fn run_budgeted<H: HttpClient>(
     let liveness_timeout_ms = (started + available_ms - system_unix_ms()).min(liveness.timeout_ms);
     if liveness_timeout_ms > 0 {
         let mut liveness_url = target;
-        liveness_url.set_path(liveness.path);
+        liveness_url.set_path(&liveness.path);
         liveness_url.set_query(None);
         liveness_url.set_fragment(None);
         let alive = http
@@ -520,7 +520,7 @@ async fn fetch_checked<H: HttpClient>(
         &HttpObservation {
             status: response.status,
             body,
-            text: spec.body_contains.map(|_| text.to_string()),
+            text: spec.body_contains.as_ref().map(|_| text.to_string()),
             too_large: false,
             not_json,
             latency_ms: latency,
@@ -542,9 +542,9 @@ fn dependencies_unavailable(
             let listed = body["failedChecks"].as_array().is_some_and(|items| {
                 items
                     .iter()
-                    .any(|item| item.as_str() == Some(dependency.name))
+                    .any(|item| item.as_str() == Some(dependency.name.as_ref()))
             });
-            let reported = &checks[dependency.name];
+            let reported = &checks[dependency.name.as_ref()];
             if !listed
                 && reported.as_bool() != Some(false)
                 && reported.as_str() != Some("unavailable")
@@ -556,12 +556,14 @@ fn dependencies_unavailable(
                 dependency
                     .errors
                     .iter()
-                    .find(|(code, _)| Some(*code) == error)
-                    .map_or(dependency.label, |(_, label)| *label),
+                    .find(|(code, _)| error == Some(code.as_ref()))
+                    .map_or(dependency.label.as_ref(), |(_, label)| label.as_ref()),
             );
         }
     }
-    let subject = Subject(spec.service).leading();
+    let subject_name = spec.service.as_deref();
+    let subject_holder = Subject(subject_name);
+    let subject = subject_holder.leading();
     let summary = if failures.is_empty() {
         format!("{subject} readiness returned HTTP 503.")
     } else {
@@ -1214,8 +1216,8 @@ mod tests {
     async fn any_check_can_ask_for_a_liveness_fallback() {
         let mut spec = plain_spec();
         spec.liveness = Some(watchdog_core::LivenessFallback {
-            path: "/livez",
-            expected_body: "alive",
+            path: "/livez".into(),
+            expected_body: "alive".into(),
             timeout_ms: 500,
         });
         let (result, requests) = probe_spec(
@@ -1238,7 +1240,7 @@ mod tests {
     async fn a_check_can_set_its_own_timeout_without_a_liveness_fallback() {
         let mut spec = plain_spec();
         spec.timeout_ms = Some(8_000);
-        spec.service = Some("Orders");
+        spec.service = Some("Orders".into());
         let (result, requests) =
             probe_spec(spec.clone(), [Err("probe_timeout".into())], 20_000).await;
         assert_eq!(result.status, MonitorStatus::Down);
@@ -1261,9 +1263,9 @@ mod tests {
     async fn a_503_names_only_the_dependencies_the_catalog_lists() {
         let mut spec = plain_spec();
         spec.dependencies = vec![watchdog_core::DependencyCheck {
-            name: "queue",
-            label: "job queue unavailable",
-            errors: vec![("timeout", "job queue timed out")],
+            name: "queue".into(),
+            label: "job queue unavailable".into(),
+            errors: vec![("timeout".into(), "job queue timed out".into())],
         }];
         let (result, requests) = probe_spec(
             spec.clone(),

@@ -177,11 +177,12 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             now_ms(),
         )
         .await;
+        let projects = watchdog_core::catalog::projects();
         let observations = futures_util::future::join_all(
-            watchdog_core::catalog::projects()
+            projects
                 .iter()
-                .filter(|project| marmot_enabled_for(&settings, &get, project.id))
-                .map(|project| notifier.marmot_evidence(project.id)),
+                .filter(|project| marmot_enabled_for(&settings, &get, &project.id))
+                .map(|project| notifier.marmot_evidence(&project.id)),
         )
         .await;
         if !observations.is_empty() {
@@ -348,7 +349,7 @@ fn read_config(env: &Env) -> Result<HashMap<String, String>> {
             keys.insert(m.enable_var.into());
             if let Some(h) = m.http {
                 keys.insert(h.url_var.into());
-                keys.extend(h.bearer_secret.map(str::to_string));
+                keys.extend(h.bearer_secret.as_deref().map(str::to_string));
             }
             match m.net {
                 Some(watchdog_core::NetCheckSpec::Tcp(tcp)) => keys.insert(tcp.address_var.into()),

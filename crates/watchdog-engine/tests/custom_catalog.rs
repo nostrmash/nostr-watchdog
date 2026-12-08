@@ -153,4 +153,27 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
         store.transport_evidence().unwrap()["projects"][0]["projectId"],
         "orders"
     );
+
+    let running = catalog::active_source().expect("the example catalog is installed");
+    let broken = running.replacen("\"version\": 1", "\"version\": 9", 1);
+    let rejected = catalog::reload(Some(&broken), Runtime::Native).unwrap_err();
+    assert!(!rejected.is_empty(), "{rejected}");
+    assert!(catalog::monitors()
+        .iter()
+        .any(|monitor| monitor.id == "orders-api"));
+    catalog::reload(
+        Some(&running.replacen("Orders API readiness", "Orders Edge readiness", 1)),
+        Runtime::Native,
+    )
+    .unwrap();
+    assert!(catalog::monitors()
+        .iter()
+        .any(|monitor| monitor.display_name == "Orders Edge readiness"));
+    catalog::reload(Some(&running), Runtime::Native).unwrap();
+    assert!(catalog::monitors()
+        .iter()
+        .any(|monitor| monitor.display_name == "Orders API readiness"));
+    catalog::reload(None, Runtime::Native).unwrap();
+    assert!(catalog::active_source().is_none());
+    assert!(catalog::project_by_id("smartflowsocial").is_some());
 }
