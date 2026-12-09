@@ -133,6 +133,13 @@ WHERE id = ?2 AND state = 'failed'";
     /// The most recent failed rows.
     LIST_FAILED = "SELECT id, monitor_id, destination, last_error FROM alert_outbox WHERE state = 'failed' ORDER BY updated_at DESC LIMIT 50";
 
+    /// The newest row for one destination. The error text is classified by the
+    /// caller and is not returned to an operator export.
+    LATEST_DESTINATION = "SELECT state, last_error FROM alert_outbox WHERE destination = ?1 ORDER BY updated_at DESC LIMIT 1";
+
+    /// Failed rows without alert text, envelopes, tokens, or keys.
+    EXPORT_FAILED = "SELECT destination, state, message_state, attempt_count, message_attempts, push_attempts, updated_at, last_error FROM alert_outbox WHERE state = 'failed' ORDER BY updated_at DESC LIMIT 200";
+
     /// Removes delivered rows older than the cutoff.
     PRUNE_ACCEPTED = "DELETE FROM alert_outbox WHERE state = 'relay_accepted' AND updated_at < ?1";
 

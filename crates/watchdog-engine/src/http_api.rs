@@ -47,6 +47,9 @@ pub enum ApiRequest {
     FailedOutbox {
         authorization: Option<String>,
     },
+    ExportDeadLetters {
+        authorization: Option<String>,
+    },
     RetryOutbox {
         authorization: Option<String>,
         id: String,
@@ -241,6 +244,9 @@ where
         } => marmot_diagnostic(store, get, authorization.as_deref(), &project, now).await,
         ApiRequest::FailedOutbox { authorization } => {
             failed(store, get, authorization.as_deref()).await
+        }
+        ApiRequest::ExportDeadLetters { authorization } => {
+            export_dead_letters(store, get, authorization.as_deref()).await
         }
         ApiRequest::RetryOutbox { authorization, id } => {
             retry(store, get, authorization.as_deref(), &id, now).await
@@ -705,6 +711,12 @@ async fn ready<S: OperationalStore>(
     let Ok((pending, recent)) = store.count_delivery_pressure(now).await else {
         return json_response(503, json!({"ready": false, "error": "outbox_unavailable"}));
     };
+    let last_send = match store.latest_outbox_state("telegram").await {
+        Ok(Some((state, error))) => {
+            watchdog_core::readiness::telegram_send(Some(&state), error.as_deref())
+        }
+        _ => watchdog_core::readiness::TelegramSend::None,
+    };
     let projects = watchdog_core::catalog::projects();
     let mut marmot_projects = projects
         .iter()
@@ -726,6 +738,22 @@ async fn ready<S: OperationalStore>(
         &watchdog_core::catalog::enabled_monitors(get),
         marmot_supported,
     );
+    let route_requested = watchdog_core::catalog::projects().iter().any(|project| {
+        let key = format!(
+            "NOTIFY_{}_TELEGRAM",
+            project.id.to_ascii_uppercase().replace('-', "_")
+        );
+        !get(&key).trim().is_empty()
+    });
+    let (telegram_state, telegram_blocks) =
+        watchdog_core::readiness::assess_telegram(watchdog_core::readiness::TelegramFacts {
+            token_present: !get("TELEGRAM_BOT_TOKEN").is_empty(),
+            chat_map: watchdog_core::readiness::classify_chat_map(&get("TELEGRAM_CHAT_IDS")),
+            route_requested,
+            emergency_disable: settings.emergency_disable_telegram,
+            last_send,
+        });
+    let telegram = (telegram_state, telegram_blocks);
     let input = watchdog_core::readiness::ReadinessInput {
         database_ok: last_success.is_ok(),
         schema_ok: last_success.is_ok(),
@@ -735,8 +763,8 @@ async fn ready<S: OperationalStore>(
         scheduler_stale_after_ms: settings.scheduler_stale_seconds * 1_000,
         nip17_enabled: settings.alerts_enabled && destinations.nip17_required,
         nip17_ready: destinations.nostr_ready,
-        telegram_enabled: !get("TELEGRAM_BOT_TOKEN").is_empty(),
-        telegram_ready: !settings.emergency_disable_telegram,
+        telegram_state: telegram.0,
+        telegram_blocks: telegram.1,
         marmot_enabled: marmot_requested,
         marmot_state,
         push_tokens: if marmot_requested {
@@ -911,6 +939,41 @@ impl MarmotControl for UnconnectedMarmot {
             available: false,
             dependency: "marmot transport is not connected on this build",
         }
+    }
+}
+
+async fn export_dead_letters<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    authorization: Option<&str>,
+) -> ApiResponse {
+    if let Some(response) = authorize(get, authorization, false) {
+        return response;
+    }
+    match store.export_dead_letters().await {
+        Ok(rows) => {
+            let rows = rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "destination": row.destination,
+                        "messageState": row.message_state,
+                        "attemptCount": row.attempt_count,
+                        "messageAttempts": row.message_attempts,
+                        "pushAttempts": row.push_attempts,
+                        "updatedAt": row.updated_at,
+                        "errorCode": watchdog_core::marmot_failure::dead_letter_code(
+                            row.last_error.as_deref()
+                        ),
+                    })
+                })
+                .collect::<Vec<_>>();
+            json_response(
+                200,
+                watchdog_core::marmot_failure::dead_letter_document(&rows),
+            )
+        }
+        Err(_) => json_response(503, json!({"error":"outbox_unavailable"})),
     }
 }
 

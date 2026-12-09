@@ -200,8 +200,8 @@ async fn a_failure_is_weighed_against_what_the_peers_find() {
     assert_eq!(
         cycle(&down, &format!("{healthy_a},{healthy_b}")).await,
         (
-            "healthy".to_string(),
-            Some("location_disagreement".to_string())
+            "degraded".to_string(),
+            Some("location_regional".to_string())
         )
     );
 
@@ -210,12 +210,14 @@ async fn a_failure_is_weighed_against_what_the_peers_find() {
     assert_eq!(status, "down");
     assert_ne!(error_class.as_deref(), Some("location_disagreement"));
 
-    // A peer that is not there counts toward the failure.
+    // A peer that is not there is not a confirmed failure.
     let gone = {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         format!("http://{}", listener.local_addr().unwrap())
     };
-    assert_eq!(cycle(&down, &format!("{healthy_a},{gone}")).await.0, "down");
+    let (status, error_class) = cycle(&down, &format!("{healthy_a},{gone}")).await;
+    assert_eq!(status, "degraded");
+    assert_eq!(error_class.as_deref(), Some("location_regional"));
 
     // A check that passes here asks nobody: the peers named do not exist.
     assert_eq!(

@@ -80,16 +80,17 @@ The hints are `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr` and `me
 
 **Native.** Each other location is another native instance or a Worker, named in `PROBE_PEERS` as a comma-separated list of base URLs, for example `https://watch-eu.example.com,https://watch-us.example.com`. Up to four are used. A peer URL must be `https` on the default port and may not be a private address unless `PRIVATE_NETWORK_PROFILE=true`. Set the same `PROBE_PEER_TOKEN`, of at least 32 characters, on this instance and on every peer. Without it no peer is asked. Each peer needs the same catalog, with the monitor enabled and its URL setting present: a peer is asked by monitor id and checks the target its own configuration names.
 
-**What counts.** Only a `down` result is repeated. The other locations are asked at the same time, and the failure counts when at least `PROBE_QUORUM` locations, this one included, did not see the service pass:
+**What counts.** Only a `down` result is repeated. Quorum is a count of confirmed failures, including this location. A missing or inconclusive observer is not a failure and is not a pass. The denominator does not shrink when an observer is missing. `PROBE_QUORUM` empty or `0` is a majority of the configured locations: 2 of 2, 2 of 3, 3 of 4, 3 of 5. `PROBE_QUORUM = "1"` lets this location decide alone.
 
-- `PROBE_QUORUM` empty or `0` is a majority: 2 of 2, 2 of 3, 3 of 4, 3 of 5.
-- `PROBE_QUORUM = "1"` lets this location decide alone, which turns the feature off.
-- A location that does not answer in time, or cannot tell, counts toward the failure. Losing the other locations therefore never hides an outage. It only removes the protection against a local fault.
-- When too few locations fail, the check is recorded as `healthy` with the error class `location_disagreement`, and no latency. A run of these in a monitor's history means this location has a path problem to that service.
-- A confirmed failure says in its summary how many other locations failed, passed and gave no answer.
-- `signed_heartbeat` monitors are not repeated, because a heartbeat is judged from what this instance received.
+For three locations and a quorum of two:
 
-An open incident follows the same rule, so it closes when only this location still fails.
+- Three failures, or two failures and one pass, or two failures and one unknown answer: a confirmed outage. One pass does not veto the two failures.
+- One failure and at least one pass: regional degradation. It is stored as `degraded` with error class `location_regional`. It does not open an outage, and it closes a confirmed outage that no longer meets the quorum.
+- One failure and no other conclusive answer: unconfirmed. It stays unconfirmed for two further cycles, then pages as `down` with error class `location_unconfirmed`. That page says the other locations did not confirm it. It is not described as a geographic confirmation.
+
+A confirmed outage closes when this location passes, or when a later cycle no longer meets the quorum. `signed_heartbeat` monitors are not repeated, because a heartbeat is judged from what this instance received. Leave `PROBE_LOCATIONS` unset until you intend to ask other locations. The hints do not guarantee distinct regions.
+
+**External dead-man check.** `DEADMAN_URL` is an `https` URL of a checker that is not this Worker, this D1 database, or this account. After a check cycle acquires the lease, finishes without a store error, and records `last_success_at`, Watchdog sends one GET and does not read a body back into an incident. A cycle that loses the lease, stops on a deadline, or fails before that record does not refresh the URL. An empty monitor set still counts when that run recorded success. The checker pages on silence, through a channel that does not depend on this deployment. Leave the variable unset until that account exists.
 
 **Cost.** A failing check waits for the other locations for up to one more check timeout, inside the same check cycle. On Cloudflare each repeat is one Durable Object request for each hint. Passing checks cost nothing extra. When many monitors fail at once near the end of the cycle budget, the later ones are not repeated and their failures count as they are.
 

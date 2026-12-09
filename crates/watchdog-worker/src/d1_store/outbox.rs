@@ -7,7 +7,8 @@ use serde_json::Value;
 use watchdog_core::domain::{AlertDraft, DeliveryState, Destination};
 use watchdog_store::sql;
 use watchdog_store::{
-    Completion, DeliveryFinish, FailedAlert, OutboxClaim, OutboxRow, StoreError, TransportReport,
+    Completion, DeadLetterExport, DeliveryFinish, FailedAlert, OutboxClaim, OutboxRow, StoreError,
+    TransportReport,
 };
 
 use super::{
@@ -265,6 +266,39 @@ impl D1Store<'_> {
         self.run(sql::outbox::REQUEUE_DEAD_LETTER, &[number(now), text(id)])
             .await?;
         Ok(mode)
+    }
+
+    pub(crate) async fn latest_outbox_state(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        let Some(row) = self
+            .first(sql::outbox::LATEST_DESTINATION, &[text(destination)])
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            as_text(&row["state"]),
+            row["last_error"].as_str().map(str::to_string),
+        )))
+    }
+
+    pub(crate) async fn export_dead_letters(&self) -> Result<Vec<DeadLetterExport>, StoreError> {
+        let rows = self.all(sql::outbox::EXPORT_FAILED, &[]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| DeadLetterExport {
+                destination: as_text(&row["destination"]),
+                state: as_text(&row["state"]),
+                message_state: row["message_state"].as_str().map(str::to_string),
+                attempt_count: as_i64(&row["attempt_count"]),
+                message_attempts: as_i64(&row["message_attempts"]),
+                push_attempts: as_i64(&row["push_attempts"]),
+                updated_at: as_i64(&row["updated_at"]),
+                last_error: row["last_error"].as_str().map(str::to_string),
+            })
+            .collect())
     }
 
     pub(crate) async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {

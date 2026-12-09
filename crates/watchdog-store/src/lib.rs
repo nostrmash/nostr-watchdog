@@ -14,8 +14,8 @@ mod sqlite;
 
 pub use contract::OperationalStore;
 pub use model::{
-    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
-    HeartbeatStored, HeartbeatWrite, IncidentRecord, LabelledCount, LoadedMemory,
+    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, DeadLetterExport,
+    FailedAlert, HeartbeatStored, HeartbeatWrite, IncidentRecord, LabelledCount, LoadedMemory,
     MaintenanceWindow, MarmotDiagnostics, MarmotProjectRow, MetricsSnapshot, MonitorGauge,
     OnboardReceipt, OutboxLabels, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
     INVALID_ROW_ERROR,

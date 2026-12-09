@@ -11,8 +11,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use watchdog_core::domain::Destination;
 
 use crate::model::{
-    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
-    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
+    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, DeadLetterExport,
+    FailedAlert, HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
     MarmotProjectRow, MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode,
     StoreError, UpstreamRow, VersionRow,
 };
@@ -96,23 +96,26 @@ impl SqliteStore {
     fn migrate(&self) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
         conn.execute_batch(sql::migration::CREATE_LEDGER)?;
-        for (id, sql) in crate::schema::MIGRATIONS {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let exists: bool = tx
-                .query_row(
-                    "SELECT 1 FROM schema_migrations WHERE id = ?1",
-                    params![id],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
-            if !exists {
-                tx.execute_batch(sql)?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (id, applied_at) VALUES (?1, ?2)",
-                    params![id, 0],
-                )?;
+        // Only required migrations. Ids in FORWARD_COMPATIBLE are known and
+        // are not in MIGRATIONS, so startup does not apply them.
+        let mut applied = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id FROM schema_migrations")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                applied.push(row?);
             }
+        }
+        for (id, sql) in crate::schema::MIGRATIONS {
+            if !crate::schema::apply_on_open(crate::schema::MigrationRole::Required, id, &applied) {
+                continue;
+            }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (id, applied_at) VALUES (?1, ?2)",
+                params![id, 0],
+            )?;
             tx.commit()?;
         }
         validate_open_schema(&conn)?;
@@ -278,6 +281,15 @@ impl OperationalStore for SqliteStore {
     }
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
         SqliteStore::list_failed(self)
+    }
+    async fn latest_outbox_state(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        SqliteStore::latest_outbox_state(self, destination)
+    }
+    async fn export_dead_letters(&self) -> Result<Vec<DeadLetterExport>, StoreError> {
+        SqliteStore::export_dead_letters(self)
     }
     async fn save_relay_cache(
         &self,

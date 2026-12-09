@@ -124,18 +124,28 @@ This section covers the repository's existing production deployment. Fresh insta
 
 | Component             | Production configuration                                                                               |
 | --------------------- | ------------------------------------------------------------------------------------------------------ |
-| Worker                | `nostr-watchdog` at `https://nostr-watchdog.birwix.workers.dev`, managed by `wrangler.production.toml` |
+| Worker                | `watchdog` at `https://watchdog.nostrmash.com`, managed by `wrangler.production.toml`                  |
 | Operational storage   | The existing `nostr-watchdog` D1 database through `DB`                                                 |
 | Scheduled jobs        | Checks and dispatch each minute, vendor updates each hour                                              |
 | Cryptographic storage | The existing SQLite-backed `MarmotSender` Durable Object namespace through `MARMOT_SENDER`             |
 
-The production entry point forwards HTTP and cron events to the monitoring module and exports the internal `MarmotSender` Durable Object. The Worker uses a CPU budget of 30 seconds. Preserve the production monitor and recipient variables already attached to `nostr-watchdog`. Set project routing flags on that Worker so they survive subsequent deployments. `MARMOT_BOOTSTRAP_RELAYS` configures initial Marmot key-package discovery independently of the NIP-17 `BOOTSTRAP_RELAYS`.
+The production entry point forwards HTTP and cron events to the monitoring module and exports the internal `MarmotSender` Durable Object. The Worker uses a CPU budget of 30 seconds. Preserve the production monitor and recipient variables already attached to `watchdog`. Set project routing flags on that Worker so they survive subsequent deployments. `MARMOT_BOOTSTRAP_RELAYS` configures initial Marmot key-package discovery independently of the NIP-17 `BOOTSTRAP_RELAYS`.
 
 ### Build and deploy
 
-Cloudflare Workers Builds watches `main`. Use `sh scripts/build-production-workers.sh --install-toolchain` as the build command and `npm run deploy:production` as the deploy command. Wrangler packages the two compiled modules into one Worker and records the Git commit on the Worker version. Leave branch previews disabled. GitHub Actions runs qualification on the integration branch and `main`.
+Production uploads go through `.github/workflows/deploy-production.yml`. The workflow runs after CI and the secret scan have succeeded for one commit on `main`. It checks out that commit, not whatever `main` points at when a later step starts. Deploys queue on the `watchdog-production` concurrency group. A failed or cancelled check does not upload. An older queued success does not upload once `main` has moved, and it does not upload over a live revision that is not its ancestor.
 
-For an explicitly authorized local deploy, install the pinned Rust toolchain and Wrangler dependencies, then use the same build and deploy scripts.
+The workflow uploads only when the repository variable `WATCHDOG_PRODUCTION_DEPLOY` is `true`. Until then it runs the gate fixtures and leaves production untouched. Set that variable in the same change that removes the Workers Builds deploy command for this Worker. A Builds project that can still upload is a bypass, and the concurrency group does not cover it.
+
+`wrangler.production.toml` names the Worker `watchdog`. Deploying the old script name would create a second Worker. Do not recreate `nostr-watchdog`.
+
+An emergency deploy is a `workflow_dispatch` with `emergency` set and a written reason. The actor and the reason are stored in the deployment message. A push cannot set that flag. Emergency deploys use the same schema rules. They are not the normal path.
+
+The schema sequence is two revisions. The first lists the new migration id in `schema/forward-compatible.txt` and does not add a SQL file. The second adds the file and removes the id from that list. `scripts/production-deploy.sh` applies a file only when the revision already live declared it. There is no down migration.
+
+A code rollback is `wrangler rollback` to a revision that already accepts the current ledger. Rolling back to a build that never declared an applied id stops the Worker with `schema_unsupported`. A version rollback does not move `MarmotSender`. The script `nostr-watchdog` no longer exists, so a procedure that transfers the namespace back to that name cannot be followed. Qualify a recovery on a non-production account before any further destructive change: a new script name, crons stopped on the live script first, the same storage key, and no restore of an older MLS snapshot onto the live object.
+
+For a local rehearsal against a non-production Worker, install the pinned toolchain and use that Worker's own config. Do not point it at `wrangler.production.toml` unless `WATCHDOG_PRODUCTION_DEPLOY` is the path you mean to take.
 
 ```bash
 rustup target add wasm32-unknown-unknown

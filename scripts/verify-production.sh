@@ -1,0 +1,117 @@
+#!/bin/sh
+# Read a deployment and print two results.
+#
+#   correctness: pass|fail
+#   operational: ok|warning
+#
+# The script does not change settings and does not send an alert.
+# `--fixture DIR` reads files instead of production. The files are:
+#   expected_sha, deployment_sha, healthz.json, readyz.json,
+#   schedules.json, bindings.json, baseline.json, after.json,
+#   dead_letters.json, canonical.txt, workers_dev.txt, scheduler.json
+set -eu
+
+fixture=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --fixture)
+      fixture=$2
+      shift 2
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$fixture" ]; then
+  echo "live production verification is not run from this entry point" >&2
+  echo "pass --fixture with a captured directory" >&2
+  exit 2
+fi
+
+read_file() {
+  cat "$fixture/$1"
+}
+
+fail=0
+warn=0
+note() {
+  echo "correctness: $1"
+}
+
+expected=$(read_file expected_sha)
+deployed=$(read_file deployment_sha)
+if [ "$expected" != "$deployed" ]; then
+  echo "revision mismatch: expected $expected, live $deployed"
+  fail=1
+fi
+
+health=$(read_file healthz.json)
+ready=$(read_file readyz.json)
+python3 - "$health" "$ready" <<'PY' || fail=1
+import json, sys
+health = json.loads(sys.argv[1])
+ready = json.loads(sys.argv[2])
+if health.get("live") is not True or health.get("status") != "ok":
+    raise SystemExit("healthz is not live")
+if ready.get("database") != "ok" or ready.get("schema") != "ok":
+    raise SystemExit("database or schema is not compatible")
+if ready.get("configuration") != "ok":
+    raise SystemExit("configuration did not load")
+PY
+
+python3 - "$fixture/schedules.json" "$fixture/bindings.json" "$fixture/scheduler.json" "$fixture/dead_letters.json" "$fixture/baseline.json" "$fixture/after.json" "$fixture/canonical.txt" "$fixture/workers_dev.txt" <<'PY' || fail=1
+import json, pathlib, sys
+fixture = pathlib.Path(sys.argv[1]).parent
+schedules = json.loads(pathlib.Path(sys.argv[1]).read_text())
+bindings = json.loads(pathlib.Path(sys.argv[2]).read_text())
+scheduler = json.loads(pathlib.Path(sys.argv[3]).read_text())
+dead = json.loads(pathlib.Path(sys.argv[4]).read_text())
+baseline = json.loads(pathlib.Path(sys.argv[5]).read_text())
+after = json.loads(pathlib.Path(sys.argv[6]).read_text())
+canonical = pathlib.Path(sys.argv[7]).read_text().strip()
+workers = pathlib.Path(sys.argv[8]).read_text().strip()
+
+owners = [item for item in schedules.get("scripts", []) if item.get("crons")]
+if len(owners) != 1 or owners[0].get("name") != "watchdog":
+    raise SystemExit("production crons are not owned only by watchdog")
+required = {"DB", "MARMOT_SENDER"}
+names = set(bindings.get("names", []))
+if not required.issubset(names):
+    raise SystemExit("a required binding is missing")
+if not scheduler.get("successAfterUpload"):
+    raise SystemExit("no scheduler success after upload")
+if int(dead.get("newDeployFaults", 0)) > 0:
+    raise SystemExit("a new deploy-fault dead letter appeared")
+if workers != "ok":
+    raise SystemExit("workers.dev did not answer")
+if canonical == "challenge":
+    print("operational: canonical hostname returned a challenge; origin was not observed")
+elif canonical != "ok":
+    raise SystemExit("canonical hostname failed")
+
+base = {item["id"]: item for item in baseline.get("monitors", [])}
+for item in after.get("monitors", []):
+    previous = base.get(item["id"], {})
+    was = previous.get("status")
+    now = item.get("status")
+    kind = item.get("failureKind", "")
+    if was == "healthy" and now != "healthy" and kind in {"schema", "binding", "panic"}:
+        raise SystemExit(f"{item['id']} failed because of the deploy")
+    if was == now and now != "healthy":
+        print(f"operational warning: {item['id']} was already {now}")
+    elif was == "healthy" and now != "healthy":
+        print(f"operational warning: {item['id']} is {now} and was healthy; remote failure is not a rollback")
+for feed in after.get("vendorFeeds", []):
+    if feed.get("coverage") != "complete":
+        print(f"operational warning: {feed['id']} coverage {feed.get('coverage')}")
+PY
+
+if [ "$fail" -ne 0 ]; then
+  echo "correctness: fail"
+  exit 1
+fi
+echo "correctness: pass"
+exit 0

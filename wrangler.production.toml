@@ -1,4 +1,4 @@
-name = "nostr-watchdog"
+name = "watchdog"
 account_id = "9f65435f3bc2df9dee3cb9aeb02da2f4"
 main = "crates/watchdog-worker/production.mjs"
 compatibility_date = "2026-11-22"

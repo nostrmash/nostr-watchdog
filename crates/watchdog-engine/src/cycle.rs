@@ -1,6 +1,7 @@
 //! The check cycle: probe what is due, decide, and commit the result with its alerts.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use futures_util::future::join_all;
 use uuid::Uuid;
@@ -17,7 +18,7 @@ use watchdog_store::{CheckCommit, LoadedMemory, OperationalStore};
 
 use crate::delivery::Notifier;
 use crate::locations::{confirmed, NoLocations, ProbeLocations};
-use crate::probes::{probe_monitor, HttpClient, ProbeBudget, ProbeContext};
+use crate::probes::{probe_monitor, HttpClient, ProbeBudget, ProbeContext, ProbeRequest};
 
 /// What one engine pass borrows from its runtime. `get` reads one
 /// configuration value and returns an empty string when it is unset.
@@ -157,12 +158,18 @@ where
                     http,
                 )
                 .await;
+                let prior = watchdog_core::locations::prior_location(
+                    before.memory.status,
+                    before.memory.consecutive_unknowns,
+                    before.memory.last_unknown_reason.as_deref(),
+                );
                 let result = confirmed(
                     locations,
                     settings,
                     monitor,
                     result,
                     deadline_ms.saturating_sub(clock.unix_ms()),
+                    prior,
                 )
                 .await;
                 Ok::<_, &'static str>((monitor, before, result))
@@ -205,6 +212,18 @@ where
             cycle_error.is_none().then_some(finished),
         )
         .await?;
+    if watchdog_core::settings::deadman_due(cycle_error.is_none(), &settings.deadman_url) {
+        let _ = http
+            .send(ProbeRequest {
+                method: "GET",
+                url: settings.deadman_url.clone(),
+                headers: HashMap::new(),
+                timeout: Duration::from_secs(5),
+                max_bytes: 256,
+                allow_private: false,
+            })
+            .await;
+    }
     let _ = notifier;
     work
 }

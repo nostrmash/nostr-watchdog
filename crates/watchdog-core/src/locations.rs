@@ -21,7 +21,46 @@ pub const MAX_LOCATIONS: usize = 4;
 pub const MIN_PEER_TOKEN_BYTES: usize = 32;
 
 /// The error class of a passing result that the first location disagreed with.
+/// Kept so older summaries can be recognized. New results use [`REGIONAL`].
 pub const DISAGREEMENT: &str = "location_disagreement";
+
+/// One failure and at least one pass, short of the failure quorum.
+pub const REGIONAL: &str = "location_regional";
+
+/// This location failed and no other location gave a conclusive answer.
+pub const UNCONFIRMED: &str = "location_unconfirmed";
+
+/// Unconfirmed cycles that must already be recorded before the next one pages.
+pub const UNCONFIRMED_HOLD: i64 = 2;
+
+/// What the previous cycle concluded about an unconfirmed local failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorLocation {
+    None,
+    /// `consecutive_unknowns` already stored for this unconfirmed failure.
+    Holding(i64),
+    /// The bounded hold already elapsed and the failure is paging.
+    Paging,
+}
+
+/// The previous cycle's location label, from the stored summary.
+pub fn prior_location(
+    status: crate::domain::MonitorStatus,
+    unknowns: i64,
+    reason: Option<&str>,
+) -> PriorLocation {
+    let marked = reason.is_some_and(|text| text.contains(UNCONFIRMED));
+    if !marked {
+        return PriorLocation::None;
+    }
+    if status == crate::domain::MonitorStatus::Unknown {
+        PriorLocation::Holding(unknowns)
+    } else if status == crate::domain::MonitorStatus::Down {
+        PriorLocation::Paging
+    } else {
+        PriorLocation::None
+    }
+}
 
 fn entries(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',')
@@ -102,9 +141,15 @@ pub fn needs_confirmation(result: &CheckResult, setting: i64, others: usize) -> 
 /// The result that counts for a check that failed here, given what the other
 /// locations answered. `None` is a location that gave no answer.
 ///
-/// A location that gave no answer, or could not tell, counts toward the
-/// failure. Otherwise losing the other locations would hide a real outage.
-pub fn weigh(local: &CheckResult, answers: &[Option<MonitorStatus>], setting: i64) -> CheckResult {
+/// Unavailable and inconclusive observers are not failures and are not
+/// passes. One pass does not erase a failure quorum that has already been
+/// met. `prior` carries the unconfirmed hold from earlier cycles.
+pub fn weigh(
+    local: &CheckResult,
+    answers: &[Option<MonitorStatus>],
+    setting: i64,
+    prior: PriorLocation,
+) -> CheckResult {
     let failed = answers
         .iter()
         .filter(|answer| **answer == Some(MonitorStatus::Down))
@@ -119,23 +164,47 @@ pub fn weigh(local: &CheckResult, answers: &[Option<MonitorStatus>], setting: i6
         })
         .count();
     let silent = answers.len() - failed - passed;
-    if 1 + failed + silent >= quorum(setting, answers.len()) {
+    let downs = 1 + failed;
+    let needed = quorum(setting, answers.len());
+    let counts =
+        format!("Other locations: {failed} failed, {passed} passed, {silent} gave no answer.");
+    if downs >= needed {
         let mut confirmed = local.clone();
-        confirmed.summary = format!(
-            "{} Other locations: {failed} failed, {passed} passed, {silent} gave no answer.",
-            local.summary.trim_end()
-        );
+        confirmed.summary = format!("{} {counts}", local.summary.trim_end());
         return confirmed;
     }
+    if passed > 0 {
+        return check_result(
+            MonitorStatus::Degraded,
+            Some(REGIONAL),
+            format!(
+                "Failed from this location ({}) and the failure quorum was not met. {counts}",
+                local.error_class.as_deref().unwrap_or("down")
+            ),
+            None,
+            local.observed_version.clone(),
+        );
+    }
+    let page = matches!(prior, PriorLocation::Paging)
+        || matches!(prior, PriorLocation::Holding(seen) if seen >= UNCONFIRMED_HOLD);
+    if page {
+        return check_result(
+            MonitorStatus::Down,
+            Some(UNCONFIRMED),
+            format!(
+                "Unconfirmed failure from this location ({UNCONFIRMED}). The other locations did not confirm it. {counts}"
+            ),
+            local.latency_ms,
+            local.observed_version.clone(),
+        );
+    }
     check_result(
-        MonitorStatus::Healthy,
-        Some(DISAGREEMENT),
+        MonitorStatus::Unknown,
+        Some(UNCONFIRMED),
         format!(
-            "Failed from this location ({}) and passed from {passed} of {} other locations.",
-            local.error_class.as_deref().unwrap_or("down"),
-            answers.len()
+            "Unconfirmed local failure ({UNCONFIRMED}). Waiting for another location. {counts}"
         ),
-        None,
+        local.latency_ms,
         local.observed_version.clone(),
     )
 }
@@ -237,9 +306,13 @@ mod tests {
         }
     }
 
+    fn seen(answers: &[Option<MonitorStatus>], setting: i64) -> CheckResult {
+        weigh(&down(), answers, setting, PriorLocation::None)
+    }
+
     #[test]
     fn a_failure_stands_when_enough_locations_fail_and_says_how_many() {
-        let confirmed = weigh(&down(), &[Some(Down), Some(Healthy)], 0);
+        let confirmed = seen(&[Some(Down), Some(Healthy)], 0);
         assert_eq!(confirmed.status, Down);
         assert_eq!(confirmed.error_class.as_deref(), Some("http_status"));
         assert_eq!(confirmed.latency_ms, Some(40));
@@ -250,41 +323,68 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_that_only_this_location_sees_does_not_count() {
-        let mut local = down();
-        local.observed_version = Some("1.2.3".into());
-        let overruled = weigh(&local, &[Some(Healthy), Some(Degraded)], 0);
-        assert_eq!(overruled.status, Healthy);
-        assert_eq!(overruled.error_class.as_deref(), Some(DISAGREEMENT));
-        assert_eq!(overruled.latency_ms, None);
-        assert_eq!(overruled.observed_version.as_deref(), Some("1.2.3"));
-        assert_eq!(
-            overruled.summary,
-            "Failed from this location (http_status) and passed from 2 of 2 other locations."
-        );
+    fn one_pass_does_not_veto_two_failures() {
+        let confirmed = seen(&[Some(Down), Some(Healthy)], 2);
+        assert_eq!(confirmed.status, Down);
+        assert_eq!(confirmed.error_class.as_deref(), Some("http_status"));
     }
 
     #[test]
-    fn a_location_that_does_not_answer_counts_toward_the_failure() {
-        for silent in [None, Some(Unknown), Some(Misconfigured)] {
-            // Two of three must fail: this one did, and the silent one may have.
-            let stands = weigh(&down(), &[silent, Some(Healthy)], 0);
-            assert_eq!(stands.status, Down, "{silent:?}");
-            assert!(stands
-                .summary
-                .ends_with("0 failed, 1 passed, 1 gave no answer."));
+    fn a_failure_that_only_this_location_sees_is_regional() {
+        let mut local = down();
+        local.observed_version = Some("1.2.3".into());
+        let regional = weigh(
+            &local,
+            &[Some(Healthy), Some(Degraded)],
+            0,
+            PriorLocation::None,
+        );
+        assert_eq!(regional.status, Degraded);
+        assert_eq!(regional.error_class.as_deref(), Some(REGIONAL));
+        assert_eq!(regional.latency_ms, None);
+        assert_eq!(regional.observed_version.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn three_locations_follow_the_quorum_table() {
+        let cases = [
+            ([Some(Down), Some(Down)], Down, "http_status"),
+            ([Some(Down), Some(Healthy)], Down, "http_status"),
+            ([Some(Down), None], Down, "http_status"),
+            ([Some(Healthy), Some(Healthy)], Degraded, REGIONAL),
+            ([Some(Healthy), None], Degraded, REGIONAL),
+            ([None, None], Unknown, UNCONFIRMED),
+            ([Some(Unknown), Some(Misconfigured)], Unknown, UNCONFIRMED),
+        ];
+        for (answers, status, class) in cases {
+            let result = seen(&answers, 2);
+            assert_eq!(result.status, status, "{answers:?}");
+            assert_eq!(result.error_class.as_deref(), Some(class), "{answers:?}");
         }
-        // With no answer at all the result is what it was without locations.
-        assert_eq!(weigh(&down(), &[None, None, None], 0).status, Down);
+    }
+
+    #[test]
+    fn an_unconfirmed_failure_pages_only_after_the_hold_and_stays_unconfirmed() {
+        let quiet = seen(&[None, None], 2);
+        assert_eq!(quiet.status, Unknown);
+        let held = weigh(&down(), &[None, None], 2, PriorLocation::Holding(1));
+        assert_eq!(held.status, Unknown);
+        let page = weigh(&down(), &[None, None], 2, PriorLocation::Holding(2));
+        assert_eq!(page.status, Down);
+        assert_eq!(page.error_class.as_deref(), Some(UNCONFIRMED));
+        assert!(page.summary.contains(UNCONFIRMED));
+        let stays = weigh(&down(), &[None, None], 2, PriorLocation::Paging);
+        assert_eq!(stays.status, Down);
+        assert_eq!(stays.error_class.as_deref(), Some(UNCONFIRMED));
     }
 
     #[test]
     fn a_stricter_quorum_needs_more_locations_to_fail() {
         let answers = [Some(Down), Some(Healthy), Some(Healthy)];
-        assert_eq!(weigh(&down(), &answers, 2).status, Down);
-        assert_eq!(weigh(&down(), &answers, 3).status, Healthy);
-        assert_eq!(weigh(&down(), &answers, 0).status, Healthy);
+        assert_eq!(seen(&answers, 2).status, Down);
+        assert_eq!(seen(&answers, 3).status, Degraded);
+        assert_eq!(seen(&answers, 0).status, Degraded);
         let all = [Some(Down), Some(Down), Some(Down)];
-        assert_eq!(weigh(&down(), &all, 4).status, Down);
+        assert_eq!(seen(&all, 4).status, Down);
     }
 }

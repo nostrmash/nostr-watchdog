@@ -799,6 +799,12 @@
       tableRow(MONITOR_COLUMNS, [
         [
           el("span", { class: "pill " + kind, text: label }),
+          monitor.security && monitor.security.coverage !== "complete"
+            ? el("div", {
+                class: "small muted",
+                text: "advisories " + monitor.security.coverage,
+              })
+            : null,
           monitor.stale ? el("div", { class: "small muted", text: "stale" }) : null,
           monitor.maintenance
             ? el("div", {

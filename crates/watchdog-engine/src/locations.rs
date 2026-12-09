@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use watchdog_core::catalog::monitor_by_id;
 use watchdog_core::crypto::secrets_equal;
 use watchdog_core::domain::{CheckKind, CheckResult, MonitorDefinition, MonitorStatus};
-use watchdog_core::locations::{needs_confirmation, peer_token, probe_peers, weigh};
+use watchdog_core::locations::{needs_confirmation, peer_token, probe_peers, weigh, PriorLocation};
 use watchdog_core::settings::Settings;
 
 use crate::http_api::{json_response, ApiResponse};
@@ -61,6 +61,7 @@ pub(crate) async fn confirmed<L: ProbeLocations>(
     monitor: &MonitorDefinition,
     local: CheckResult,
     remaining_ms: i64,
+    prior: PriorLocation,
 ) -> CheckResult {
     if monitor.kind == CheckKind::SignedHeartbeat
         || remaining_ms < MIN_CONFIRM_MS
@@ -72,7 +73,7 @@ pub(crate) async fn confirmed<L: ProbeLocations>(
     let answers = locations
         .confirm(&monitor.id, Duration::from_millis(timeout as u64))
         .await;
-    weigh(&local, &answers, settings.probe_quorum)
+    weigh(&local, &answers, settings.probe_quorum, prior)
 }
 
 /// Checks one monitor from this location for another instance. Nothing is

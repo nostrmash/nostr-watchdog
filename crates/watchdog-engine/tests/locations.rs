@@ -212,11 +212,8 @@ async fn a_failure_that_only_this_location_sees_opens_no_incident() {
     assert!(open_incidents(&store).is_empty());
     let checks = page_checks(&store);
     assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].status, "healthy");
-    assert_eq!(
-        checks[0].error_class.as_deref(),
-        Some("location_disagreement")
-    );
+    assert_eq!(checks[0].status, "degraded");
+    assert_eq!(checks[0].error_class.as_deref(), Some("location_regional"));
     // The time this location measured belongs to a request that failed.
     assert_eq!(checks[0].latency_ms, None);
 }
@@ -241,13 +238,18 @@ async fn a_failure_that_enough_locations_see_opens_the_incident_and_says_so() {
 }
 
 #[tokio::test]
-async fn locations_that_give_no_answer_do_not_hide_an_outage() {
+async fn locations_that_give_no_answer_stay_unconfirmed_until_the_hold_elapses() {
     let store = store();
     let others = Others::answering(&[None, None]);
     check(&store, Config::default(), 503, &others, NOW).await;
-
-    assert_eq!(*others.asked.borrow(), ["shop-page"]);
-    assert_eq!(open_incidents(&store).len(), 1);
+    assert!(open_incidents(&store).is_empty());
+    assert_eq!(page_checks(&store)[0].status, "unknown");
+    check(&store, Config::default(), 503, &others, NOW + 60_000).await;
+    assert!(open_incidents(&store).is_empty());
+    check(&store, Config::default(), 503, &others, NOW + 120_000).await;
+    let open = open_incidents(&store);
+    assert_eq!(open.len(), 1);
+    assert!(open[0].open_reason.contains("location_unconfirmed"));
 }
 
 #[tokio::test]
@@ -562,22 +564,34 @@ async fn peers_are_asked_by_monitor_id_with_the_token_and_outvote_a_local_fault(
     assert!(open_incidents(&store).is_empty());
     assert_eq!(
         page_checks(&store)[0].error_class.as_deref(),
-        Some("location_disagreement")
+        Some("location_regional")
     );
 }
 
 #[tokio::test]
-async fn an_outage_that_a_peer_also_sees_counts_and_so_does_a_peer_that_is_unreachable() {
+async fn a_second_failure_confirms_and_a_missing_peer_does_not() {
     let config = Config {
         peers: PEERS,
         peer_token: PEER_TOKEN,
         ..Config::default()
     };
-    for (eu, us) in [(Some(503), Some(200)), (None, Some(200)), (None, None)] {
-        let store = store();
-        check_with_peers(&store, config, &network(503, eu, us), NOW).await;
-        assert_eq!(open_incidents(&store).len(), 1, "{eu:?} {us:?}");
-    }
+    let confirmed = store();
+    check_with_peers(&confirmed, config, &network(503, Some(503), Some(200)), NOW).await;
+    assert_eq!(open_incidents(&confirmed).len(), 1);
+    let regional = store();
+    check_with_peers(&regional, config, &network(503, None, Some(200)), NOW).await;
+    assert!(open_incidents(&regional).is_empty());
+    assert_eq!(
+        page_checks(&regional)[0].error_class.as_deref(),
+        Some("location_regional")
+    );
+    let store = store();
+    check_with_peers(&store, config, &network(503, None, None), NOW).await;
+    assert!(open_incidents(&store).is_empty());
+    assert_eq!(
+        page_checks(&store)[0].error_class.as_deref(),
+        Some("location_unconfirmed")
+    );
 }
 
 #[tokio::test]
@@ -592,7 +606,11 @@ async fn a_peer_that_refuses_the_token_counts_as_no_answer() {
     check_with_peers(&store, config, &network, NOW).await;
 
     assert_eq!(network.requests.borrow().len(), 2);
-    assert_eq!(open_incidents(&store).len(), 1);
+    assert!(open_incidents(&store).is_empty());
+    assert_eq!(
+        page_checks(&store)[0].error_class.as_deref(),
+        Some("location_unconfirmed")
+    );
 }
 
 #[tokio::test]

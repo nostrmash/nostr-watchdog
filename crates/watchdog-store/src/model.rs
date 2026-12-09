@@ -81,6 +81,19 @@ pub struct FailedAlert {
     pub last_error: Option<String>,
 }
 
+/// A failed outbox row reduced to operational counters. No payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadLetterExport {
+    pub destination: String,
+    pub state: String,
+    pub message_state: Option<String>,
+    pub attempt_count: i64,
+    pub message_attempts: i64,
+    pub push_attempts: i64,
+    pub updated_at: i64,
+    pub last_error: Option<String>,
+}
+
 /// The four closed vocabularies of an outbox row, parsed where the row is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutboxLabels {
