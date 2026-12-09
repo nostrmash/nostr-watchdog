@@ -2,4 +2,3 @@
 # here and does not add its SQL under migrations/. The following revision
 # adds the file and removes the id from this list. Lines starting with #
 # are ignored.
-0015_catalog_revisions

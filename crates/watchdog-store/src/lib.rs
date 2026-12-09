@@ -29,4 +29,4 @@ pub use schema::{
 };
 pub use sql::outbox::SETTLEMENT_PREDICATE;
 #[cfg(feature = "sqlite")]
-pub use sqlite::SqliteStore;
+pub use sqlite::{CatalogSession, SqliteStore};

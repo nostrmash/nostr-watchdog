@@ -1660,9 +1660,8 @@ fn an_interrupted_migration_does_not_leave_the_new_columns() {
     let tx = conn.unchecked_transaction().unwrap();
     tx.execute_batch(last_sql).unwrap();
     tx.rollback().unwrap();
-    let missing = conn.prepare("SELECT critical_at FROM incidents").is_err()
-        && conn.prepare("SELECT id FROM maintenance_windows").is_err();
-    assert!(missing);
+    assert!(conn.prepare("SELECT id FROM catalog_revisions").is_err());
+    assert!(conn.prepare("SELECT critical_at FROM incidents").is_ok());
     let tx = conn.unchecked_transaction().unwrap();
     tx.execute_batch(last_sql).unwrap();
     tx.execute(

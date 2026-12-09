@@ -61,9 +61,13 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0014_secondary_page_maintenance",
         include_str!("../../../migrations/0014_secondary_page_maintenance.sql"),
     ),
+    (
+        "0015_catalog_revisions",
+        include_str!("../../../migrations/0015_catalog_revisions.sql"),
+    ),
 ];
 
-pub const SCHEMA_VERSION: &str = "0014_secondary_page_maintenance";
+pub const SCHEMA_VERSION: &str = "0015_catalog_revisions";
 
 /// Migration ids this binary recognizes and does not require or apply.
 ///
@@ -233,6 +237,12 @@ pub const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("incidents", "critical_at"),
     ("incidents", "secondary_paged_at"),
     ("maintenance_windows", "ends_at"),
+    ("catalog_revisions", "hash"),
+    ("catalog_revisions", "author"),
+    ("catalog_head", "generation"),
+    ("catalog_credentials", "ciphertext"),
+    ("catalog_credentials", "usable"),
+    ("catalog_audits", "operation"),
 ];
 
 pub const REQUIRED_INDEXES: &[&str] = &[
@@ -250,6 +260,7 @@ pub const REQUIRED_INDEXES: &[&str] = &[
     "idx_marmot_push_records_group",
     "incidents_opened",
     "maintenance_windows_ends",
+    "catalog_credentials_project",
 ];
 
 pub const REQUIRED_TABLES: &[&str] = &[
@@ -271,6 +282,10 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "check_history",
     "check_rollups",
     "maintenance_windows",
+    "catalog_revisions",
+    "catalog_head",
+    "catalog_credentials",
+    "catalog_audits",
 ];
 
 /// `applied` is the migration ledger. `missing` names absent tables, columns,
@@ -307,11 +322,9 @@ mod tests {
         for id in forward_compatible_ids() {
             assert!(!MIGRATIONS.iter().any(|(known, _)| *known == id));
         }
-        assert!(forward_compatible_ids().contains(&"0015_catalog_revisions"));
+        assert!(forward_compatible_ids().is_empty());
+        assert_eq!(SCHEMA_VERSION, "0015_catalog_revisions");
         assert_eq!(startup_plan(&all()), Ok(()));
-        let mut declared = all();
-        declared.push("0015_catalog_revisions".to_string());
-        assert_eq!(startup_plan(&declared), Ok(()));
         let mut unknown = all();
         unknown.push("0099_unknown".to_string());
         assert_eq!(startup_plan(&unknown), Err("schema_unsupported"));
