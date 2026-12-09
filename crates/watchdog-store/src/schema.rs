@@ -307,7 +307,11 @@ mod tests {
         for id in forward_compatible_ids() {
             assert!(!MIGRATIONS.iter().any(|(known, _)| *known == id));
         }
+        assert!(forward_compatible_ids().contains(&"0015_catalog_revisions"));
         assert_eq!(startup_plan(&all()), Ok(()));
+        let mut declared = all();
+        declared.push("0015_catalog_revisions".to_string());
+        assert_eq!(startup_plan(&declared), Ok(()));
         let mut unknown = all();
         unknown.push("0099_unknown".to_string());
         assert_eq!(startup_plan(&unknown), Err("schema_unsupported"));

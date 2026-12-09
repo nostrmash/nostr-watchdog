@@ -8,6 +8,7 @@
 
 pub mod ack_link;
 pub mod catalog;
+pub mod catalog_book;
 pub mod classify;
 pub mod clock;
 pub mod crypto;
