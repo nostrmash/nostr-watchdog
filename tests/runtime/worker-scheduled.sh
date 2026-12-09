@@ -244,8 +244,26 @@ assert body["ready"] is False
 assert body["scheduler"] == "uninitialized"
 PY
 
+# wrangler d1 execute opens the same local database the running Worker holds.
+# Workerd aborts that open with SQLITE_BUSY instead of waiting. Retry only
+# that collision; any other failure still stops the suite.
 d1() {
-  npx --yes wrangler@4.166.0 d1 execute "$db" --local --persist-to "$persist" --config "$config" --json --command "$1"
+  attempt=1
+  while [ "$attempt" -le 5 ]; do
+    if npx --yes wrangler@4.166.0 d1 execute "$db" --local --persist-to "$persist" --config "$config" --json --command "$1" >"$persist/d1-out.json" 2>"$persist/d1-err.txt"; then
+      cat "$persist/d1-out.json"
+      return 0
+    fi
+    if ! grep -q 'SQLITE_BUSY\|database is locked' "$persist/d1-err.txt" "$persist/d1-out.json"; then
+      cat "$persist/d1-err.txt" >&2
+      return 1
+    fi
+    echo "local D1 was locked; retrying ($attempt)" >&2
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  cat "$persist/d1-err.txt" >&2
+  return 1
 }
 
 status_auth_header=$(sed -n 's/^STATUS_READ_TOKEN = "\(.*\)"$/authorization: Bearer \1/p' "$config")
