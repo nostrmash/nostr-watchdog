@@ -296,6 +296,37 @@ impl SqliteStore {
         Ok(row)
     }
 
+    pub fn latest_destination_at(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                sql::outbox::LATEST_DESTINATION_AT,
+                params![destination],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn latest_project_delivery(
+        &self,
+        destination: &str,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                sql::outbox::LATEST_PROJECT,
+                params![destination, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn export_dead_letters(&self) -> Result<Vec<DeadLetterExport>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(sql::outbox::EXPORT_FAILED)?;

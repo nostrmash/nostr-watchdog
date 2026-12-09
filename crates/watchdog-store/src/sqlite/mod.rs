@@ -295,6 +295,19 @@ impl OperationalStore for SqliteStore {
     ) -> Result<Option<(String, Option<String>)>, StoreError> {
         SqliteStore::latest_outbox_state(self, destination)
     }
+    async fn latest_destination_at(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        SqliteStore::latest_destination_at(self, destination)
+    }
+    async fn latest_project_delivery(
+        &self,
+        destination: &str,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        SqliteStore::latest_project_delivery(self, destination, project_id)
+    }
     async fn export_dead_letters(&self) -> Result<Vec<DeadLetterExport>, StoreError> {
         SqliteStore::export_dead_letters(self)
     }

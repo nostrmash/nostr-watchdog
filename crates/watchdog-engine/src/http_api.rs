@@ -711,26 +711,42 @@ async fn ready<S: OperationalStore>(
     let Ok((pending, recent)) = store.count_delivery_pressure(now).await else {
         return json_response(503, json!({"ready": false, "error": "outbox_unavailable"}));
     };
-    let last_send = match store.latest_outbox_state("telegram").await {
-        Ok(Some((state, error))) => {
-            watchdog_core::readiness::telegram_send(Some(&state), error.as_deref())
+    let generation = {
+        let raw = get("TELEGRAM_CREDENTIAL_GENERATION").trim().to_string();
+        if raw.is_empty() {
+            None
+        } else {
+            raw.parse::<i64>().ok()
         }
-        _ => watchdog_core::readiness::TelegramSend::None,
+    };
+    let evidence = |state: String, error: Option<String>, updated_at: i64| {
+        watchdog_core::readiness::credential_evidence(
+            watchdog_core::readiness::telegram_send(Some(&state), error.as_deref()),
+            updated_at,
+            generation,
+        )
     };
     let projects = watchdog_core::catalog::projects();
-    let mut marmot_projects = projects
-        .iter()
-        .filter(|project| watchdog_core::settings::marmot_enabled_for(settings, get, &project.id))
-        .peekable();
-    let marmot_requested = marmot_projects.peek().is_some();
-    let marmot_state = if !marmot_requested {
-        "disabled"
-    } else if !marmot_supported {
-        "unavailable"
-    } else if !marmot_projects.all(|project| valid_project_identity(project, get)) {
-        "unconfigured"
-    } else {
-        "unknown"
+    // The peekable iterator must not be alive across a later await. Axum
+    // requires the route future to be Send.
+    let (marmot_requested, marmot_state) = {
+        let mut marmot_projects = projects
+            .iter()
+            .filter(|project| {
+                watchdog_core::settings::marmot_enabled_for(settings, get, &project.id)
+            })
+            .peekable();
+        let marmot_requested = marmot_projects.peek().is_some();
+        let marmot_state = if !marmot_requested {
+            "disabled"
+        } else if !marmot_supported {
+            "unavailable"
+        } else if !marmot_projects.all(|project| valid_project_identity(project, get)) {
+            "unconfigured"
+        } else {
+            "unknown"
+        };
+        (marmot_requested, marmot_state)
     };
     let destinations = destination_flags(
         settings,
@@ -759,6 +775,23 @@ async fn ready<S: OperationalStore>(
     };
     let route_requested =
         !requested.is_empty() || !matches!(chat_map, watchdog_core::readiness::ChatMap::Absent);
+    let last_send = if requested.is_empty() {
+        match store.latest_destination_at("telegram").await {
+            Ok(Some((state, error, updated_at))) => evidence(state, error, updated_at),
+            _ => watchdog_core::readiness::TelegramSend::None,
+        }
+    } else {
+        let mut sends = Vec::new();
+        for project in &requested {
+            match store.latest_project_delivery("telegram", project).await {
+                Ok(Some((state, error, updated_at))) => {
+                    sends.push(evidence(state, error, updated_at));
+                }
+                _ => sends.push(watchdog_core::readiness::TelegramSend::None),
+            }
+        }
+        watchdog_core::readiness::combine_project_sends(&sends)
+    };
     let (telegram_state, telegram_blocks) =
         watchdog_core::readiness::assess_telegram(watchdog_core::readiness::TelegramFacts {
             token_present: !get("TELEGRAM_BOT_TOKEN").is_empty(),

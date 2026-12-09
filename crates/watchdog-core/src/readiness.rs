@@ -214,6 +214,33 @@ pub fn telegram_send(state: Option<&str>, error: Option<&str>) -> TelegramSend {
     }
 }
 
+/// A delivery counts only at or after the credential generation. An unset
+/// generation, or a row from before the current credentials, is not evidence.
+pub fn credential_evidence(
+    send: TelegramSend,
+    updated_at: i64,
+    generation: Option<i64>,
+) -> TelegramSend {
+    match generation {
+        Some(generation) if updated_at >= generation => send,
+        _ => TelegramSend::None,
+    }
+}
+
+/// One project's acceptance does not make another project healthy.
+/// A rejection in any requested project is the result.
+pub fn combine_project_sends(sends: &[TelegramSend]) -> TelegramSend {
+    if sends.contains(&TelegramSend::Rejected) {
+        TelegramSend::Rejected
+    } else if sends.contains(&TelegramSend::Failed) {
+        TelegramSend::Failed
+    } else if !sends.is_empty() && sends.iter().all(|item| *item == TelegramSend::Accepted) {
+        TelegramSend::Accepted
+    } else {
+        TelegramSend::None
+    }
+}
+
 fn transport_label(enabled: bool, ready: bool) -> &'static str {
     if !enabled {
         "disabled"
@@ -309,6 +336,26 @@ mod tests {
         assert_eq!(
             chats_for_projects(r#"{"shop":"123","other":"4"}"#, &["shop"]),
             ChatMap::Valid
+        );
+        assert_eq!(
+            credential_evidence(TelegramSend::Accepted, 10, None),
+            TelegramSend::None
+        );
+        assert_eq!(
+            credential_evidence(TelegramSend::Accepted, 10, Some(11)),
+            TelegramSend::None
+        );
+        assert_eq!(
+            credential_evidence(TelegramSend::Accepted, 11, Some(11)),
+            TelegramSend::Accepted
+        );
+        assert_eq!(
+            combine_project_sends(&[TelegramSend::Accepted, TelegramSend::None]),
+            TelegramSend::None
+        );
+        assert_eq!(
+            combine_project_sends(&[TelegramSend::Accepted, TelegramSend::Rejected]),
+            TelegramSend::Rejected
         );
         assert_eq!(
             telegram_send(Some("failed"), Some("unauthorized")),

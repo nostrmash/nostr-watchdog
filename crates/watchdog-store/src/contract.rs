@@ -108,6 +108,18 @@ pub trait OperationalStore {
         &self,
         destination: &str,
     ) -> Result<Option<(String, Option<String>)>, StoreError>;
+    /// Newest row for one destination, with `updated_at`.
+    async fn latest_destination_at(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError>;
+    /// Newest row for one destination and one project. Health is not shared
+    /// across projects.
+    async fn latest_project_delivery(
+        &self,
+        destination: &str,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError>;
     async fn export_dead_letters(&self) -> Result<Vec<crate::model::DeadLetterExport>, StoreError>;
     async fn save_relay_cache(
         &self,

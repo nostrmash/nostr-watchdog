@@ -284,6 +284,40 @@ impl D1Store<'_> {
         )))
     }
 
+    fn delivery_tuple(row: &serde_json::Value) -> (String, Option<String>, i64) {
+        (
+            as_text(&row["state"]),
+            row["last_error"].as_str().map(str::to_string),
+            row["updated_at"].as_i64().unwrap_or(0),
+        )
+    }
+
+    pub(crate) async fn latest_destination_at(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        Ok(self
+            .first(sql::outbox::LATEST_DESTINATION_AT, &[text(destination)])
+            .await?
+            .as_ref()
+            .map(Self::delivery_tuple))
+    }
+
+    pub(crate) async fn latest_project_delivery(
+        &self,
+        destination: &str,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        Ok(self
+            .first(
+                sql::outbox::LATEST_PROJECT,
+                &[text(destination), text(project_id)],
+            )
+            .await?
+            .as_ref()
+            .map(Self::delivery_tuple))
+    }
+
     pub(crate) async fn export_dead_letters(&self) -> Result<Vec<DeadLetterExport>, StoreError> {
         let rows = self.all(sql::outbox::EXPORT_FAILED, &[]).await?;
         Ok(rows
