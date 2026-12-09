@@ -8,11 +8,15 @@ Merged at 18:22 Europe/Riga on 9 December 2026. `main` is `f7dd63941db8a3442b61c
 - https://github.com/nostrmash/watchdog/pull/44 at `ec79d1832da52fec1fd3c6a0f9f831d1a69be6d4`
 - https://github.com/nostrmash/watchdog/pull/46 at `6b5602fca51f89864c099f6da3c6068457f1dc77`
 
-Each of those three heads passed all ten CI jobs and Gitleaks. CI for the merge commit `f7dd639` itself had not finished when this row was written. Production was still `2b320fe`. This ledger is not a claim that production has moved.
+Each of those three heads passed all ten CI jobs and Gitleaks. CI for the merge commit `f7dd639` also passed, including Gitleaks. The last required job, `native-marmot`, finished at 18:51 Europe/Riga. Run `48348131275`.
+
+Production is now version `3ea8bae0-74cd-4b82-ba27-99b6327f9de3`, deployment `8d7a2428-e778-40c3-82f4-4a634403b70e`, created at 18:29 Europe/Riga. Its message is `f7dd639`. That upload came from Workers Builds, before `native-marmot` and the image jobs had finished. The gated workflow run `48354290401` reached the deploy job at 18:59 Europe/Riga and printed `No upload` because `WATCHDOG_PRODUCTION_DEPLOY` was empty.
+
+At 19:20 Europe/Riga the Workers Builds configuration for script tag `b32081285c004c779445b0f4546e1783` was deleted. A following read returned HTTP 404, code 12040. `https://watchdog.birwix.workers.dev/healthz` returned 200 and `/readyz` reported `ready: true`, schema ok, and a fresh checks scheduler with no error. D1 `d1_migrations` is still ids 1–14. The hourly updates job recorded `vendor_checks_failed`: Alby Hub advisories are cached and stale, and BTCPay releases and advisories are cached and stale. The public custom domain answers with a Cloudflare challenge from this machine, so the workers.dev responses are the live evidence.
 
 | Roadmap | Status | Where | Evidence | Remaining |
 | --- | --- | --- | --- | --- |
-| 3.1 CI-gated deploy | Merged, not activated | `main` `f7dd639`, `.github/workflows/deploy-production.yml` | CI runs `48326736313`, `48327128156`, `48329939695` plus their Gitleaks runs, all success on the three heads | `WATCHDOG_PRODUCTION_DEPLOY` is unset. Workers Builds was not confirmed absent (builds list API returned 404). Do not set the variable until CI for `f7dd639` is green and the old uploader is disabled in the same change. |
+| 3.1 CI-gated deploy | Live revision matches the qualified SHA. The gated uploader has not uploaded yet. | `main` `f7dd639` | CI run `48348131275` and Gitleaks run `48348131265` succeeded. Deploy run `48354290401` refused the upload. Workers Builds config now 404s. | Creating the repository variable returned HTTP 403, "Resource not accessible by integration". An administrator sets `WATCHDOG_PRODUCTION_DEPLOY` to `true` when the next green `main` commit should upload. Do not recreate the Workers Builds configuration. |
 | 3.3 Schema sequence | Merged | `scripts/migration-set.sh`, `schema/forward-compatible.txt` | `scripts/deploy-gate.test.sh`; native unknown-id test | No production migration is pending. Unexpected pending ids fail closed. |
 | 3.4 Live verification | Merged, not run against production | `scripts/production_evidence.py` | `scripts/production-evidence.test.sh` | The live collector runs only when an upload is enabled. |
 | 3.5 Telegram states | Merged, not deployed | readiness and `http_api` | readiness unit tests | No production test send. |
