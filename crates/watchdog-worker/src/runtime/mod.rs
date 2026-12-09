@@ -300,7 +300,9 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     let started = now_ms();
     let hourly = event.cron().starts_with("0 ");
     if hourly {
-        let deadline = started + 15_000;
+        // Four feeds, and a release list that has to be fetched again at a
+        // smaller page, need more than one check timeout.
+        let deadline = started + 25_000;
         if let Err(error) = run_update_cycle(
             &Engine {
                 store: &store,

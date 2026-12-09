@@ -123,6 +123,19 @@ class Handler(BaseHTTPRequestHandler):
             once.unlink()
         except (FileNotFoundError, ValueError):
             pass
+        # The first request in a tick may fail. Later requests are inconclusive
+        # (rate limited), so the other locations must not count as failures.
+        silent = port_path.with_name("probe-silent")
+        if silent.exists():
+            try:
+                budget = int(silent.read_text().strip() or "0")
+            except ValueError:
+                budget = 0
+            if budget > 0:
+                silent.write_text("0")
+            else:
+                status = 429
+                body = b"{}"
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
@@ -746,12 +759,57 @@ tick
 test "$(scalar "$web_checks")" = "$((checks_before + 1))"
 test "$(scalar "$last_check")" = "healthy:"
 
-echo "a failure that only this location sees does not count"
+echo "a failure that only this location sees is regional and closes the open incident"
+open_before=$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'")
+test "$open_before" = "1"
+open_id=$(scalar "SELECT id FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'")
 echo 503 >"$persist/probe-once"
 tick
 test ! -e "$persist/probe-once"
-test "$(scalar "$last_check")" = "healthy:location_disagreement"
-# Two passing results in a row close the incident the earlier sections left open.
+test "$(scalar "$last_check")" = "degraded:location_regional"
+d1 "SELECT last_summary FROM monitor_state WHERE monitor_id = 'sfs-web'" >"$persist/regional.json"
+python3 - "$persist/regional.json" <<'REGIONAL'
+import json, sys
+summary = json.load(open(sys.argv[1]))[0]["results"][0]["last_summary"]
+assert summary.endswith("Other locations: 0 failed, 2 passed, 0 gave no answer."), summary
+REGIONAL
+# Regional degradation does not page and does not leave the outage open.
+test "$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'")" = "0"
+test "$(scalar "SELECT status FROM incidents WHERE id = '${open_id}'")" = "closed"
+test "$(scalar "SELECT COUNT(*) FROM alert_outbox WHERE incident_id = '${open_id}' AND destination = 'secondary_webhook'")" = "0"
+
+echo "observers that are not conclusive do not confirm a local failure"
+# Two cycles stay unknown. The hold then allows a local down, and this
+# monitor's failure threshold of two means the incident opens on the second
+# of those downs, not on the first inconclusive answer.
+for n in 1 2 3 4; do
+  echo 1 >"$persist/probe-silent"
+  echo 503 >"$persist/probe-once"
+  tick
+  seen=$(scalar "$last_check")
+  open_now=$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'")
+  case "$n" in
+    1|2)
+      test "$seen" = "unknown:location_unconfirmed"
+      test "$open_now" = "0"
+      ;;
+    3)
+      test "$seen" = "down:location_unconfirmed"
+      test "$open_now" = "0"
+      ;;
+    4)
+      test "$seen" = "down:location_unconfirmed"
+      test "$open_now" = "1"
+      ;;
+  esac
+done
+rm -f "$persist/probe-silent"
+# Recovery still takes two healthy observations. One does not close it.
+tick
+test "$(scalar "$last_check")" = "healthy:"
+test "$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'")" = "1"
+tick
+test "$(scalar "$last_check")" = "healthy:"
 test "$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web' AND status = 'open'")" = "0"
 
 echo "a failure that the other locations also see counts"

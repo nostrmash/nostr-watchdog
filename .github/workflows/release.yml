@@ -10,36 +10,84 @@ on:
         type: string
 permissions:
   contents: read
+  actions: read
 jobs:
-  publish:
+  qualify:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
-    env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Validate release tag
-        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
-      - name: Build the native image
-        shell: bash
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+      - name: Refuse a tag that is not a CI-qualified commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -eu
+          git fetch origin main
+          git merge-base --is-ancestor HEAD origin/main
+          sha=$(git rev-parse HEAD)
+          runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${sha}&per_page=100")
+          jobs=$(printf '%s' "$runs" | python3 scripts/select-qualified-runs.py)
+          decision=$(
+            REQUIRED_CHECKS="$(cat .github/required-checks.txt)" JOBS="$jobs" sh scripts/qualify-jobs.sh
+          )
+          test "$decision" = "accept"
+          echo "qualified $RELEASE_TAG at $sha"
+
+  image:
+    needs: qualify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.qualify.outputs.tag }}
+      - name: Build and smoke-test this architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          # The repository name is the image name. nostrmash/watchdog publishes
-          # ghcr.io/nostrmash/watchdog. v0.3.0 remains ghcr.io/nostrmash/nostr-watchdog.
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:${RELEASE_TAG#v}"
+          version="${{ needs.qualify.outputs.tag }}"
+          version="${version#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${version}-${ARCH}"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --platform linux/amd64 --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t "$image" .
-      - name: Smoke test image with the example catalog
-        run: |
-          set -euo pipefail
+          docker build --platform "$PLATFORM" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            -t "$image" .
           OPERATOR_TOKEN=$(openssl rand -hex 32)
           echo "::add-mask::$OPERATOR_TOKEN"
-          export OPERATOR_TOKEN
-          docker run -d --name smoke -p 127.0.0.1:8787:8787 -e WATCHDOG_ENABLED=false -e ALERTS_ENABLED=false -e OPERATOR_TOKEN -e WATCHDOG_CATALOG_FILE=/catalog.json -v "$PWD/examples/orders/catalog.json:/catalog.json:ro" "$IMAGE"
+          docker run -d --name smoke --platform "$PLATFORM" -p 127.0.0.1:8787:8787 \
+            -e WATCHDOG_ENABLED=false -e ALERTS_ENABLED=false -e OPERATOR_TOKEN \
+            -e WATCHDOG_CATALOG_FILE=/catalog.json \
+            -v "$PWD/examples/orders/catalog.json:/catalog.json:ro" "$image"
           healthy=false
           for _ in {1..30}; do
             if curl --max-time 2 -fsS http://127.0.0.1:8787/healthz 2>/dev/null; then
@@ -56,16 +104,64 @@ jobs:
             exit 1
           fi
           printf 'Authorization: Bearer %s\n' "$OPERATOR_TOKEN" | curl -fsS --header @- http://127.0.0.1:8787/v1/diagnostics/monitors | jq -e '(.monitors | map(.id) | sort) == ["orders-api","orders-worker"]'
-      - name: Publish image and record its digest
+          docker rm -f smoke >/dev/null
+          docker save "$image" | gzip -1 > "watchdog-linux-${ARCH}.tar.gz"
+          sha256sum "watchdog-linux-${ARCH}.tar.gz" > "watchdog-linux-${ARCH}.sha256"
+      - name: Push this architecture
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
-          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")
-          printf 'Linux amd64 image: %s\n\nPin by digest: %s\n' "$IMAGE" "$digest" > "$RUNNER_TEMP/notes.md"
-          cd "$RUNNER_TEMP"
-          docker save "$IMAGE" | gzip -1 > nostr-watchdog-linux-amd64.tar.gz
-          sha256sum nostr-watchdog-linux-amd64.tar.gz > SHA256SUMS
-          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md" nostr-watchdog-linux-amd64.tar.gz SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: watchdog-linux-${{ matrix.arch }}
+          path: |
+            watchdog-linux-${{ matrix.arch }}.tar.gz
+            watchdog-linux-${{ matrix.arch }}.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [qualify, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Publish one manifest and the checksummed archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.qualify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker manifest create "${repo}:${version}" \
+            "${repo}:${version}-amd64" \
+            "${repo}:${version}-arm64"
+          docker manifest push "${repo}:${version}"
+          docker manifest create "${repo}:${RELEASE_TAG}" \
+            "${repo}:${version}-amd64" \
+            "${repo}:${version}-arm64"
+          docker manifest push "${repo}:${RELEASE_TAG}"
+          docker buildx imagetools inspect "${repo}:${version}" | tee IMAGE-INSPECT
+          {
+            echo "Watchdog ${RELEASE_TAG}"
+            echo
+            echo "Image: ${repo}:${version}"
+            echo "Architectures: linux/amd64 and linux/arm64, one manifest."
+            echo "v0.3.0 keeps its historical nostr-watchdog artifact names and is not republished."
+          } >"$RUNNER_TEMP/notes.md"
+          cat dist/watchdog-linux-amd64/watchdog-linux-amd64.sha256 \
+            dist/watchdog-linux-arm64/watchdog-linux-arm64.sha256 > SHA256SUMS
+          cp dist/watchdog-linux-amd64/watchdog-linux-amd64.tar.gz \
+            dist/watchdog-linux-arm64/watchdog-linux-arm64.tar.gz .
+          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            watchdog-linux-amd64.tar.gz watchdog-linux-arm64.tar.gz SHA256SUMS IMAGE-INSPECT

@@ -1,9 +1,11 @@
 //! The check cycle: probe what is due, decide, and commit the result with its alerts.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use futures_util::future::{join, join_all};
 use uuid::Uuid;
+use watchdog_core::ack_link::link_for;
 use watchdog_core::catalog::{project_by_id, telegram_chat};
 use watchdog_core::clock::Clock;
 use watchdog_core::domain::{
@@ -17,7 +19,7 @@ use watchdog_store::{CheckCommit, LoadedMemory, OperationalStore};
 
 use crate::delivery::Notifier;
 use crate::locations::{confirmed, NoLocations, ProbeLocations};
-use crate::probes::{probe_monitor, HttpClient, ProbeBudget, ProbeContext};
+use crate::probes::{probe_monitor, HttpClient, ProbeBudget, ProbeContext, ProbeRequest};
 
 /// What one engine pass borrows from its runtime. `get` reads one
 /// configuration value and returns an empty string when it is unset.
@@ -193,6 +195,24 @@ where
             cycle_error.is_none().then_some(finished),
         )
         .await?;
+    let monitors_fresh = monitors_are_fresh(store, get, settings, finished)
+        .await
+        .unwrap_or(false);
+    if watchdog_core::settings::deadman_due(
+        cycle_error.is_none() && monitors_fresh,
+        &settings.deadman_url,
+    ) {
+        let _ = http
+            .send(ProbeRequest {
+                method: "GET",
+                url: settings.deadman_url.clone(),
+                headers: HashMap::new(),
+                timeout: Duration::from_secs(5),
+                max_bytes: 256,
+                allow_private: false,
+            })
+            .await;
+    }
     let _ = notifier;
     work
 }
@@ -251,12 +271,18 @@ where
         observation.http,
     )
     .await;
+    let prior = watchdog_core::locations::prior_location(
+        before.memory.status,
+        before.memory.consecutive_unknowns,
+        before.memory.last_unknown_reason.as_deref(),
+    );
     let result = confirmed(
         observation.locations,
         observation.settings,
         monitor,
         result,
         observation.deadline_ms.saturating_sub(now_ms),
+        prior,
     )
     .await;
     apply_probe(
@@ -271,6 +297,34 @@ where
     .await
     .map(|_| ())
     .map_err(|_| "monitor_commit_failed")
+}
+
+/// An idle cycle still counts when every enabled monitor was checked inside
+/// its freshness window. A missed monitor does not refresh the external checker.
+async fn monitors_are_fresh<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    settings: &Settings,
+    now: i64,
+) -> Result<bool, watchdog_store::StoreError> {
+    let last: HashMap<_, _> = store.last_checks().await?.into_iter().collect();
+    for monitor in watchdog_core::catalog::enabled_monitors(get) {
+        let Some(Some(at)) = last.get(monitor.id.as_ref()).copied() else {
+            return Ok(false);
+        };
+        let window = if monitor.kind == watchdog_core::CheckKind::SignedHeartbeat {
+            settings.stale_seconds.saturating_mul(1_000)
+        } else {
+            monitor
+                .interval_seconds
+                .saturating_mul(2_000)
+                .saturating_add(60_000)
+        };
+        if now.saturating_sub(at) > window {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 async fn due_monitors<S: OperationalStore>(
@@ -390,6 +444,13 @@ fn incident_alerts(
         .runbook_base
         .as_ref()
         .map(|base| format!("{base}{}", monitor.runbook_path));
+    let ack = link_for(
+        settings.ack_link_base.as_deref(),
+        &get("ACK_LINK_SECRET"),
+        &notice.incident_id,
+        notice.event,
+        now,
+    );
     let text = format_incident_message(IncidentMessage {
         project_name: &project.display_name,
         display_name: &monitor.display_name,
@@ -404,6 +465,7 @@ fn incident_alerts(
         reason: &notice.reason,
         observed_version: check.observed_version.as_deref(),
         runbook_url: runbook.as_deref(),
+        ack_url: ack.as_deref(),
     });
     let bucket = if settings.reminder_seconds > 0 {
         now / (settings.reminder_seconds * 1000)
@@ -461,8 +523,15 @@ fn incident_alerts(
         && !settings.emergency_disable_telegram
         && telegram_chat(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).is_some()
     {
-        let compact =
+        let mut compact =
             format_telegram_incident(&project.display_name, &monitor.display_name, notice);
+        if let Some(url) = ack
+            .as_deref()
+            .and_then(watchdog_core::ack_link::display_url)
+        {
+            compact.push('\n');
+            compact.push_str(&format!("Acknowledge · {url}"));
+        }
         drafts.push(draft(
             monitor,
             notice,

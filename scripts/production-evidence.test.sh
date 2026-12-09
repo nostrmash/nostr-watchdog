@@ -1,0 +1,87 @@
+#!/bin/sh
+# The collector against canned API responses. Nothing here contacts production.
+set -eu
+cd "$(dirname "$0")/.."
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+
+write_api() {
+  dir=$1
+  status=$2
+  success_at=$3
+  coverage=$4
+  fault=$5
+  mkdir -p "$dir"
+  printf '%s\n' "{\"sha\":\"$6\"}" >"$dir/deployment.json"
+  printf '%s\n' '{"live":true,"status":"ok"}' >"$dir/healthz.json"
+  printf '%s\n' '{"database":"ok","schema":"ok","configuration":"ok"}' >"$dir/readyz.json"
+  printf '%s\n' 'challenge' >"$dir/canonical.txt"
+  printf '%s\n' 'ok' >"$dir/workers_dev.txt"
+  printf '%s\n' '{"scripts":[{"name":"watchdog","crons":["* * * * *"]},{"name":"other","crons":["0 0 * * *"]}]}' >"$dir/schedules.json"
+  printf '%s\n' '{"names":["DB","MARMOT_SENDER"]}' >"$dir/bindings.json"
+  printf '%s\n' "{\"results\":[{\"job_name\":\"checks\",\"last_success_at\":$success_at,\"last_finished_at\":$success_at,\"last_error\":null,\"run_owner\":\"worker\"}]}" >"$dir/scheduler.json"
+  printf '%s\n' "{\"results\":[{\"monitor_id\":\"sfs-web\",\"status\":\"$status\",\"error_class\":\"\"}]}" >"$dir/monitors.json"
+  printf '%s\n' "{\"results\":[{\"monitor_id\":\"sfs-alby-hub\",\"coverage\":\"$coverage\",\"error_code\":\"feeds_not_fresh\"}]}" >"$dir/vendor.json"
+  if [ "$fault" = "yes" ]; then
+    printf '%s\n' '{"results":[{"updated_at":5000,"last_error":"schema_not_ready"}]}' >"$dir/dead.json"
+  else
+    printf '%s\n' '{"results":[{"updated_at":1000,"last_error":"relay timeout"}]}' >"$dir/dead.json"
+  fi
+}
+
+write_api "$root/before-api" healthy 1000 unavailable no abcdefabcdefabcdefabcdefabcdefabcdefabcd
+write_api "$root/after-api" down 5000 unavailable no abcdefabcdefabcdefabcdefabcdefabcdefabcd
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/before-api" "$root/before"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/after"
+# The two observations are different, and neither collect copied itself into both roles.
+before=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["monitors"][0]["status"])' "$root/before/observation.json")
+after=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["monitors"][0]["status"])' "$root/after/observation.json")
+test "$before" = "healthy"
+test "$after" = "down"
+test "$before" != "$after"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["vendorFeeds"][0]["coverage"]=="unavailable"' "$root/after/after.json"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["newDeployFaults"]==0 and body["available"] is True' "$root/after/dead_letters.json"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is True' "$root/after/scheduler.json"
+
+# A checks run that finished after the upload without a success does not pass.
+printf '%s\n' '{"results":[{"job_name":"checks","last_success_at":1000,"last_finished_at":5000,"last_error":"check_cycle_failed","run_owner":"worker"}]}' >"$root/after-api/scheduler.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/failed"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is False and body["failedAfterUpload"] is True' "$root/failed/scheduler.json"
+
+# A schema dead letter after the upload is counted. The raw error is not copied through as success.
+printf '%s\n' '{"results":[{"updated_at":5000,"last_error":"schema_not_ready panic token=secret"}]}' >"$root/after-api/dead.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/fault"
+python3 -c 'import json,sys; text=open(sys.argv[1]).read(); assert "secret" not in text and json.loads(text)["newDeployFaults"]==1' "$root/fault/dead_letters.json"
+
+# Missing authenticated reads stay unavailable.
+rm "$root/after-api/dead.json" "$root/after-api/scheduler.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/missing"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["available"] is False' "$root/missing/dead_letters.json"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["available"] is False' "$root/missing/scheduler.json"
+
+# Assemble the real before and after and confirm the verifier sees the difference
+# as an external outage, not a deploy failure. Vendor coverage was already incomplete.
+mkdir -p "$root/assembled"
+cp "$root/after/expected_sha" "$root/after/deployment_sha" "$root/after/healthz.json" \
+  "$root/after/readyz.json" "$root/after/schedules.json" "$root/after/bindings.json" \
+  "$root/after/scheduler.json" "$root/after/dead_letters.json" "$root/after/canonical.txt" \
+  "$root/after/workers_dev.txt" "$root/after/after.json" "$root/assembled/"
+# The failed scheduler overwrite above is not in after/. Use the first after collect.
+# Re-collect a clean after into assembled directly.
+write_api "$root/clean-api" down 5000 unavailable no abcdefabcdefabcdefabcdefabcdefabcdefabcd
+printf '%s\n' '{"monitors":[{"id":"sfs-web","status":"down","failureKind":"timeout"}],"vendorFeeds":[{"id":"sfs-alby-hub","coverage":"unavailable"}]}' >"$root/assembled/after.json"
+cp "$root/before/observation.json" "$root/assembled/baseline.json"
+# The clean scheduler from the first after run succeeded.
+cp "$root/after/scheduler.json" "$root/assembled/scheduler.json"
+out=$(sh scripts/verify-production.sh --fixture "$root/assembled")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "remote failure is not a rollback"
+printf '%s\n' "$out" | grep -q "operational warning: other also has cron triggers"
+printf '%s\n' "$out" | grep -q "coverage unavailable"
+
+echo "production evidence ok"

@@ -3,7 +3,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use watchdog_core::domain::{AlertDraft, DeliveryState, Destination};
 
-use crate::model::{ClaimOwnership, FailedAlert, OutboxLabels, OutboxRow, RetryMode, StoreError};
+use crate::model::{
+    ClaimOwnership, DeadLetterExport, FailedAlert, OutboxLabels, OutboxRow, RetryMode, StoreError,
+};
 use crate::request::{Completion, DeliveryFinish, OutboxClaim, TransportReport};
 use crate::sql;
 
@@ -277,6 +279,72 @@ impl SqliteStore {
         let mode = RetryMode::for_failed(Destination::parse(&destination), envelope.is_some());
         conn.execute(sql::outbox::REQUEUE_DEAD_LETTER, params![now, id])?;
         Ok(mode)
+    }
+
+    pub fn latest_outbox_state(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                sql::outbox::LATEST_DESTINATION,
+                params![destination],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn latest_destination_at(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                sql::outbox::LATEST_DESTINATION_AT,
+                params![destination],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn latest_project_delivery(
+        &self,
+        destination: &str,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                sql::outbox::LATEST_PROJECT,
+                params![destination, project_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn export_dead_letters(&self) -> Result<Vec<DeadLetterExport>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(sql::outbox::EXPORT_FAILED)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(DeadLetterExport {
+                    destination: row.get(0)?,
+                    state: row.get(1)?,
+                    message_state: row.get(2)?,
+                    attempt_count: row.get(3)?,
+                    message_attempts: row.get(4)?,
+                    push_attempts: row.get(5)?,
+                    updated_at: row.get(6)?,
+                    last_error: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {

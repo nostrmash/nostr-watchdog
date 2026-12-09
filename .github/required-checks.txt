@@ -1,0 +1,13 @@
+# Job names that must have concluded success for the exact SHA.
+# A skipped job does not count. Unrelated successes do not fill a missing name.
+client-and-tools
+rust
+coverage
+minimum-rust
+wasm-worker
+image
+image-arm64
+workerd
+native-marmot
+cloudflare-marmot
+Gitleaks

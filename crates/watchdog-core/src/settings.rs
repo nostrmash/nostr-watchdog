@@ -32,12 +32,16 @@ pub struct Settings {
     pub scheduler_stale_seconds: i64,
     pub transport_health_pending_seconds: i64,
     pub telegram_mode: TelegramMode,
+    /// An https URL of an external checker. Empty means no ping.
+    pub deadman_url: String,
     pub bootstrap: Vec<String>,
     pub github_api: String,
     pub private_network: bool,
     /// The DNS-over-HTTPS resolver that `dns` checks query.
     pub dns_resolver: String,
     pub runbook_base: Option<String>,
+    /// Public https origin for one-incident acknowledgement links. Empty leaves the links off.
+    pub ack_link_base: Option<String>,
     pub environment: String,
     pub marmot_enabled: bool,
     pub nip17_enabled: bool,
@@ -129,6 +133,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
         } else {
             TelegramMode::Dual
         },
+        deadman_url: deadman_url(&get("DEADMAN_URL")),
         bootstrap: get("BOOTSTRAP_RELAYS")
             .split(',')
             .map(str::trim)
@@ -153,6 +158,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
             }
         },
         runbook_base: https_origin(&get("RUNBOOK_BASE_URL")),
+        ack_link_base: crate::ack_link::ack_base(&get("ACK_LINK_BASE")),
         environment: {
             let value = get("ENVIRONMENT");
             if value.is_empty() {
@@ -244,6 +250,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "DELIVERY_CLAIM_MS",
     "SCHEDULER_STALE_SECONDS",
     "TELEGRAM_CRITICAL_MODE",
+    "DEADMAN_URL",
     "BOOTSTRAP_RELAYS",
     "MARMOT_BOOTSTRAP_RELAYS",
     "MARMOT_CONVERSATION_MODE",
@@ -260,6 +267,8 @@ pub const CONFIG_KEYS: &[&str] = &[
     "PUBLIC_STATUS_PAGE",
     "PUBLIC_STATUS_TITLE",
     "RUNBOOK_BASE_URL",
+    "ACK_LINK_BASE",
+    "ACK_LINK_SECRET",
     "ENVIRONMENT",
     "MARMOT_SYNC_SECONDS",
     "EMERGENCY_DISABLE_NIP17",
@@ -379,6 +388,21 @@ pub fn logical_notification_key(dedupe_key: &str) -> &str {
         }
         _ => dedupe_key,
     }
+}
+
+/// Accept only an https URL. Anything else, including http, is ignored.
+pub fn deadman_url(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with("https://") && raw.len() > "https://".len() {
+        raw.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// A ping is due only after this run recorded success and a URL is configured.
+pub fn deadman_due(recorded_success: bool, url: &str) -> bool {
+    recorded_success && !url.is_empty()
 }
 
 pub fn route_for(
@@ -669,6 +693,16 @@ pub fn fallback_required(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deadman_ping_needs_a_recorded_success_and_an_https_url() {
+        assert!(deadman_url("https://checks.example/ping/abc").starts_with("https://"));
+        assert!(deadman_url("http://checks.example/ping").is_empty());
+        assert!(deadman_url("").is_empty());
+        assert!(deadman_due(true, "https://checks.example/ping/abc"));
+        assert!(!deadman_due(false, "https://checks.example/ping/abc"));
+        assert!(!deadman_due(true, ""));
+    }
 
     fn settings(marmot: bool, nip17: bool) -> Settings {
         load_settings(|key| match key {

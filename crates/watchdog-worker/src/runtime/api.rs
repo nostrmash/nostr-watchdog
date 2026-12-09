@@ -82,6 +82,9 @@ pub(super) async fn api_request(
         (Method::Get, ["v1", "outbox", "failed"]) => {
             Some(ApiRequest::FailedOutbox { authorization })
         }
+        (Method::Get, ["v1", "outbox", "dead-letters"]) => {
+            Some(ApiRequest::ExportDeadLetters { authorization })
+        }
         (Method::Get, ["v1", "maintenance"]) => Some(ApiRequest::MaintenanceList { authorization }),
         (Method::Post, ["v1", "maintenance", id, "end"]) => Some(ApiRequest::MaintenanceEnd {
             authorization,
@@ -138,6 +141,14 @@ pub(super) async fn api_request(
         (Method::Get, ["v1", "outbox", id]) if *id != "failed" => Some(ApiRequest::Alert {
             authorization,
             id: (*id).to_string(),
+        }),
+        (Method::Get, ["a", token]) => Some(ApiRequest::AckLink {
+            token: (*token).to_string(),
+            post: false,
+        }),
+        (Method::Post, ["a", token]) => Some(ApiRequest::AckLink {
+            token: (*token).to_string(),
+            post: true,
         }),
         (Method::Post, ["v1", "outbox", id, "ack"]) => Some(ApiRequest::AcknowledgeAlert {
             authorization,

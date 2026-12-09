@@ -33,6 +33,7 @@ struct Feed<T> {
     value: Option<T>,
     fresh: bool,
     error_code: Option<&'static str>,
+    fetched_at: Option<i64>,
 }
 
 pub async fn run_update_cycle<S, H, N, C, G>(
@@ -242,8 +243,8 @@ async fn check_vendor<S: OperationalStore, H: HttpClient>(
     let previous = store.read_version(&monitor.id).await?;
     let release_state = source_state(&releases);
     let advisory_state = source_state(&advisories);
-    let release_fresh = release_state == "fresh";
-    let advisory_fresh = advisory_state == "fresh";
+    let release_fresh = feed_current(&releases, now);
+    let advisory_fresh = feed_current(&advisories, now);
     let latest = if release_fresh {
         releases
             .value
@@ -518,6 +519,15 @@ fn source_failures(state: &str, rate_limited: bool, previous: i64) -> i64 {
     }
 }
 
+const FEED_FRESH_MS: i64 = 2 * 3_600_000;
+
+fn feed_current<T>(feed: &Feed<T>, now: i64) -> bool {
+    source_state(feed) == "fresh"
+        && feed
+            .fetched_at
+            .is_some_and(|at| now.saturating_sub(at) <= FEED_FRESH_MS)
+}
+
 fn source_state<T>(feed: &Feed<T>) -> &'static str {
     if feed.fresh && feed.value.is_some() {
         "fresh"
@@ -571,10 +581,16 @@ fn vendor_error<T, U>(
     if coverage == "complete" {
         return None;
     }
-    if release_feed.error_code == Some("rate_limited")
-        || advisory_feed.error_code == Some("rate_limited")
+    for code in [release_feed.error_code, advisory_feed.error_code]
+        .into_iter()
+        .flatten()
     {
-        return Some("rate_limited");
+        if matches!(
+            code,
+            "rate_limited" | "permission_denied" | "timeout" | "response_too_large"
+        ) {
+            return Some(code);
+        }
     }
     if coverage == "policy_only" || coverage == "unavailable" {
         return Some(
@@ -647,6 +663,7 @@ where
                 .and_then(|row| decode(row.payload_json.as_deref())),
             fresh: false,
             error_code: Some("rate_limited"),
+            fetched_at: cache.as_ref().map(|row| row.fetched_at),
         });
     }
     let path = format!("/repos/{owner}/{repo}/{query}");
@@ -660,16 +677,31 @@ where
     )
     .await;
     match fetched {
-        Github::NotModified => Ok(Feed {
-            value: cache
+        Github::NotModified => {
+            let value = cache
                 .as_ref()
-                .and_then(|row| decode(row.payload_json.as_deref())),
-            fresh: cache
-                .as_ref()
-                .and_then(|row| row.payload_json.as_ref())
-                .is_some(),
-            error_code: None,
-        }),
+                .and_then(|row| decode(row.payload_json.as_deref()));
+            let fresh = value.is_some();
+            if fresh {
+                store
+                    .write_upstream(
+                        key,
+                        &UpstreamRow {
+                            etag: cache.as_ref().and_then(|row| row.etag.clone()),
+                            payload_json: cache.as_ref().and_then(|row| row.payload_json.clone()),
+                            fetched_at: now,
+                            rate_limited_until: None,
+                        },
+                    )
+                    .await?;
+            }
+            Ok(Feed {
+                value,
+                fresh,
+                error_code: None,
+                fetched_at: Some(now),
+            })
+        }
         Github::RateLimited(retry_at) => {
             store
                 .write_upstream(
@@ -683,22 +715,27 @@ where
                 )
                 .await?;
             Ok(Feed {
-                value: cache.and_then(|row| decode(row.payload_json.as_deref())),
+                value: cache
+                    .as_ref()
+                    .and_then(|row| decode(row.payload_json.as_deref())),
                 fresh: false,
                 error_code: Some("rate_limited"),
+                fetched_at: cache.as_ref().map(|row| row.fetched_at),
             })
         }
-        Github::Unavailable => Ok(Feed {
-            value: cache.and_then(|row| decode(row.payload_json.as_deref())),
-            fresh: false,
-            error_code: Some("unavailable"),
-        }),
+        Github::PermissionDenied => Ok(kept_cache(&cache, "permission_denied")),
+        Github::TooLarge => Ok(kept_cache(&cache, "response_too_large")),
+        Github::Timeout => Ok(kept_cache(&cache, "timeout")),
+        Github::Unavailable => Ok(kept_cache(&cache, "unavailable")),
         Github::Ok { etag, body } => {
             let Some(parsed) = parse(&body) else {
                 return Ok(Feed {
-                    value: cache.and_then(|row| decode(row.payload_json.as_deref())),
+                    value: cache
+                        .as_ref()
+                        .and_then(|row| decode(row.payload_json.as_deref())),
                     fresh: false,
                     error_code: Some("unavailable"),
+                    fetched_at: cache.as_ref().map(|row| row.fetched_at),
                 });
             };
             store
@@ -716,8 +753,23 @@ where
                 value: Some(parsed),
                 fresh: true,
                 error_code: None,
+                fetched_at: Some(now),
             })
         }
+    }
+}
+
+fn kept_cache<T: serde::de::DeserializeOwned>(
+    cache: &Option<UpstreamRow>,
+    error_code: &'static str,
+) -> Feed<T> {
+    Feed {
+        value: cache
+            .as_ref()
+            .and_then(|row| decode(row.payload_json.as_deref())),
+        fresh: false,
+        error_code: Some(error_code),
+        fetched_at: cache.as_ref().map(|row| row.fetched_at),
     }
 }
 
@@ -725,10 +777,49 @@ enum Github {
     Ok { etag: Option<String>, body: Value },
     NotModified,
     RateLimited(Option<i64>),
+    PermissionDenied,
+    TooLarge,
+    Timeout,
     Unavailable,
 }
 
+fn smaller_page(path: &str) -> Option<String> {
+    for (from, to) in [("per_page=20", "per_page=5"), ("per_page=5", "per_page=1")] {
+        if path.contains(from) {
+            return Some(path.replace(from, to));
+        }
+    }
+    None
+}
+
 async fn request_github<H: HttpClient>(
+    api_base: &str,
+    path: &str,
+    token: &str,
+    etag: Option<&str>,
+    timeout_ms: i64,
+    http: &H,
+) -> Github {
+    let mut path = path.to_string();
+    let mut result = request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
+    if matches!(result, Github::PermissionDenied) && !token.is_empty() {
+        // A rejected token must not hide the public release list.
+        result = request_github_once(api_base, &path, "", etag, timeout_ms, http).await;
+    }
+    while matches!(result, Github::TooLarge) {
+        let Some(next) = smaller_page(&path) else {
+            break;
+        };
+        path = next;
+        result = request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
+        if matches!(result, Github::PermissionDenied) && !token.is_empty() {
+            result = request_github_once(api_base, &path, "", etag, timeout_ms, http).await;
+        }
+    }
+    result
+}
+
+async fn request_github_once<H: HttpClient>(
     api_base: &str,
     path: &str,
     token: &str,
@@ -763,7 +854,7 @@ async fn request_github<H: HttpClient>(
     if !token.is_empty() {
         headers.insert("authorization".to_string(), format!("Bearer {token}"));
     }
-    let Ok(response) = http
+    let response = match http
         .send(ProbeRequest {
             method: "GET",
             url: url.to_string(),
@@ -773,26 +864,52 @@ async fn request_github<H: HttpClient>(
             allow_private: false,
         })
         .await
-    else {
-        return Github::Unavailable;
+    {
+        Ok(response) => response,
+        Err(error) => return transport_class(&error),
     };
     classify_github(response)
 }
 
+fn transport_class(error: &str) -> Github {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline") {
+        Github::Timeout
+    } else {
+        Github::Unavailable
+    }
+}
+
+fn github_limited(response: &ProbeResponse) -> bool {
+    response.status == 429
+        || (response.status == 403
+            && (response.headers.contains_key("retry-after")
+                || response
+                    .headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|value| value.trim() == "0")))
+}
+
 fn classify_github(response: ProbeResponse) -> Github {
+    if response.too_large {
+        return Github::TooLarge;
+    }
     if response.status == 304 {
         return Github::NotModified;
     }
-    if (300..400).contains(&response.status) || response.too_large {
+    if (300..400).contains(&response.status) {
         return Github::Unavailable;
     }
-    if response.status == 403 || response.status == 429 {
+    if github_limited(&response) {
         let retry_at = response
             .headers
             .get("x-ratelimit-reset")
             .and_then(|value| value.parse::<i64>().ok())
             .map(|seconds| seconds * 1000);
         return Github::RateLimited(retry_at);
+    }
+    if response.status == 401 || response.status == 403 {
+        return Github::PermissionDenied;
     }
     if !(200..300).contains(&response.status) {
         return Github::Unavailable;
@@ -1088,6 +1205,121 @@ fn security_alerts(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    #[test]
+    fn github_replies_keep_their_status_class() {
+        let reply = |status, headers: &[(&str, &str)], body: &str| ProbeResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+            too_large: false,
+        };
+        assert!(matches!(
+            classify_github(reply(200, &[], "[]")),
+            Github::Ok { .. }
+        ));
+        assert!(matches!(
+            classify_github(reply(304, &[], "")),
+            Github::NotModified
+        ));
+        assert!(matches!(
+            classify_github(reply(401, &[], "Bearer secret-token")),
+            Github::PermissionDenied
+        ));
+        assert!(matches!(
+            classify_github(reply(403, &[("x-ratelimit-remaining", "0")], "slow")),
+            Github::RateLimited(_)
+        ));
+        assert!(matches!(
+            classify_github(reply(403, &[], "forbidden")),
+            Github::PermissionDenied
+        ));
+        assert!(matches!(
+            classify_github(reply(429, &[("retry-after", "30")], "")),
+            Github::RateLimited(_)
+        ));
+        assert!(matches!(
+            transport_class("deadline exceeded"),
+            Github::Timeout
+        ));
+        let stale = Feed::<Value> {
+            value: Some(Value::Array(Vec::new())),
+            fresh: false,
+            error_code: Some("rate_limited"),
+            fetched_at: Some(1),
+        };
+        assert_ne!(source_state(&stale), "fresh");
+        assert_eq!(
+            coverage_for(true, false, false, SecurityStatus::Unknown),
+            "unavailable"
+        );
+        let mut huge = reply(200, &[], "[]");
+        huge.too_large = true;
+        assert!(matches!(classify_github(huge), Github::TooLarge));
+        assert_eq!(
+            smaller_page("/repos/getAlby/hub/releases?per_page=20").as_deref(),
+            Some("/repos/getAlby/hub/releases?per_page=5")
+        );
+    }
+
+    struct FallbackHttp {
+        calls: std::cell::RefCell<Vec<(String, bool)>>,
+    }
+
+    impl HttpClient for FallbackHttp {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            let authed = request.headers.contains_key("authorization");
+            self.calls.borrow_mut().push((request.url.clone(), authed));
+            if request.url.contains("per_page=20") {
+                return Ok(ProbeResponse {
+                    status: 200,
+                    headers: std::collections::HashMap::new(),
+                    body: Vec::new(),
+                    too_large: true,
+                });
+            }
+            if authed {
+                return Ok(ProbeResponse {
+                    status: 401,
+                    headers: std::collections::HashMap::new(),
+                    body: b"token-must-not-be-stored".to_vec(),
+                    too_large: false,
+                });
+            }
+            Ok(ProbeResponse {
+                status: 200,
+                headers: std::collections::HashMap::new(),
+                body: b"[]".to_vec(),
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_and_an_oversized_list_fall_back_to_a_public_page() {
+        let http = FallbackHttp {
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let result = request_github(
+            "https://api.github.com",
+            "/repos/getAlby/hub/releases?per_page=20",
+            "super-secret-token",
+            None,
+            1_000,
+            &http,
+        )
+        .await;
+        assert!(matches!(result, Github::Ok { .. }));
+        let calls = http.calls.borrow().clone();
+        assert!(calls
+            .iter()
+            .any(|(url, authed)| url.contains("per_page=5") && !authed));
+        let text = format!("{calls:?}");
+        assert!(!text.contains("super-secret-token"));
+    }
 
     use watchdog_core::settings::load_settings;
     use watchdog_store::{CheckCommit, OutboxRow, SqliteStore};

@@ -231,6 +231,13 @@ pub(crate) async fn overview<S: OperationalStore>(
     } else {
         None
     };
+    let mut vendors = Vec::new();
+    for monitor in monitors() {
+        match store.read_vendor(monitor.id.as_ref()).await {
+            Ok(row) => vendors.push(row),
+            Err(_) => return json_response(503, json!({"error": "monitors_unavailable"})),
+        }
+    }
     let monitors: Vec<Value> = monitors()
         .iter()
         .map(|monitor| {
@@ -262,6 +269,17 @@ pub(crate) async fn overview<S: OperationalStore>(
                 "latencyMs": gauge.and_then(|gauge| gauge.last_latency_ms),
                 "consecutiveFailures": gauge.map_or(0, |gauge| gauge.consecutive_failures),
                 "errorClass": gauge.and_then(|gauge| gauge.last_error_class.as_deref()),
+                "security": vendors.iter().find_map(|row| {
+                    let row = row.as_ref()?;
+                    (row.monitor_id == monitor.id.as_ref()).then(|| json!({
+                        "coverage": row.coverage,
+                        "errorCode": row.error_code,
+                        "advisoriesCheckedAt": row.advisories_checked_at,
+                        "releasesCheckedAt": row.releases_checked_at,
+                        "advisoriesStale": row.advisories_stale,
+                        "releasesStale": row.releases_stale,
+                    }))
+                }),
             });
             if let Some(daily) = &daily {
                 value["uptime"] = daily.windows(&monitor.id);

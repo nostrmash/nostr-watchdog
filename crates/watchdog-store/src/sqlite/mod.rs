@@ -11,8 +11,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use watchdog_core::domain::Destination;
 
 use crate::model::{
-    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
-    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
+    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, DeadLetterExport,
+    FailedAlert, HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
     MarmotProjectRow, MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode,
     StoreError, UpstreamRow, VersionRow,
 };
@@ -95,24 +95,34 @@ impl SqliteStore {
 
     fn migrate(&self) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
+        let ledger_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if ledger_exists {
+            let applied = applied_ids(&conn)?;
+            // An unknown id stops startup before this open writes SQL.
+            crate::schema::startup_plan(&applied)
+                .map_err(|error| StoreError::Database(error.to_string()))?;
+        }
         conn.execute_batch(sql::migration::CREATE_LEDGER)?;
+        // Only required migrations. Forward-compatible ids are known and are
+        // not in MIGRATIONS, so startup does not apply them.
+        let applied = applied_ids(&conn)?;
         for (id, sql) in crate::schema::MIGRATIONS {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let exists: bool = tx
-                .query_row(
-                    "SELECT 1 FROM schema_migrations WHERE id = ?1",
-                    params![id],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
-            if !exists {
-                tx.execute_batch(sql)?;
-                tx.execute(
-                    "INSERT INTO schema_migrations (id, applied_at) VALUES (?1, ?2)",
-                    params![id, 0],
-                )?;
+            if !crate::schema::apply_on_open(crate::schema::MigrationRole::Required, id, &applied) {
+                continue;
             }
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (id, applied_at) VALUES (?1, ?2)",
+                params![id, 0],
+            )?;
             tx.commit()?;
         }
         validate_open_schema(&conn)?;
@@ -278,6 +288,28 @@ impl OperationalStore for SqliteStore {
     }
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
         SqliteStore::list_failed(self)
+    }
+    async fn latest_outbox_state(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        SqliteStore::latest_outbox_state(self, destination)
+    }
+    async fn latest_destination_at(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        SqliteStore::latest_destination_at(self, destination)
+    }
+    async fn latest_project_delivery(
+        &self,
+        destination: &str,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        SqliteStore::latest_project_delivery(self, destination, project_id)
+    }
+    async fn export_dead_letters(&self) -> Result<Vec<DeadLetterExport>, StoreError> {
+        SqliteStore::export_dead_letters(self)
     }
     async fn save_relay_cache(
         &self,
@@ -463,6 +495,13 @@ impl OperationalStore for SqliteStore {
 
 fn logical_notification_id(dedupe_key: &str) -> String {
     watchdog_core::settings::logical_notification_key(dedupe_key).to_string()
+}
+
+fn applied_ids(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare("SELECT id FROM schema_migrations")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from)
 }
 
 fn validate_open_schema(conn: &Connection) -> Result<(), StoreError> {

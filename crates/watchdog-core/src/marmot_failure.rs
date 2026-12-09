@@ -137,6 +137,19 @@ impl Failure {
     }
 }
 
+/// A failed row reduced to counters and an error code. The raw error is
+/// used only to recognize a stored failure. Anything else is `unclassified`.
+pub fn dead_letter_code(value: Option<&str>) -> String {
+    value
+        .and_then(Failure::from_stored)
+        .map(Failure::code_string)
+        .unwrap_or_else(|| "unclassified".to_string())
+}
+
+pub fn dead_letter_document(rows: &[serde_json::Value]) -> serde_json::Value {
+    serde_json::json!({ "deadLetters": rows })
+}
+
 pub fn public_error(value: Option<&str>) -> Option<String> {
     let value = value?;
     Some(Failure::from_stored(value).map_or_else(|| value.to_owned(), Failure::code_string))
@@ -146,6 +159,25 @@ pub fn public_error(value: Option<&str>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_dead_letter_export_drops_a_secret_bearing_error() {
+        let secret = "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq Bearer abc";
+        assert_eq!(dead_letter_code(Some(secret)), "unclassified");
+        let document = dead_letter_document(&[json!({
+            "destination": "marmot",
+            "messageState": "failed",
+            "attemptCount": 3,
+            "messageAttempts": 2,
+            "pushAttempts": 1,
+            "updatedAt": 1,
+            "errorCode": dead_letter_code(Some(secret)),
+        })]);
+        let text = document.to_string();
+        assert!(!text.contains("nsec1"));
+        assert!(!text.contains("Bearer"));
+        assert!(text.contains("unclassified"));
+    }
 
     #[test]
     fn consumes_only_allowlisted_failure_for_the_correlated_operation() {

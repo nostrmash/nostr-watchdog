@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use serde_json::{json, Value};
 use uuid::Uuid;
 use watchdog_core::catalog::{known_project, monitor_by_id, project_by_id, project_recipient};
@@ -47,6 +49,9 @@ pub enum ApiRequest {
     FailedOutbox {
         authorization: Option<String>,
     },
+    ExportDeadLetters {
+        authorization: Option<String>,
+    },
     RetryOutbox {
         authorization: Option<String>,
         id: String,
@@ -64,6 +69,11 @@ pub enum ApiRequest {
     AcknowledgeAlert {
         authorization: Option<String>,
         id: String,
+    },
+    /// A scoped acknowledgement link. `post` is the confirmation; GET never acknowledges.
+    AckLink {
+        token: String,
+        post: bool,
     },
     Onboard {
         authorization: Option<String>,
@@ -242,6 +252,9 @@ where
         ApiRequest::FailedOutbox { authorization } => {
             failed(store, get, authorization.as_deref()).await
         }
+        ApiRequest::ExportDeadLetters { authorization } => {
+            export_dead_letters(store, get, authorization.as_deref()).await
+        }
         ApiRequest::RetryOutbox { authorization, id } => {
             retry(store, get, authorization.as_deref(), &id, now).await
         }
@@ -268,6 +281,7 @@ where
         ApiRequest::AcknowledgeAlert { authorization, id } => {
             acknowledge_alert(store, get, authorization.as_deref(), &id, now).await
         }
+        ApiRequest::AckLink { token, post } => ack_link(store, get, &token, post, now).await,
         ApiRequest::Onboard {
             authorization,
             body,
@@ -687,6 +701,14 @@ async fn marmot_diagnostic<S: OperationalStore>(
     )
 }
 
+fn telegram_evidence_floor(now: i64, operator_generation: Option<i64>) -> i64 {
+    static FLOOR: OnceLock<i64> = OnceLock::new();
+    let started = *FLOOR.get_or_init(|| now);
+    operator_generation
+        .map(|value| value.max(started))
+        .unwrap_or(started)
+}
+
 async fn ready<S: OperationalStore>(
     store: &S,
     settings: &Settings,
@@ -705,20 +727,46 @@ async fn ready<S: OperationalStore>(
     let Ok((pending, recent)) = store.count_delivery_pressure(now).await else {
         return json_response(503, json!({"ready": false, "error": "outbox_unavailable"}));
     };
+    let operator_generation = {
+        let raw = get("TELEGRAM_CREDENTIAL_GENERATION").trim().to_string();
+        if raw.is_empty() {
+            None
+        } else {
+            raw.parse::<i64>().ok()
+        }
+    };
+    // The first observation in this process is the floor. An operator
+    // generation can only move it later. A stored row from before that
+    // floor is not evidence for the current token or chat map.
+    let not_before = telegram_evidence_floor(now, operator_generation);
+    let evidence = |state: String, error: Option<String>, updated_at: i64| {
+        watchdog_core::readiness::credential_evidence(
+            watchdog_core::readiness::telegram_send(Some(&state), error.as_deref()),
+            updated_at,
+            not_before,
+        )
+    };
     let projects = watchdog_core::catalog::projects();
-    let mut marmot_projects = projects
-        .iter()
-        .filter(|project| watchdog_core::settings::marmot_enabled_for(settings, get, &project.id))
-        .peekable();
-    let marmot_requested = marmot_projects.peek().is_some();
-    let marmot_state = if !marmot_requested {
-        "disabled"
-    } else if !marmot_supported {
-        "unavailable"
-    } else if !marmot_projects.all(|project| valid_project_identity(project, get)) {
-        "unconfigured"
-    } else {
-        "unknown"
+    // The peekable iterator must not be alive across a later await. Axum
+    // requires the route future to be Send.
+    let (marmot_requested, marmot_state) = {
+        let mut marmot_projects = projects
+            .iter()
+            .filter(|project| {
+                watchdog_core::settings::marmot_enabled_for(settings, get, &project.id)
+            })
+            .peekable();
+        let marmot_requested = marmot_projects.peek().is_some();
+        let marmot_state = if !marmot_requested {
+            "disabled"
+        } else if !marmot_supported {
+            "unavailable"
+        } else if !marmot_projects.all(|project| valid_project_identity(project, get)) {
+            "unconfigured"
+        } else {
+            "unknown"
+        };
+        (marmot_requested, marmot_state)
     };
     let destinations = destination_flags(
         settings,
@@ -726,6 +774,70 @@ async fn ready<S: OperationalStore>(
         &watchdog_core::catalog::enabled_monitors(get),
         marmot_supported,
     );
+    let chats = get("TELEGRAM_CHAT_IDS");
+    let mut explicit = Vec::new();
+    let mut effective = Vec::new();
+    for project in watchdog_core::catalog::projects() {
+        let key = format!(
+            "NOTIFY_{}_TELEGRAM",
+            project.id.to_ascii_uppercase().replace('-', "_")
+        );
+        let override_value = get(&key);
+        let explicitly_on = watchdog_core::readiness::telegram_notify_requests(&override_value);
+        let explicitly_off = matches!(
+            override_value.trim().to_ascii_lowercase().as_str(),
+            "false" | "off" | "disabled"
+        );
+        if explicitly_on {
+            explicit.push(project.id.as_ref().to_string());
+        }
+        if explicitly_off || settings.emergency_disable_telegram {
+            continue;
+        }
+        let critical = route_for(settings, get, project.id.as_ref(), Severity::Critical).telegram;
+        let drafted = settings.telegram_mode == TelegramMode::Dual
+            && critical
+            && watchdog_core::catalog::telegram_chat(&chats, project.id.as_ref()).is_some();
+        // The same predicate that creates a Telegram alert. One project's
+        // delivery is never applied to a project that would not receive one.
+        if drafted || explicitly_on {
+            effective.push(project.id.as_ref().to_string());
+        }
+    }
+    let chat_map = if explicit.is_empty() {
+        watchdog_core::readiness::classify_chat_map(&chats)
+    } else {
+        watchdog_core::readiness::chats_for_projects(
+            &chats,
+            &explicit.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    };
+    let route_requested = !explicit.is_empty()
+        || !effective.is_empty()
+        || !matches!(chat_map, watchdog_core::readiness::ChatMap::Absent);
+    let last_send = if effective.is_empty() {
+        watchdog_core::readiness::TelegramSend::None
+    } else {
+        let mut sends = Vec::new();
+        for project in &effective {
+            match store.latest_project_delivery("telegram", project).await {
+                Ok(Some((state, error, updated_at))) => {
+                    sends.push(evidence(state, error, updated_at));
+                }
+                _ => sends.push(watchdog_core::readiness::TelegramSend::None),
+            }
+        }
+        watchdog_core::readiness::combine_project_sends(&sends)
+    };
+    let (telegram_state, telegram_blocks) =
+        watchdog_core::readiness::assess_telegram(watchdog_core::readiness::TelegramFacts {
+            token_present: !get("TELEGRAM_BOT_TOKEN").is_empty(),
+            chat_map,
+            route_requested,
+            emergency_disable: settings.emergency_disable_telegram,
+            last_send,
+        });
+    let telegram = (telegram_state, telegram_blocks);
     let input = watchdog_core::readiness::ReadinessInput {
         database_ok: last_success.is_ok(),
         schema_ok: last_success.is_ok(),
@@ -735,8 +847,8 @@ async fn ready<S: OperationalStore>(
         scheduler_stale_after_ms: settings.scheduler_stale_seconds * 1_000,
         nip17_enabled: settings.alerts_enabled && destinations.nip17_required,
         nip17_ready: destinations.nostr_ready,
-        telegram_enabled: !get("TELEGRAM_BOT_TOKEN").is_empty(),
-        telegram_ready: !settings.emergency_disable_telegram,
+        telegram_state: telegram.0,
+        telegram_blocks: telegram.1,
         marmot_enabled: marmot_requested,
         marmot_state,
         push_tokens: if marmot_requested {
@@ -911,6 +1023,41 @@ impl MarmotControl for UnconnectedMarmot {
             available: false,
             dependency: "marmot transport is not connected on this build",
         }
+    }
+}
+
+async fn export_dead_letters<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    authorization: Option<&str>,
+) -> ApiResponse {
+    if let Some(response) = authorize(get, authorization, false) {
+        return response;
+    }
+    match store.export_dead_letters().await {
+        Ok(rows) => {
+            let rows = rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "destination": row.destination,
+                        "messageState": row.message_state,
+                        "attemptCount": row.attempt_count,
+                        "messageAttempts": row.message_attempts,
+                        "pushAttempts": row.push_attempts,
+                        "updatedAt": row.updated_at,
+                        "errorCode": watchdog_core::marmot_failure::dead_letter_code(
+                            row.last_error.as_deref()
+                        ),
+                    })
+                })
+                .collect::<Vec<_>>();
+            json_response(
+                200,
+                watchdog_core::marmot_failure::dead_letter_document(&rows),
+            )
+        }
+        Err(_) => json_response(503, json!({"error":"outbox_unavailable"})),
     }
 }
 
@@ -1207,6 +1354,59 @@ async fn relays<S: OperationalStore>(
                 "error": "discovery_required",
             }),
         ),
+    }
+}
+
+async fn ack_link<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    token: &str,
+    post: bool,
+    now: i64,
+) -> ApiResponse {
+    use watchdog_core::ack_link::{self, PageKind};
+    if ack_link::ack_base(&get("ACK_LINK_BASE")).is_none() || get("ACK_LINK_SECRET").len() < 16 {
+        return json_response(404, json!({"error": "not_found"}));
+    }
+    let Some(grant) = ack_link::open(&get("ACK_LINK_SECRET"), token, now) else {
+        return ack_page(403, PageKind::Unavailable);
+    };
+    let open = store
+        .open_incident_control(&grant.incident_id, None)
+        .await
+        .ok()
+        .flatten();
+    if !post {
+        return match open {
+            Some((_, false)) => ack_page(200, PageKind::Confirm),
+            Some((_, true)) => ack_page(200, PageKind::Acknowledged),
+            None => ack_page(410, PageKind::Unavailable),
+        };
+    }
+    match store.ack_incident(&grant.incident_id, now).await {
+        Ok(true) => ack_page(200, PageKind::Acknowledged),
+        _ => ack_page(409, PageKind::Unavailable),
+    }
+}
+
+fn ack_page(status: u16, kind: watchdog_core::ack_link::PageKind) -> ApiResponse {
+    let html = watchdog_core::ack_link::page(kind);
+    ApiResponse {
+        status,
+        body: Value::Null,
+        body_bytes: html.into_bytes(),
+        signature: None,
+        content_type: crate::ui::HTML_CONTENT_TYPE,
+        headers: vec![
+            (
+                "content-security-policy",
+                "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+                    .to_string(),
+            ),
+            ("x-content-type-options", "nosniff".to_string()),
+            ("referrer-policy", "no-referrer".to_string()),
+            ("cache-control", "no-store".to_string()),
+        ],
     }
 }
 

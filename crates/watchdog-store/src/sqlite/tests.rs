@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use watchdog_core::domain::{
     AlertClass, AlertDraft, DeliveryState, Destination, IncidentKind, MonitorStatus, NoticeEvent,
     Severity,
@@ -13,6 +13,87 @@ use super::*;
 use crate::ClaimKind;
 use watchdog_core::domain::{check_result, Notice};
 use watchdog_core::transition::{transition, TransitionInput};
+
+#[test]
+fn an_unknown_ledger_id_is_refused_before_startup_writes_a_migration() {
+    let store = SqliteStore::memory().unwrap();
+    let version = crate::schema::SCHEMA_VERSION;
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = ?1",
+            params![version],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (id, applied_at) VALUES ('0099_unknown', 0)",
+            [],
+        )
+        .unwrap();
+    }
+    let error = store.migrate().unwrap_err();
+    assert!(error.to_string().contains("schema_unsupported"), "{error}");
+    let conn = store.lock().unwrap();
+    let restored: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE id = ?1",
+            params![version],
+            |_| Ok(true),
+        )
+        .optional()
+        .unwrap()
+        .unwrap_or(false);
+    assert!(!restored);
+}
+
+#[test]
+fn telegram_delivery_evidence_is_stored_per_project() {
+    let store = SqliteStore::memory().unwrap();
+    for (id, project, updated) in [("a", "shop", 10_i64), ("b", "other", 20)] {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO alert_outbox (
+                    id, alert_class, monitor_id, project_id, dedupe_key, destination, severity,
+                    state, payload_text, attempt_count, next_attempt_at, created_at, updated_at
+                ) VALUES (?1, 'incident', 'sfs-web', ?2, ?1, 'telegram', 'critical', 'sent', 'x', 0, ?3, ?3, ?3)",
+                params![id, project, updated],
+            )
+            .unwrap();
+    }
+    let shop = store
+        .latest_project_delivery("telegram", "shop")
+        .unwrap()
+        .unwrap();
+    let other = store
+        .latest_project_delivery("telegram", "other")
+        .unwrap()
+        .unwrap();
+    assert_eq!(shop.2, 10);
+    assert_eq!(other.2, 20);
+    assert_eq!(
+        store.latest_destination_at("telegram").unwrap().unwrap().2,
+        20
+    );
+}
+
+#[test]
+fn opening_again_does_not_apply_a_second_copy() {
+    let store = SqliteStore::memory().unwrap();
+    let count = |store: &SqliteStore| -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let before = count(&store);
+    store.migrate().unwrap();
+    assert_eq!(count(&store), before);
+}
 
 #[test]
 fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() {

@@ -288,6 +288,32 @@ impl OperationalStore for D1Store<'_> {
         D1Store::list_failed(self).await
     }
 
+    async fn latest_outbox_state(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        D1Store::latest_outbox_state(self, destination).await
+    }
+    async fn latest_destination_at(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        D1Store::latest_destination_at(self, destination).await
+    }
+    async fn latest_project_delivery(
+        &self,
+        destination: &str,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError> {
+        D1Store::latest_project_delivery(self, destination, project_id).await
+    }
+
+    async fn export_dead_letters(
+        &self,
+    ) -> Result<Vec<watchdog_store::DeadLetterExport>, StoreError> {
+        D1Store::export_dead_letters(self).await
+    }
+
     async fn save_relay_cache(
         &self,
         pubkey: &str,

@@ -104,6 +104,23 @@ pub trait OperationalStore {
         silence_until: Option<i64>,
     ) -> Result<Option<(String, bool)>, StoreError>;
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError>;
+    async fn latest_outbox_state(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError>;
+    /// Newest row for one destination, with `updated_at`.
+    async fn latest_destination_at(
+        &self,
+        destination: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError>;
+    /// Newest row for one destination and one project. Health is not shared
+    /// across projects.
+    async fn latest_project_delivery(
+        &self,
+        destination: &str,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, i64)>, StoreError>;
+    async fn export_dead_letters(&self) -> Result<Vec<crate::model::DeadLetterExport>, StoreError>;
     async fn save_relay_cache(
         &self,
         pubkey: &str,

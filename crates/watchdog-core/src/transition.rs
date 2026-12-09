@@ -27,6 +27,14 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
         .observed_version
         .clone()
         .or(memory.observed_version.clone());
+    if input.result.error_class.as_deref() == Some(crate::locations::REGIONAL) {
+        return record_regional(&mut memory, &input);
+    }
+    if input.result.error_class.as_deref() == Some(crate::locations::UNCONFIRMED)
+        && input.result.status == MonitorStatus::Unknown
+    {
+        return record_unconfirmed(&mut memory, &input);
+    }
     if input.result.status == MonitorStatus::Unknown {
         return apply_unknown(&mut memory, &input);
     }
@@ -35,6 +43,9 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
     memory.consecutive_unknowns = 0;
     memory.unknown_since = None;
     memory.last_unknown_reason = None;
+    if input.result.error_class.as_deref() == Some(crate::locations::UNCONFIRMED) {
+        memory.last_unknown_reason = Some(input.result.summary.clone());
+    }
     if input.result.status == MonitorStatus::Healthy {
         memory.status = MonitorStatus::Healthy;
         memory.consecutive_successes += 1;
@@ -162,6 +173,48 @@ pub fn transition(input: TransitionInput<'_>) -> TransitionResult {
         }
     }
     done(memory, notices)
+}
+
+fn record_regional(memory: &mut MonitorMemory, input: &TransitionInput<'_>) -> TransitionResult {
+    memory.status = MonitorStatus::Degraded;
+    memory.consecutive_successes = 0;
+    memory.consecutive_failures = 0;
+    memory.failure_kind = None;
+    memory.consecutive_unknowns = 0;
+    memory.unknown_since = None;
+    memory.last_unknown_reason = None;
+    let mut notices = Vec::new();
+    close_integrity(memory, &mut notices, input.now, &input.result.summary);
+    if let Some(incident) = memory.open_incident.take() {
+        notices.push(notice(
+            NoticeEvent::Close,
+            &incident,
+            input.result.summary.clone(),
+            input.now,
+            MonitorStatus::Degraded,
+        ));
+    }
+    done(memory.clone(), notices)
+}
+
+fn record_unconfirmed(memory: &mut MonitorMemory, input: &TransitionInput<'_>) -> TransitionResult {
+    let mut notices = Vec::new();
+    if let Some(incident) = memory.open_incident.take() {
+        notices.push(notice(
+            NoticeEvent::Close,
+            &incident,
+            input.result.summary.clone(),
+            input.now,
+            MonitorStatus::Unknown,
+        ));
+    }
+    let mut result = apply_unknown(memory, input);
+    if !notices.is_empty() {
+        notices.append(&mut result.notices);
+        result.notices = notices;
+        result.notice = primary_notice(&result.notices);
+    }
+    result
 }
 
 fn apply_unknown(memory: &mut MonitorMemory, input: &TransitionInput<'_>) -> TransitionResult {
@@ -506,6 +559,7 @@ mod tests {
             reason: "failed token=abc nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
             observed_version: None,
             runbook_url: None,
+            ack_url: None,
         });
         assert!(!text.contains("nsec1"));
         assert!(!text.contains("token=abc"));

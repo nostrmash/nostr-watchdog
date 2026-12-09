@@ -1,0 +1,355 @@
+name: Deploy production
+
+# The only production upload path. Workers Builds must not deploy this
+# Worker. The job uploads the qualified SHA, not whatever main points at
+# when a later step starts. It queues on watchdog-production so two deploys
+# cannot overlap. A real upload happens only when the repository variable
+# WATCHDOG_PRODUCTION_DEPLOY is true, after this workflow has been proven.
+on:
+  workflow_run:
+    workflows: ["CI", "Secret scan"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Commit to deploy
+        required: true
+        type: string
+      emergency:
+        description: Explicit emergency deploy. A normal dispatch cannot set this by being a push.
+        required: true
+        type: boolean
+      reason:
+        description: Why this emergency deploy is required
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  deployments: write
+
+concurrency:
+  group: watchdog-production
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      decision: ${{ steps.gate.outputs.decision }}
+      sha: ${{ steps.gate.outputs.sha }}
+      message: ${{ steps.gate.outputs.message }}
+    steps:
+      - name: Reject a foreign or non-push event before any checkout
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if [ "$EVENT" = "workflow_run" ]; then
+            test "$HEAD_REPO" = "$REPO"
+            test "$HEAD_BRANCH" = "main"
+            test "$RUN_EVENT" = "push"
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            test "$GITHUB_REF" = "refs/heads/main"
+          else
+            echo "unexpected event" >&2
+            exit 1
+          fi
+
+      - name: Resolve the candidate SHA
+        id: candidate
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          set -eu
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "sha=$INPUT_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$RUN_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Emergency dispatch must be a repository admin
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          permission=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${GITHUB_ACTOR}/permission" --jq .permission)
+          test "$permission" = "admin"
+
+      - name: Decide
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          TARGET: ${{ steps.candidate.outputs.sha }}
+          EMERGENCY: ${{ inputs.emergency }}
+          REASON: ${{ inputs.reason }}
+          ACTOR: ${{ github.actor }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -eu
+          git fetch origin main
+          git fetch origin "$TARGET" || true
+          main=$(git rev-parse origin/main)
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            trigger=workflow_dispatch
+            emergency=${EMERGENCY:-false}
+            ci=success
+            scan=success
+          else
+            trigger=workflow_run
+            emergency=false
+            ci=pending
+            scan=pending
+            if [ "$RUN_NAME" = "CI" ]; then
+              ci=$RUN_CONCLUSION
+            fi
+            if [ "$RUN_NAME" = "Secret scan" ]; then
+              scan=$RUN_CONCLUSION
+            fi
+            # The other workflow has its own completion event. Read it when
+            # this event is only one of the two.
+            for name in CI "Secret scan"; do
+              conclusion=$(gh run list --commit "$TARGET" --workflow "$name" --branch main --limit 1 --json conclusion --jq '.[0].conclusion // "pending"')
+              if [ "$name" = "CI" ]; then
+                ci=$conclusion
+              else
+                scan=$conclusion
+              fi
+            done
+          fi
+          if [ "$emergency" = "true" ]; then
+            echo "emergency dispatch skips the CI job list; the live ancestor check still applies"
+          else
+          checks=$(sed '/^#/d; /^$/d' .github/required-checks.txt)
+          job_rows=$(
+            {
+              gh run list --commit "$TARGET" --workflow CI --branch main --limit 5 --json databaseId,headSha,event,conclusion
+              echo
+              gh run list --commit "$TARGET" --workflow "Secret scan" --branch main --limit 5 --json databaseId,headSha,event,conclusion
+            } | python3 scripts/select-qualified-runs.py "$TARGET"
+          )
+          set -- $job_rows
+          if [ "$#" -ne 2 ]; then
+            echo "decision=skip" >> "$GITHUB_OUTPUT"
+            echo "sha=$TARGET" >> "$GITHUB_OUTPUT"
+            echo "message=skip" >> "$GITHUB_OUTPUT"
+            echo "CI and the secret scan do not both have a successful push run for $TARGET"
+            exit 0
+          fi
+          jobs=$(
+            for id in "$@"; do
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs" --jq '.jobs[] | [.name, .conclusion] | @tsv'
+            done
+          )
+          qualified=$(REQUIRED_CHECKS="$checks" JOBS="$jobs" sh scripts/qualify-jobs.sh)
+          if [ "$qualified" != "accept" ]; then
+            echo "decision=skip" >> "$GITHUB_OUTPUT"
+            echo "sha=$TARGET" >> "$GITHUB_OUTPUT"
+            echo "message=skip" >> "$GITHUB_OUTPUT"
+            echo "a required check did not succeed for $TARGET"
+            exit 0
+          fi
+          fi
+          if git merge-base --is-ancestor "$TARGET" origin/main; then
+            on_main=yes
+          else
+            on_main=no
+          fi
+          if [ "$on_main" != "yes" ] && [ "$emergency" != "true" ]; then
+            echo "decision=skip" >> "$GITHUB_OUTPUT"
+            echo "sha=$TARGET" >> "$GITHUB_OUTPUT"
+            echo "message=skip" >> "$GITHUB_OUTPUT"
+            echo "candidate is not on main"
+            exit 0
+          fi
+          live=""
+          ancestor=""
+          echo "decision=pending" >> "$GITHUB_OUTPUT"
+          echo "sha=$TARGET" >> "$GITHUB_OUTPUT"
+          decision=$(
+            TARGET_SHA="$TARGET" \
+            MAIN_SHA="$main" \
+            LIVE_SHA="$live" \
+            LIVE_IS_ANCESTOR="$ancestor" \
+            CI_CONCLUSION="$ci" \
+            SCAN_CONCLUSION="$scan" \
+            TRIGGER="$trigger" \
+            EMERGENCY="$emergency" \
+            EMERGENCY_REASON="$REASON" \
+            sh scripts/deploy-decision.sh
+          )
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          if [ "$emergency" = "true" ]; then
+            echo "message=emergency ${ACTOR}: ${REASON} ${TARGET}" >> "$GITHUB_OUTPUT"
+          else
+            echo "message=${TARGET}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "deploy decision: $decision (ci=$ci scan=$scan)"
+
+  build:
+    needs: qualify
+    if: needs.qualify.outputs.decision == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.qualify.outputs.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          targets: wasm32-unknown-unknown
+          components: llvm-tools
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install the pinned worker build tool
+        run: cargo install worker-build --version 0.9.0 --locked
+
+      - name: Build the production bundles without Cloudflare credentials
+        run: sh scripts/build-production-workers.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: production-bundles
+          path: |
+            crates/watchdog-worker/build
+            crates/watchdog-marmot-worker/worker/build
+          if-no-files-found: error
+
+  deploy:
+    needs: [qualify, build]
+    if: needs.qualify.outputs.decision == 'deploy' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.qualify.outputs.sha }}
+          path: candidate
+          fetch-depth: 0
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          path: trusted
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: production-bundles
+          path: candidate
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: candidate/.nvmrc
+          package-manager-cache: false
+
+      - name: Install the pinned package manager
+        working-directory: candidate
+        run: npm install --global "$(node -p "require('./package.json').packageManager")"
+
+      - name: Use the trusted deploy scripts with the qualified tree
+        run: |
+          set -eu
+          cp trusted/scripts/production-deploy.sh trusted/scripts/migration-set.sh \
+            trusted/scripts/live-revision.py trusted/scripts/production_evidence.py \
+            trusted/scripts/collect-production-evidence.sh trusted/scripts/verify-production.sh \
+            candidate/scripts/
+
+      - name: Refuse when production upload is not enabled
+        id: mode
+        run: |
+          set -eu
+          if [ "${WATCHDOG_PRODUCTION_DEPLOY:-}" = "true" ]; then
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "upload=false" >> "$GITHUB_OUTPUT"
+            echo "WATCHDOG_PRODUCTION_DEPLOY is not true. The qualified SHA is ${SHA}. No upload."
+          fi
+        env:
+          WATCHDOG_PRODUCTION_DEPLOY: ${{ vars.WATCHDOG_PRODUCTION_DEPLOY }}
+          SHA: ${{ needs.qualify.outputs.sha }}
+
+      - name: Confirm main still contains this SHA, capture the baseline, and upload
+        if: steps.mode.outputs.upload == 'true'
+        working-directory: candidate
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SHA: ${{ needs.qualify.outputs.sha }}
+          DEPLOY_MESSAGE: ${{ needs.qualify.outputs.message }}
+        run: |
+          set -eu
+          git fetch origin main
+          case "$DEPLOY_MESSAGE" in
+            emergency\ *) ;;
+            *) git merge-base --is-ancestor "$SHA" origin/main ;;
+          esac
+          pnpm install --frozen-lockfile
+          started=$(date +%s%3N)
+          echo "$started" >"$RUNNER_TEMP/deploy-started"
+          EXPECTED_SHA="$SHA" DEPLOY_STARTED_MS="$started" \
+            sh scripts/collect-production-evidence.sh "$RUNNER_TEMP/baseline"
+          DEPLOY_MARKER="$RUNNER_TEMP/deploy-mode" sh scripts/production-deploy.sh
+
+      - name: Verify the live revision before calling the deploy successful
+        if: steps.mode.outputs.upload == 'true'
+        working-directory: candidate
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EXPECTED_SHA: ${{ needs.qualify.outputs.sha }}
+        run: |
+          set -eu
+          if [ "$(cat "$RUNNER_TEMP/deploy-mode" 2>/dev/null || true)" = "verify" ]; then
+            started=0
+          else
+            started=$(cat "$RUNNER_TEMP/deploy-started")
+          fi
+          ok=0
+          for _ in 1 2 3 4 5 6; do
+            EXPECTED_SHA="$EXPECTED_SHA" DEPLOY_STARTED_MS="$started" \
+              sh scripts/collect-production-evidence.sh "$RUNNER_TEMP/after" || true
+            rm -rf "$RUNNER_TEMP/evidence"
+            mkdir -p "$RUNNER_TEMP/evidence"
+            cp "$RUNNER_TEMP/after/expected_sha" "$RUNNER_TEMP/after/deployment_sha" \
+              "$RUNNER_TEMP/after/healthz.json" "$RUNNER_TEMP/after/readyz.json" \
+              "$RUNNER_TEMP/after/schedules.json" "$RUNNER_TEMP/after/bindings.json" \
+              "$RUNNER_TEMP/after/scheduler.json" "$RUNNER_TEMP/after/dead_letters.json" \
+              "$RUNNER_TEMP/after/canonical.txt" "$RUNNER_TEMP/after/workers_dev.txt" \
+              "$RUNNER_TEMP/after/after.json" "$RUNNER_TEMP/evidence/"
+            cp "$RUNNER_TEMP/baseline/observation.json" "$RUNNER_TEMP/evidence/baseline.json"
+            if sh scripts/verify-production.sh --fixture "$RUNNER_TEMP/evidence"; then
+              ok=1
+              break
+            fi
+            sleep 20
+          done
+          test "$ok" = 1
+
+      - name: Record that verification fixtures passed for this SHA
+        if: steps.mode.outputs.upload != 'true'
+        working-directory: candidate
+        run: sh scripts/deploy-gate.test.sh && sh scripts/verify-production.test.sh && sh scripts/production-evidence.test.sh
