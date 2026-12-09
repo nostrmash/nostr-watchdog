@@ -74,16 +74,35 @@ after = json.loads(pathlib.Path(sys.argv[6]).read_text())
 canonical = pathlib.Path(sys.argv[7]).read_text().strip()
 workers = pathlib.Path(sys.argv[8]).read_text().strip()
 
-owners = [item for item in schedules.get("scripts", []) if item.get("crons")]
-if len(owners) != 1 or owners[0].get("name") != "watchdog":
-    raise SystemExit("production crons are not owned only by watchdog")
+watchdog = [
+    item
+    for item in schedules.get("scripts", [])
+    if item.get("name") == "watchdog" and item.get("crons")
+]
+others = [
+    item
+    for item in schedules.get("scripts", [])
+    if item.get("name") != "watchdog" and item.get("crons")
+]
+others.extend(schedules.get("otherCronOwners") or [])
+if len(watchdog) != 1:
+    raise SystemExit("watchdog does not own its production crons")
+for item in others:
+    print(f"operational warning: {item.get('name')} also has cron triggers")
 required = {"DB", "MARMOT_SENDER"}
 names = set(bindings.get("names", []))
 if not required.issubset(names):
     raise SystemExit("a required binding is missing")
-if not scheduler.get("successAfterUpload"):
-    raise SystemExit("no scheduler success after upload")
-if int(dead.get("newDeployFaults", 0)) > 0:
+checks = scheduler.get("checks") if isinstance(scheduler.get("checks"), dict) else scheduler
+if checks.get("available") is False:
+    raise SystemExit("scheduler evidence is unavailable")
+if checks.get("failedAfterUpload") is True:
+    raise SystemExit("the checks scheduler finished unsuccessfully after upload")
+if not checks.get("successAfterUpload"):
+    raise SystemExit("no checks scheduler success after upload")
+if dead.get("available") is False or "newDeployFaults" not in dead:
+    raise SystemExit("dead-letter evidence is unavailable")
+if int(dead.get("newDeployFaults") or 0) > 0:
     raise SystemExit("a new deploy-fault dead letter appeared")
 if workers != "ok":
     raise SystemExit("workers.dev did not answer")

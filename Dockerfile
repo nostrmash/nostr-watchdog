@@ -27,6 +27,7 @@ RUN rustup component add llvm-tools
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
+COPY schema ./schema
 RUN cargo build --release --locked -p watchdog-native \
     && cargo build --release --locked --manifest-path crates/watchdog-marmot/Cargo.toml --bin watchdog-marmot
 

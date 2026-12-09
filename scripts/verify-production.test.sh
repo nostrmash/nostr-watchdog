@@ -60,4 +60,38 @@ out=$(sh scripts/verify-production.sh --fixture "$root/remote")
 printf '%s\n' "$out" | grep -q "correctness: pass"
 printf '%s\n' "$out" | grep -q "remote failure is not a rollback"
 
+# Another Worker with its own cron does not reject Watchdog's deployment.
+write_base "$root/others" abc abc
+python3 - "$root/others/schedules.json" <<'PY'
+import json, sys
+body = json.load(open(sys.argv[1]))
+body["scripts"].append({"name": "unrelated", "crons": ["0 0 * * *"]})
+json.dump(body, open(sys.argv[1], "w"))
+PY
+out=$(sh scripts/verify-production.sh --fixture "$root/others")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "operational warning: unrelated also has cron triggers"
+
+write_base "$root/scheduler" abc abc
+printf '%s\n' '{"successAfterUpload":false,"failedAfterUpload":true,"checks":{"available":true,"successAfterUpload":false,"failedAfterUpload":true}}' >"$root/scheduler/scheduler.json"
+if sh scripts/verify-production.sh --fixture "$root/scheduler" >/tmp/verify-scheduler.txt 2>&1; then
+  echo "a failed scheduler run passed verification" >&2
+  exit 1
+fi
+grep -q "correctness: fail" /tmp/verify-scheduler.txt
+
+write_base "$root/letters" abc abc
+printf '%s\n' '{"available":true,"newDeployFaults":1}' >"$root/letters/dead_letters.json"
+if sh scripts/verify-production.sh --fixture "$root/letters" >/tmp/verify-letters.txt 2>&1; then
+  echo "a new deploy-fault dead letter passed verification" >&2
+  exit 1
+fi
+
+write_base "$root/unknown" abc abc
+printf '%s\n' '{"available":false}' >"$root/unknown/dead_letters.json"
+if sh scripts/verify-production.sh --fixture "$root/unknown" >/tmp/verify-unknown.txt 2>&1; then
+  echo "missing dead-letter evidence passed verification" >&2
+  exit 1
+fi
+
 echo "verify production ok"

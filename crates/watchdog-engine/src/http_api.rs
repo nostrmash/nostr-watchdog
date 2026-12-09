@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use serde_json::{json, Value};
 use uuid::Uuid;
 use watchdog_core::catalog::{known_project, monitor_by_id, project_by_id, project_recipient};
@@ -693,6 +695,14 @@ async fn marmot_diagnostic<S: OperationalStore>(
     )
 }
 
+fn telegram_evidence_floor(now: i64, operator_generation: Option<i64>) -> i64 {
+    static FLOOR: OnceLock<i64> = OnceLock::new();
+    let started = *FLOOR.get_or_init(|| now);
+    operator_generation
+        .map(|value| value.max(started))
+        .unwrap_or(started)
+}
+
 async fn ready<S: OperationalStore>(
     store: &S,
     settings: &Settings,
@@ -711,7 +721,7 @@ async fn ready<S: OperationalStore>(
     let Ok((pending, recent)) = store.count_delivery_pressure(now).await else {
         return json_response(503, json!({"ready": false, "error": "outbox_unavailable"}));
     };
-    let generation = {
+    let operator_generation = {
         let raw = get("TELEGRAM_CREDENTIAL_GENERATION").trim().to_string();
         if raw.is_empty() {
             None
@@ -719,11 +729,15 @@ async fn ready<S: OperationalStore>(
             raw.parse::<i64>().ok()
         }
     };
+    // The first observation in this process is the floor. An operator
+    // generation can only move it later. A stored row from before that
+    // floor is not evidence for the current token or chat map.
+    let not_before = telegram_evidence_floor(now, operator_generation);
     let evidence = |state: String, error: Option<String>, updated_at: i64| {
         watchdog_core::readiness::credential_evidence(
             watchdog_core::readiness::telegram_send(Some(&state), error.as_deref()),
             updated_at,
-            generation,
+            not_before,
         )
     };
     let projects = watchdog_core::catalog::projects();
@@ -754,35 +768,52 @@ async fn ready<S: OperationalStore>(
         &watchdog_core::catalog::enabled_monitors(get),
         marmot_supported,
     );
-    let requested: Vec<String> = watchdog_core::catalog::projects()
-        .iter()
-        .filter(|project| {
-            let key = format!(
-                "NOTIFY_{}_TELEGRAM",
-                project.id.to_ascii_uppercase().replace('-', "_")
-            );
-            watchdog_core::readiness::telegram_notify_requests(&get(&key))
-        })
-        .map(|project| project.id.as_ref().to_string())
-        .collect();
-    let chat_map = if requested.is_empty() {
-        watchdog_core::readiness::classify_chat_map(&get("TELEGRAM_CHAT_IDS"))
+    let chats = get("TELEGRAM_CHAT_IDS");
+    let mut explicit = Vec::new();
+    let mut effective = Vec::new();
+    for project in watchdog_core::catalog::projects() {
+        let key = format!(
+            "NOTIFY_{}_TELEGRAM",
+            project.id.to_ascii_uppercase().replace('-', "_")
+        );
+        let override_value = get(&key);
+        let explicitly_on = watchdog_core::readiness::telegram_notify_requests(&override_value);
+        let explicitly_off = matches!(
+            override_value.trim().to_ascii_lowercase().as_str(),
+            "false" | "off" | "disabled"
+        );
+        if explicitly_on {
+            explicit.push(project.id.as_ref().to_string());
+        }
+        if explicitly_off || settings.emergency_disable_telegram {
+            continue;
+        }
+        let critical = route_for(settings, get, project.id.as_ref(), Severity::Critical).telegram;
+        let drafted = settings.telegram_mode == TelegramMode::Dual
+            && critical
+            && watchdog_core::catalog::telegram_chat(&chats, project.id.as_ref()).is_some();
+        // The same predicate that creates a Telegram alert. One project's
+        // delivery is never applied to a project that would not receive one.
+        if drafted || explicitly_on {
+            effective.push(project.id.as_ref().to_string());
+        }
+    }
+    let chat_map = if explicit.is_empty() {
+        watchdog_core::readiness::classify_chat_map(&chats)
     } else {
         watchdog_core::readiness::chats_for_projects(
-            &get("TELEGRAM_CHAT_IDS"),
-            &requested.iter().map(String::as_str).collect::<Vec<_>>(),
+            &chats,
+            &explicit.iter().map(String::as_str).collect::<Vec<_>>(),
         )
     };
-    let route_requested =
-        !requested.is_empty() || !matches!(chat_map, watchdog_core::readiness::ChatMap::Absent);
-    let last_send = if requested.is_empty() {
-        match store.latest_destination_at("telegram").await {
-            Ok(Some((state, error, updated_at))) => evidence(state, error, updated_at),
-            _ => watchdog_core::readiness::TelegramSend::None,
-        }
+    let route_requested = !explicit.is_empty()
+        || !effective.is_empty()
+        || !matches!(chat_map, watchdog_core::readiness::ChatMap::Absent);
+    let last_send = if effective.is_empty() {
+        watchdog_core::readiness::TelegramSend::None
     } else {
         let mut sends = Vec::new();
-        for project in &requested {
+        for project in &effective {
             match store.latest_project_delivery("telegram", project).await {
                 Ok(Some((state, error, updated_at))) => {
                     sends.push(evidence(state, error, updated_at));

@@ -66,6 +66,32 @@ grep -q "0002_future" /tmp/schema-plan-stop.txt
 # A repeated deploy applies nothing.
 assert_eq "$(plan 0002_future 0001_init,0002_future 0001_init,0002_future 0001_init,0002_future)" "NONE"
 
+mig=$(mktemp -d)
+mkdir -p "$mig/live" "$mig/next"
+printf 'same\n' >"$mig/live/0001_init.sql"
+printf 'same\n' >"$mig/next/0001_init.sql"
+printf 'new\n' >"$mig/next/0002_future.sql"
+assert_eq "$(CANDIDATE_DIR=$mig/next LIVE_DIR=$mig/live LIVE_FORWARD=0002_future APPLIED=0001_init sh scripts/migration-set.sh)" "APPLY 0002_future"
+assert_eq "$(CANDIDATE_DIR=$mig/next LIVE_DIR=$mig/live LIVE_FORWARD=0002_future APPLIED=0001_init,0002_future sh scripts/migration-set.sh)" "NONE"
+if CANDIDATE_DIR=$mig/next LIVE_DIR=$mig/live LIVE_FORWARD= APPLIED=0001_init sh scripts/migration-set.sh >/tmp/migration-set-stop.txt 2>/dev/null; then
+  echo "an undeclared migration was authorized" >&2
+  exit 1
+fi
+grep -q "0002_future" /tmp/migration-set-stop.txt
+printf 'same\n' >"$mig/live/0003_missed.sql"
+printf 'same\n' >"$mig/next/0003_missed.sql"
+if CANDIDATE_DIR=$mig/next LIVE_DIR=$mig/live LIVE_FORWARD=0002_future,0003_missed APPLIED=0001_init sh scripts/migration-set.sh >/tmp/migration-set-unexpected.txt 2>/dev/null; then
+  echo "an unexpected pending migration was authorized" >&2
+  exit 1
+fi
+grep -q "0003_missed" /tmp/migration-set-unexpected.txt
+printf 'changed\n' >"$mig/next/0001_init.sql"
+if CANDIDATE_DIR=$mig/next LIVE_DIR=$mig/live LIVE_FORWARD= APPLIED=0001_init,0003_missed sh scripts/migration-set.sh >/tmp/migration-set-edit.txt 2>/dev/null; then
+  echo "an edited applied migration was authorized" >&2
+  exit 1
+fi
+grep -q "0001_init changed" /tmp/migration-set-edit.txt
+
 sh scripts/check-migrations.sh
 
 checks=$(sed '/^#/d; /^$/d' .github/required-checks.txt)

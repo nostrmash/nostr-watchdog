@@ -31,6 +31,19 @@ if ! live=$(python3 scripts/live-revision.py "$status_file"); then
   exit 1
 fi
 
+case $message in
+  emergency\ *) ;;
+  *)
+    if [ -n "$live" ] && [ "$live" = "$sha" ]; then
+      echo "already serving $sha; not migrating or uploading again"
+      if [ -n "${DEPLOY_MARKER:-}" ]; then
+        printf 'verify\n' >"$DEPLOY_MARKER"
+      fi
+      exit 0
+    fi
+    ;;
+esac
+
 if [ -n "$live" ] && [ "$live" != "$sha" ]; then
   if ! git cat-file -e "$live^{commit}" 2>/dev/null; then
     git fetch origin "$live" || true
@@ -61,33 +74,15 @@ if [ "$decision" != "deploy" ]; then
   exit 1
 fi
 
+live_dir=$(mktemp -d)
 if [ -n "$live" ] && git cat-file -e "$live^{commit}" 2>/dev/null; then
-  live_files=$(ids_from_tree "$live")
   live_forward=$(strip_ids "$(git show "$live:schema/forward-compatible.txt" 2>/dev/null || true)")
+  mkdir -p "$live_dir"
+  git archive "$live" migrations | tar -x -C "$live_dir"
 else
-  live_files=
   live_forward=
 fi
-new_files=$(ls migrations/*.sql | sed 's#migrations/##; s#\.sql$##' | paste -sd, -)
-new_ids=
-old_ifs=$IFS
-IFS=,
-# shellcheck disable=SC2086
-set -- $new_files
-IFS=$old_ifs
-for id in "$@"; do
-  [ -n "$id" ] || continue
-  case ",$live_files," in
-    *",$id,"*) ;;
-    *)
-      if [ -n "$new_ids" ]; then
-        new_ids=$new_ids,$id
-      else
-        new_ids=$id
-      fi
-      ;;
-  esac
-done
+mkdir -p "$live_dir/migrations"
 
 ledger_file=$(mktemp)
 if ! pnpm exec wrangler d1 execute DB --remote --config "$config" --command "SELECT name FROM d1_migrations ORDER BY id" --json >"$ledger_file"; then
@@ -127,7 +122,13 @@ PY
 fi
 
 set +e
-plan=$(LIVE_FORWARD="$live_forward" NEW_REQUIRED="$new_ids" NEW_FILES="$new_ids" APPLIED="$applied" sh scripts/schema-plan.sh)
+plan=$(
+  CANDIDATE_DIR=migrations \
+  LIVE_DIR="$live_dir/migrations" \
+  LIVE_FORWARD="$live_forward" \
+  APPLIED="$applied" \
+  sh scripts/migration-set.sh
+)
 plan_status=$?
 set -e
 printf '%s\n' "$plan"
@@ -135,8 +136,13 @@ if [ "$plan_status" -ne 0 ]; then
   exit "$plan_status"
 fi
 if printf '%s\n' "$plan" | grep -q '^APPLY '; then
+  # Every pending id was authorized above. Wrangler applies the ledger's
+  # pending set, which is that same list and nothing else.
   pnpm exec wrangler d1 migrations apply DB --remote --config "$config"
 fi
 
 pnpm exec wrangler deploy --config "$config" --message "$message"
+if [ -n "${DEPLOY_MARKER:-}" ]; then
+  printf 'upload\n' >"$DEPLOY_MARKER"
+fi
 echo "uploaded $sha"

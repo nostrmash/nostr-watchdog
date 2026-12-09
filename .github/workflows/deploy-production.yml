@@ -79,8 +79,17 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ steps.candidate.outputs.sha }}
+          ref: main
           fetch-depth: 0
+
+      - name: Emergency dispatch must be a repository admin
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          permission=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${GITHUB_ACTOR}/permission" --jq .permission)
+          test "$permission" = "admin"
 
       - name: Decide
         id: gate
@@ -97,6 +106,7 @@ jobs:
         run: |
           set -eu
           git fetch origin main
+          git fetch origin "$TARGET" || true
           main=$(git rev-parse origin/main)
           if [ "$EVENT" = "workflow_dispatch" ]; then
             trigger=workflow_dispatch
@@ -194,9 +204,43 @@ jobs:
           fi
           echo "deploy decision: $decision (ci=$ci scan=$scan)"
 
-  deploy:
+  build:
     needs: qualify
     if: needs.qualify.outputs.decision == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.qualify.outputs.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          targets: wasm32-unknown-unknown
+          components: llvm-tools
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Install the pinned worker build tool
+        run: cargo install worker-build --version 0.9.0 --locked
+
+      - name: Build the production bundles without Cloudflare credentials
+        run: sh scripts/build-production-workers.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: production-bundles
+          path: |
+            crates/watchdog-worker/build
+            crates/watchdog-marmot-worker/worker/build
+          if-no-files-found: error
+
+  deploy:
+    needs: [qualify, build]
+    if: needs.qualify.outputs.decision == 'deploy' && needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
@@ -204,15 +248,35 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.qualify.outputs.sha }}
+          path: candidate
           fetch-depth: 0
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          path: trusted
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: production-bundles
+          path: candidate
 
       - uses: actions/setup-node@v7
         with:
-          node-version-file: .nvmrc
+          node-version-file: candidate/.nvmrc
           package-manager-cache: false
 
       - name: Install the pinned package manager
+        working-directory: candidate
         run: npm install --global "$(node -p "require('./package.json').packageManager")"
+
+      - name: Use the trusted deploy scripts with the qualified tree
+        run: |
+          set -eu
+          cp trusted/scripts/production-deploy.sh trusted/scripts/migration-set.sh \
+            trusted/scripts/live-revision.py trusted/scripts/production_evidence.py \
+            trusted/scripts/collect-production-evidence.sh trusted/scripts/verify-production.sh \
+            candidate/scripts/
 
       - name: Refuse when production upload is not enabled
         id: mode
@@ -228,30 +292,56 @@ jobs:
           WATCHDOG_PRODUCTION_DEPLOY: ${{ vars.WATCHDOG_PRODUCTION_DEPLOY }}
           SHA: ${{ needs.qualify.outputs.sha }}
 
-      - name: Build, migrate what the live revision allows, and upload that SHA
+      - name: Confirm main still contains this SHA, capture the baseline, and upload
         if: steps.mode.outputs.upload == 'true'
+        working-directory: candidate
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SHA: ${{ needs.qualify.outputs.sha }}
           DEPLOY_MESSAGE: ${{ needs.qualify.outputs.message }}
-        run: pnpm install --frozen-lockfile && sh scripts/build-production-workers.sh && sh scripts/production-deploy.sh
+        run: |
+          set -eu
+          git fetch origin main
+          case "$DEPLOY_MESSAGE" in
+            emergency\ *) ;;
+            *) git merge-base --is-ancestor "$SHA" origin/main ;;
+          esac
+          pnpm install --frozen-lockfile
+          started=$(date +%s%3N)
+          echo "$started" >"$RUNNER_TEMP/deploy-started"
+          EXPECTED_SHA="$SHA" DEPLOY_STARTED_MS="$started" \
+            sh scripts/collect-production-evidence.sh "$RUNNER_TEMP/baseline"
+          DEPLOY_MARKER="$RUNNER_TEMP/deploy-mode" sh scripts/production-deploy.sh
 
       - name: Verify the live revision before calling the deploy successful
         if: steps.mode.outputs.upload == 'true'
+        working-directory: candidate
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           EXPECTED_SHA: ${{ needs.qualify.outputs.sha }}
         run: |
           set -eu
-          started=$(date +%s%3N)
-          # The scheduler cron is one minute. A deploy is not successful until
-          # the verifier has actually run against the captured evidence.
+          if [ "$(cat "$RUNNER_TEMP/deploy-mode" 2>/dev/null || true)" = "verify" ]; then
+            started=0
+          else
+            started=$(cat "$RUNNER_TEMP/deploy-started")
+          fi
           ok=0
-          for _ in 1 2 3 4; do
-            if DEPLOY_STARTED_MS="$started" sh scripts/collect-production-evidence.sh "$RUNNER_TEMP/evidence" \
-              && sh scripts/verify-production.sh --fixture "$RUNNER_TEMP/evidence"; then
+          for _ in 1 2 3 4 5 6; do
+            EXPECTED_SHA="$EXPECTED_SHA" DEPLOY_STARTED_MS="$started" \
+              sh scripts/collect-production-evidence.sh "$RUNNER_TEMP/after" || true
+            rm -rf "$RUNNER_TEMP/evidence"
+            mkdir -p "$RUNNER_TEMP/evidence"
+            cp "$RUNNER_TEMP/after/expected_sha" "$RUNNER_TEMP/after/deployment_sha" \
+              "$RUNNER_TEMP/after/healthz.json" "$RUNNER_TEMP/after/readyz.json" \
+              "$RUNNER_TEMP/after/schedules.json" "$RUNNER_TEMP/after/bindings.json" \
+              "$RUNNER_TEMP/after/scheduler.json" "$RUNNER_TEMP/after/dead_letters.json" \
+              "$RUNNER_TEMP/after/canonical.txt" "$RUNNER_TEMP/after/workers_dev.txt" \
+              "$RUNNER_TEMP/after/after.json" "$RUNNER_TEMP/evidence/"
+            cp "$RUNNER_TEMP/baseline/observation.json" "$RUNNER_TEMP/evidence/baseline.json"
+            if sh scripts/verify-production.sh --fixture "$RUNNER_TEMP/evidence"; then
               ok=1
               break
             fi
@@ -261,4 +351,5 @@ jobs:
 
       - name: Record that verification fixtures passed for this SHA
         if: steps.mode.outputs.upload != 'true'
-        run: sh scripts/deploy-gate.test.sh && sh scripts/verify-production.test.sh
+        working-directory: candidate
+        run: sh scripts/deploy-gate.test.sh && sh scripts/verify-production.test.sh && sh scripts/production-evidence.test.sh

@@ -214,16 +214,14 @@ pub fn telegram_send(state: Option<&str>, error: Option<&str>) -> TelegramSend {
     }
 }
 
-/// A delivery counts only at or after the credential generation. An unset
-/// generation, or a row from before the current credentials, is not evidence.
-pub fn credential_evidence(
-    send: TelegramSend,
-    updated_at: i64,
-    generation: Option<i64>,
-) -> TelegramSend {
-    match generation {
-        Some(generation) if updated_at >= generation => send,
-        _ => TelegramSend::None,
+/// A delivery counts only at or after `not_before`. That floor is the process
+/// start, raised by `TELEGRAM_CREDENTIAL_GENERATION` when the operator set
+/// one. An older row is not evidence that the current token and chats worked.
+pub fn credential_evidence(send: TelegramSend, updated_at: i64, not_before: i64) -> TelegramSend {
+    if updated_at >= not_before {
+        send
+    } else {
+        TelegramSend::None
     }
 }
 
@@ -338,15 +336,11 @@ mod tests {
             ChatMap::Valid
         );
         assert_eq!(
-            credential_evidence(TelegramSend::Accepted, 10, None),
+            credential_evidence(TelegramSend::Accepted, 10, 11),
             TelegramSend::None
         );
         assert_eq!(
-            credential_evidence(TelegramSend::Accepted, 10, Some(11)),
-            TelegramSend::None
-        );
-        assert_eq!(
-            credential_evidence(TelegramSend::Accepted, 11, Some(11)),
+            credential_evidence(TelegramSend::Accepted, 11, 11),
             TelegramSend::Accepted
         );
         assert_eq!(
