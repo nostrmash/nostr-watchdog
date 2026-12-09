@@ -16,5 +16,6 @@ Status of the approved roadmap. Secret values and private payloads are not recor
 | Docker image | Fix in this branch | `Dockerfile` copies `schema/` | CI image jobs are the proof. This machine has no Docker daemon | Both architectures must pass CI. |
 | Phase 5 head | Pushed, CI pending | `5c1a2a023d2e2a3c55cd9bcf3604f2d72901e1b3` on `cursor/phase5-reliability-72b2` | local shell tests and clippy | PR https://github.com/nostrmash/watchdog/pull/43. Do not merge until image, image-arm64, workerd, and Gitleaks are green on this SHA. |
 | 6.2 Multi-arch release | Implemented, not tagged | `cursor/phase6-release-images-72b2` | workflow review only; a tag has not been pushed | Stacked on PR 43. v0.4.0 waits until the deploy gate is on green `main`. |
+| 8.4 Acknowledgement links | Locally qualified | `cursor/phase8-ack-links-72b2` | `cargo test -p watchdog-engine --test ack_link`; core `ack_link` tests; clippy including wasm worker | GET does not ack. One incident, one POST, replay and a closed incident do not ack. Not deployed. Links stay off until `ACK_LINK_BASE` and `ACK_LINK_SECRET` are set. |
 
 Production at the last read was still `2b320fe`. This ledger is not a claim that production has moved.

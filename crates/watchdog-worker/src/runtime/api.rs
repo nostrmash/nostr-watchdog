@@ -142,6 +142,14 @@ pub(super) async fn api_request(
             authorization,
             id: (*id).to_string(),
         }),
+        (Method::Get, ["a", token]) => Some(ApiRequest::AckLink {
+            token: (*token).to_string(),
+            post: false,
+        }),
+        (Method::Post, ["a", token]) => Some(ApiRequest::AckLink {
+            token: (*token).to_string(),
+            post: true,
+        }),
         (Method::Post, ["v1", "outbox", id, "ack"]) => Some(ApiRequest::AcknowledgeAlert {
             authorization,
             id: (*id).to_string(),

@@ -70,6 +70,11 @@ pub enum ApiRequest {
         authorization: Option<String>,
         id: String,
     },
+    /// A scoped acknowledgement link. `post` is the confirmation; GET never acknowledges.
+    AckLink {
+        token: String,
+        post: bool,
+    },
     Onboard {
         authorization: Option<String>,
         body: Vec<u8>,
@@ -276,6 +281,7 @@ where
         ApiRequest::AcknowledgeAlert { authorization, id } => {
             acknowledge_alert(store, get, authorization.as_deref(), &id, now).await
         }
+        ApiRequest::AckLink { token, post } => ack_link(store, get, &token, post, now).await,
         ApiRequest::Onboard {
             authorization,
             body,
@@ -1348,6 +1354,59 @@ async fn relays<S: OperationalStore>(
                 "error": "discovery_required",
             }),
         ),
+    }
+}
+
+async fn ack_link<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    token: &str,
+    post: bool,
+    now: i64,
+) -> ApiResponse {
+    use watchdog_core::ack_link::{self, PageKind};
+    if ack_link::ack_base(&get("ACK_LINK_BASE")).is_none() || get("ACK_LINK_SECRET").len() < 16 {
+        return json_response(404, json!({"error": "not_found"}));
+    }
+    let Some(grant) = ack_link::open(&get("ACK_LINK_SECRET"), token, now) else {
+        return ack_page(403, PageKind::Unavailable);
+    };
+    let open = store
+        .open_incident_control(&grant.incident_id, None)
+        .await
+        .ok()
+        .flatten();
+    if !post {
+        return match open {
+            Some((_, false)) => ack_page(200, PageKind::Confirm),
+            Some((_, true)) => ack_page(200, PageKind::Acknowledged),
+            None => ack_page(410, PageKind::Unavailable),
+        };
+    }
+    match store.ack_incident(&grant.incident_id, now).await {
+        Ok(true) => ack_page(200, PageKind::Acknowledged),
+        _ => ack_page(409, PageKind::Unavailable),
+    }
+}
+
+fn ack_page(status: u16, kind: watchdog_core::ack_link::PageKind) -> ApiResponse {
+    let html = watchdog_core::ack_link::page(kind);
+    ApiResponse {
+        status,
+        body: Value::Null,
+        body_bytes: html.into_bytes(),
+        signature: None,
+        content_type: crate::ui::HTML_CONTENT_TYPE,
+        headers: vec![
+            (
+                "content-security-policy",
+                "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+                    .to_string(),
+            ),
+            ("x-content-type-options", "nosniff".to_string()),
+            ("referrer-policy", "no-referrer".to_string()),
+            ("cache-control", "no-store".to_string()),
+        ],
     }
 }
 

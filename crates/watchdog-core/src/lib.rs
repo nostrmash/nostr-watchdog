@@ -6,6 +6,7 @@
 // The body parsers return `Err(())`: a caller only needs "not the expected shape".
 #![allow(clippy::result_unit_err)]
 
+pub mod ack_link;
 pub mod catalog;
 pub mod classify;
 pub mod clock;

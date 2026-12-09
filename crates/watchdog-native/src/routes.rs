@@ -35,6 +35,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/outbox/dead-letters", get(dead_letters))
         .route("/v1/outbox/{id}", get(alert_status))
         .route("/v1/outbox/{id}/ack", post(ack_alert))
+        .route("/a/{token}", get(ack_link).post(ack_link))
         .route("/v1/outbox/{id}/retry", post(retry_outbox))
         .route("/v1/diagnostics/marmot/onboard", post(onboard))
         .route("/v1/incidents/{id}/{action}", post(incident))
@@ -261,6 +262,24 @@ async fn alert_status(
     (
         StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         Json(response.body),
+    )
+}
+
+async fn ack_link(
+    State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
+    Path(token): Path<String>,
+) -> (StatusCode, HeaderMap, Bytes) {
+    signed(
+        dispatch(
+            &state,
+            ApiRequest::AckLink {
+                token,
+                post: method == axum::http::Method::POST,
+            },
+            None,
+        )
+        .await,
     )
 }
 

@@ -18,6 +18,8 @@ pub struct IncidentMessage<'a> {
     pub reason: &'a str,
     pub observed_version: Option<&'a str>,
     pub runbook_url: Option<&'a str>,
+    /// An acknowledgement link. Omitted when the incident is closing.
+    pub ack_url: Option<&'a str>,
 }
 
 pub fn format_unix_ms(ms: i64) -> String {
@@ -111,6 +113,11 @@ pub fn format_incident_message(input: IncidentMessage<'_>) -> String {
     }
     if let Some(url) = input.runbook_url {
         lines.push(format!("Runbook · {url}"));
+    }
+    if input.event != NoticeEvent::Close {
+        if let Some(url) = input.ack_url.and_then(crate::ack_link::display_url) {
+            lines.push(format!("Acknowledge · {url}"));
+        }
     }
     lines.push(format!("Incident · {}", input.incident_id));
     lines.join("\n")
@@ -451,6 +458,7 @@ mod tests {
             reason: "Blossom readiness returned HTTP 503 (R2 storage timed out).",
             observed_version: None,
             runbook_url: Some("https://runbooks.example/smartflowsocial/blossom"),
+            ack_url: None,
         };
         let open = format_incident_message(message());
         assert_eq!(open, examples["outage"].join("\n"));

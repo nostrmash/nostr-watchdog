@@ -40,6 +40,8 @@ pub struct Settings {
     /// The DNS-over-HTTPS resolver that `dns` checks query.
     pub dns_resolver: String,
     pub runbook_base: Option<String>,
+    /// Public https origin for one-incident acknowledgement links. Empty leaves the links off.
+    pub ack_link_base: Option<String>,
     pub environment: String,
     pub marmot_enabled: bool,
     pub nip17_enabled: bool,
@@ -156,6 +158,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
             }
         },
         runbook_base: https_origin(&get("RUNBOOK_BASE_URL")),
+        ack_link_base: crate::ack_link::ack_base(&get("ACK_LINK_BASE")),
         environment: {
             let value = get("ENVIRONMENT");
             if value.is_empty() {
@@ -264,6 +267,8 @@ pub const CONFIG_KEYS: &[&str] = &[
     "PUBLIC_STATUS_PAGE",
     "PUBLIC_STATUS_TITLE",
     "RUNBOOK_BASE_URL",
+    "ACK_LINK_BASE",
+    "ACK_LINK_SECRET",
     "ENVIRONMENT",
     "MARMOT_SYNC_SECONDS",
     "EMERGENCY_DISABLE_NIP17",

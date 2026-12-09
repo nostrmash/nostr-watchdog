@@ -559,6 +559,7 @@ mod tests {
             reason: "failed token=abc nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
             observed_version: None,
             runbook_url: None,
+            ack_url: None,
         });
         assert!(!text.contains("nsec1"));
         assert!(!text.contains("token=abc"));

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::future::{join, join_all};
 use uuid::Uuid;
+use watchdog_core::ack_link::link_for;
 use watchdog_core::catalog::{project_by_id, telegram_chat};
 use watchdog_core::clock::Clock;
 use watchdog_core::domain::{
@@ -443,6 +444,13 @@ fn incident_alerts(
         .runbook_base
         .as_ref()
         .map(|base| format!("{base}{}", monitor.runbook_path));
+    let ack = link_for(
+        settings.ack_link_base.as_deref(),
+        &get("ACK_LINK_SECRET"),
+        &notice.incident_id,
+        notice.event,
+        now,
+    );
     let text = format_incident_message(IncidentMessage {
         project_name: &project.display_name,
         display_name: &monitor.display_name,
@@ -457,6 +465,7 @@ fn incident_alerts(
         reason: &notice.reason,
         observed_version: check.observed_version.as_deref(),
         runbook_url: runbook.as_deref(),
+        ack_url: ack.as_deref(),
     });
     let bucket = if settings.reminder_seconds > 0 {
         now / (settings.reminder_seconds * 1000)
@@ -514,8 +523,15 @@ fn incident_alerts(
         && !settings.emergency_disable_telegram
         && telegram_chat(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).is_some()
     {
-        let compact =
+        let mut compact =
             format_telegram_incident(&project.display_name, &monitor.display_name, notice);
+        if let Some(url) = ack
+            .as_deref()
+            .and_then(watchdog_core::ack_link::display_url)
+        {
+            compact.push('\n');
+            compact.push_str(&format!("Acknowledge · {url}"));
+        }
         drafts.push(draft(
             monitor,
             notice,
