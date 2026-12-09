@@ -14,6 +14,7 @@ Status of the approved roadmap. Secret values and private payloads are not recor
 | 3.9 Dead-letter export | Implemented earlier on this branch | export route | existing store tests | Do not replay historical Marmot rows. |
 | 3.10 Physical WhiteNoise | Blocked | `docs/acceptance.md` | Relay acceptance is not phone delivery | Owner runs the iPhone script. |
 | Docker image | Fix in this branch | `Dockerfile` copies `schema/` | CI image jobs are the proof. This machine has no Docker daemon | Both architectures must pass CI. |
-| Phase 6–11 | Not started | — | — | Starts after this branch is CI-qualified. v0.4.0 is not tagged. |
+| Phase 5 head | Pushed, CI pending | `5c1a2a023d2e2a3c55cd9bcf3604f2d72901e1b3` on `cursor/phase5-reliability-72b2` | local shell tests and clippy | PR https://github.com/nostrmash/watchdog/pull/43. Do not merge until image, image-arm64, workerd, and Gitleaks are green on this SHA. |
+| 6.2 Multi-arch release | Implemented, not tagged | `cursor/phase6-release-images-72b2` | workflow review only; a tag has not been pushed | Stacked on PR 43. v0.4.0 waits until the deploy gate is on green `main`. |
 
 Production at the last read was still `2b320fe`. This ledger is not a claim that production has moved.
