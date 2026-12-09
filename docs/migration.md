@@ -23,6 +23,8 @@ Apply the files in order. Track the applied versions in each environment. Take a
 | `0013_check_history.sql`              | Per-check history and daily totals for uptime.                                                  |
 | `0014_secondary_page_maintenance.sql` | Maintenance windows, and when an incident became critical and was paged to the secondary route. |
 
+`0015_catalog_revisions` is listed in `schema/forward-compatible.txt` and has no SQL file yet. This binary accepts the id when it is already in the ledger and does not apply it. The catalog trust rules do not read that table. The following revision adds the file, removes the id from the forward-compatible list, and is the first build that can store a catalog revision.
+
 A build refuses to run against a database that is missing one of its required migrations: every route except `/healthz` answers `schema_not_ready` with HTTP 503 and the scheduled cycle does not start. It also refuses a ledger id it does not know (`schema_unsupported`). An id listed in `schema/forward-compatible.txt` may be present or absent, and this binary does not apply it.
 
 Do not apply a migration and then deploy the build that requires it as two unsynchronized steps. The production workflow applies a new file only after the revision already in production has declared that id, and only then uploads the build that requires it. The native process applies required ids when it opens the database. It does not apply forward-compatible ids. A compatibility release therefore has to be running before a newer native binary opens the same file.

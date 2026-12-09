@@ -263,6 +263,21 @@ impl Http {
     }
 }
 
+/// Who may name a value in a catalog field that points at a secret or a setting.
+///
+/// A self-hosted file names environment variables, because the operator owns
+/// the process. A hosted document may name only credential ids that were
+/// issued for that instance. An uppercase binding is rejected there even when
+/// the self-hosted parser accepts it.
+#[derive(Clone, Copy, Debug)]
+pub enum CatalogTrust<'a> {
+    SelfHosted,
+    Hosted { issued: &'a [&'a str] },
+}
+
+const HOSTED_REFERENCE: &str =
+    "hosted catalog names a binding or a credential that was not issued to this instance";
+
 fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.as_bytes()[0].is_ascii_lowercase()
@@ -297,6 +312,40 @@ fn valid_probe_secret(key: &str) -> bool {
 // The value of a target setting is sent to a resolver or opened as a
 // connection. It must not be a setting the watchdog itself reads, which may
 // hold a credential.
+fn issued_credential(value: &str, issued: &[&str]) -> bool {
+    valid_id(value) && issued.contains(&value)
+}
+
+fn accept_binding(value: &str, trust: CatalogTrust<'_>) -> bool {
+    match trust {
+        CatalogTrust::SelfHosted => valid_binding(value),
+        CatalogTrust::Hosted { issued } => issued_credential(value, issued),
+    }
+}
+
+fn accept_probe(value: &str, trust: CatalogTrust<'_>) -> bool {
+    match trust {
+        CatalogTrust::SelfHosted => valid_probe_secret(value),
+        CatalogTrust::Hosted { .. } => accept_binding(value, trust),
+    }
+}
+
+fn accept_target(value: &str, trust: CatalogTrust<'_>) -> bool {
+    match trust {
+        CatalogTrust::SelfHosted => valid_target_binding(value),
+        CatalogTrust::Hosted { .. } => accept_binding(value, trust),
+    }
+}
+
+fn reject_reference(value: &str, trust: CatalogTrust<'_>) -> Result<(), String> {
+    match trust {
+        CatalogTrust::SelfHosted if valid_binding(value) => Ok(()),
+        CatalogTrust::SelfHosted => Err("invalid catalog binding".into()),
+        CatalogTrust::Hosted { issued } if issued_credential(value, issued) => Ok(()),
+        CatalogTrust::Hosted { .. } => Err(HOSTED_REFERENCE.into()),
+    }
+}
+
 fn valid_target_binding(key: &str) -> bool {
     valid_binding(key)
         && !crate::settings::CONFIG_KEYS.contains(&key)
@@ -319,6 +368,10 @@ fn valid_path(path: &str) -> bool {
 
 impl Config {
     fn parse(raw: &str, runtime: Runtime) -> Result<Self, String> {
+        Self::parse_with(raw, runtime, CatalogTrust::SelfHosted)
+    }
+
+    fn parse_with(raw: &str, runtime: Runtime, trust: CatalogTrust<'_>) -> Result<Self, String> {
         if raw.len() > 262_144 {
             return Err("WATCHDOG_CATALOG exceeds 256 KiB".into());
         }
@@ -339,11 +392,11 @@ impl Config {
                 || !projects.insert(&p.id)
                 || !valid_label(&p.name)
                 || p.contact_name.as_ref().is_some_and(|s| !valid_label(s))
-                || !valid_binding(&p.sender_secret)
                 || !senders.insert(&p.sender_secret)
             {
                 return Err("invalid or duplicate project ID, name or sender binding".into());
             }
+            reject_reference(&p.sender_secret, trust)?;
         }
         let mut monitors = HashSet::new();
         for m in &config.monitors {
@@ -351,7 +404,6 @@ impl Config {
                 || !monitors.insert(&m.id)
                 || !projects.contains(&m.project)
                 || !valid_label(&m.name)
-                || !valid_binding(&m.enable_var)
                 || (!m.runbook_path.is_empty() && !valid_path(&m.runbook_path))
                 || !(1..=86400).contains(&m.interval_seconds)
                 || !(1..=10).contains(&m.failure_threshold)
@@ -359,6 +411,7 @@ impl Config {
             {
                 return Err("invalid monitor ID, project, name, binding, interval, threshold or runbook path".into());
             }
+            reject_reference(&m.enable_var, trust)?;
             let sections = [
                 (
                     m.http.is_some(),
@@ -383,10 +436,9 @@ impl Config {
             }
             if let Some(h) = &m.http {
                 if !valid_path(&h.path)
-                    || !valid_binding(&h.url_var)
                     || h.bearer_secret
                         .as_ref()
-                        .is_some_and(|s| !valid_probe_secret(s) || senders.contains(s))
+                        .is_some_and(|s| !accept_probe(s, trust) || senders.contains(s))
                     || (m.kind == Kind::HttpJson && h.predicates.is_empty())
                     || h.predicates.iter().any(|p| {
                         !p.pointer.starts_with('/') || p.pointer.chars().any(char::is_control)
@@ -396,9 +448,15 @@ impl Config {
                 {
                     return Err(format!("invalid HTTP contract for monitor {}", m.id));
                 }
+                reject_reference(&h.url_var, trust)?;
+                if let Some(bearer) = &h.bearer_secret {
+                    if matches!(trust, CatalogTrust::Hosted { .. }) {
+                        reject_reference(bearer, trust)?;
+                    }
+                }
             }
             let target =
-                |binding: &String| valid_target_binding(binding) && !senders.contains(binding);
+                |binding: &String| accept_target(binding, trust) && !senders.contains(binding);
             let valid_net = m.tcp.as_ref().is_none_or(|tcp| {
                 target(&tcp.address_var)
                     && tcp
@@ -420,8 +478,48 @@ impl Config {
                 ));
             }
         }
+        if matches!(trust, CatalogTrust::Hosted { .. }) {
+            for reference in config.references() {
+                reject_reference(reference, trust)?;
+            }
+        }
         Ok(config)
     }
+
+    fn references(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        for project in &self.projects {
+            names.push(project.sender_secret.as_str());
+        }
+        for monitor in &self.monitors {
+            names.push(monitor.enable_var.as_str());
+            if let Some(http) = &monitor.http {
+                names.push(http.url_var.as_str());
+                if let Some(bearer) = &http.bearer_secret {
+                    names.push(bearer.as_str());
+                }
+            }
+            if let Some(tcp) = &monitor.tcp {
+                names.push(tcp.address_var.as_str());
+            }
+            if let Some(dns) = &monitor.dns {
+                names.push(dns.name_var.as_str());
+            }
+            if let Some(tls) = &monitor.tls {
+                names.push(tls.address_var.as_str());
+            }
+        }
+        names
+    }
+}
+
+/// Validates a catalog document without installing it.
+pub fn validate_catalog(
+    raw: &str,
+    runtime: Runtime,
+    trust: CatalogTrust<'_>,
+) -> Result<(), String> {
+    Config::parse_with(raw, runtime, trust).map(|_| ())
 }
 
 impl Monitor {

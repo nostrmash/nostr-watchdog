@@ -1,0 +1,400 @@
+//! In-memory catalog revisions and dedicated sender credentials.
+//!
+//! This is the policy the stored catalog will follow. It does not open a
+//! database. A later revision adds `0015_catalog_revisions` and persists the
+//! same decisions. Rollback publishes an older document as a new revision.
+//! It does not make a revoked sender usable again, and neither the exported
+//! catalog nor an audit row contains the secret.
+
+use crate::catalog::{validate_catalog, CatalogTrust, Runtime};
+use crate::crypto::sha256_hex;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditRow {
+    pub operation: &'static str,
+    pub credential_id: Option<String>,
+    pub previous_credential_id: Option<String>,
+    pub revision_id: Option<u64>,
+    pub at: i64,
+}
+
+struct Revision {
+    id: u64,
+    hash: String,
+    author: String,
+    at: i64,
+    document: String,
+}
+
+/// The stored facts for one catalog revision. The document itself is read
+/// through [`CatalogBook::export_document`] for the active revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionRecord {
+    pub id: u64,
+    pub hash: String,
+    pub author: String,
+    pub at: i64,
+}
+
+struct Credential {
+    id: String,
+    project_id: String,
+    secret: String,
+    usable: bool,
+}
+
+#[derive(Default)]
+pub struct CatalogBook {
+    revisions: Vec<Revision>,
+    active: Option<u64>,
+    credentials: Vec<Credential>,
+    audits: Vec<AuditRow>,
+}
+
+impl CatalogBook {
+    pub fn issue_sender(
+        &mut self,
+        project_id: &str,
+        entropy: &[u8; 32],
+        at: i64,
+    ) -> Result<String, String> {
+        if !id_ok(project_id) {
+            return Err("credential project must be an id".into());
+        }
+        let id = format!("cred-{}", &sha256_hex(entropy)[..16]);
+        if self.credentials.iter().any(|row| row.id == id) {
+            return Err("credential already issued".into());
+        }
+        let secret = hex::encode(entropy);
+        self.credentials.push(Credential {
+            id: id.clone(),
+            project_id: project_id.to_string(),
+            secret,
+            usable: true,
+        });
+        self.audits.push(AuditRow {
+            operation: "issue",
+            credential_id: Some(id.clone()),
+            previous_credential_id: None,
+            revision_id: self.active,
+            at,
+        });
+        Ok(id)
+    }
+
+    /// Issues a new sender for the same project. The previous id stays usable
+    /// until [`revoke`](Self::revoke).
+    pub fn rotate(
+        &mut self,
+        previous_id: &str,
+        entropy: &[u8; 32],
+        at: i64,
+    ) -> Result<String, String> {
+        let project_id = self
+            .credentials
+            .iter()
+            .find(|row| row.id == previous_id && row.usable)
+            .map(|row| row.project_id.clone())
+            .ok_or_else(|| "credential is not active".to_string())?;
+        let id = self.issue_sender(&project_id, entropy, at)?;
+        if let Some(row) = self.audits.last_mut() {
+            row.operation = "rotate";
+            row.previous_credential_id = Some(previous_id.to_string());
+        }
+        Ok(id)
+    }
+
+    pub fn revoke(&mut self, id: &str, at: i64) -> Result<(), String> {
+        let Some(row) = self.credentials.iter_mut().find(|row| row.id == id) else {
+            return Err("unknown credential".into());
+        };
+        row.usable = false;
+        row.secret.clear();
+        let active = self.active;
+        self.audits.push(AuditRow {
+            operation: "revoke",
+            credential_id: Some(id.to_string()),
+            previous_credential_id: None,
+            revision_id: active,
+            at,
+        });
+        Ok(())
+    }
+
+    pub fn publish(
+        &mut self,
+        document: &str,
+        expected_active: Option<u64>,
+        author: &str,
+        at: i64,
+        runtime: Runtime,
+        trust: CatalogTrust<'_>,
+    ) -> Result<u64, String> {
+        self.activate(Activation {
+            document,
+            expected_active,
+            author,
+            at,
+            runtime,
+            trust,
+            operation: "publish",
+        })
+    }
+
+    pub fn rollback(
+        &mut self,
+        revision_id: u64,
+        expected_active: Option<u64>,
+        author: &str,
+        at: i64,
+        runtime: Runtime,
+        trust: CatalogTrust<'_>,
+    ) -> Result<u64, String> {
+        let Some(document) = self
+            .revisions
+            .iter()
+            .find(|row| row.id == revision_id)
+            .map(|row| row.document.clone())
+        else {
+            return Err("unknown catalog revision".into());
+        };
+        self.activate(Activation {
+            document: &document,
+            expected_active,
+            author,
+            at,
+            runtime,
+            trust,
+            operation: "rollback",
+        })
+    }
+
+    pub fn resolve(&self, id: &str) -> Option<&str> {
+        self.credentials
+            .iter()
+            .find(|row| row.id == id && row.usable && !row.secret.is_empty())
+            .map(|row| row.secret.as_str())
+    }
+
+    pub fn active_id(&self) -> Option<u64> {
+        self.active
+    }
+
+    pub fn revision(&self, id: u64) -> Option<RevisionRecord> {
+        self.revisions
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| RevisionRecord {
+                id: row.id,
+                hash: row.hash.clone(),
+                author: row.author.clone(),
+                at: row.at,
+            })
+    }
+
+    pub fn export_document(&self) -> Option<&str> {
+        let id = self.active?;
+        self.revisions
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.document.as_str())
+    }
+
+    pub fn issued_ids(&self) -> Vec<String> {
+        self.credentials.iter().map(|row| row.id.clone()).collect()
+    }
+
+    pub fn audits(&self) -> &[AuditRow] {
+        &self.audits
+    }
+
+    fn activate(&mut self, request: Activation<'_>) -> Result<u64, String> {
+        if !id_ok(request.author)
+            || self
+                .credentials
+                .iter()
+                .any(|row| row.secret == request.author)
+        {
+            return Err("operator author must be an id".into());
+        }
+        if self.active != request.expected_active {
+            return Err("catalog publish conflict".into());
+        }
+        if request.document.contains("nsec1")
+            || self
+                .credentials
+                .iter()
+                .any(|row| !row.secret.is_empty() && request.document.contains(&row.secret))
+        {
+            return Err("catalog document contains a credential secret".into());
+        }
+        validate_catalog(request.document, request.runtime, request.trust)?;
+        let id = self.revisions.last().map(|row| row.id).unwrap_or(0) + 1;
+        self.revisions.push(Revision {
+            id,
+            hash: sha256_hex(request.document.as_bytes()),
+            author: request.author.to_string(),
+            at: request.at,
+            document: request.document.to_string(),
+        });
+        self.active = Some(id);
+        self.audits.push(AuditRow {
+            operation: request.operation,
+            credential_id: None,
+            previous_credential_id: None,
+            revision_id: Some(id),
+            at: request.at,
+        });
+        Ok(id)
+    }
+}
+
+struct Activation<'a> {
+    document: &'a str,
+    expected_active: Option<u64>,
+    author: &'a str,
+    at: i64,
+    runtime: Runtime,
+    trust: CatalogTrust<'a>,
+    operation: &'static str,
+}
+
+fn id_ok(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http_catalog(sender: &str, enable: &str, url: &str) -> String {
+        format!(
+            r#"{{"version":1,"projects":[{{"id":"orders","name":"Orders","senderSecret":"{sender}"}}],"monitors":[{{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"{enable}","severity":"critical","http":{{"urlVar":"{url}","path":"/ready"}}}}]}}"#
+        )
+    }
+
+    fn publish_hosted(
+        book: &mut CatalogBook,
+        document: &str,
+        expected: Option<u64>,
+        at: i64,
+    ) -> Result<u64, String> {
+        let ids = book.issued_ids();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        book.publish(
+            document,
+            expected,
+            "op-1",
+            at,
+            Runtime::Native,
+            CatalogTrust::Hosted { issued: &refs },
+        )
+    }
+
+    fn rollback_hosted(
+        book: &mut CatalogBook,
+        revision_id: u64,
+        expected: Option<u64>,
+        at: i64,
+    ) -> Result<u64, String> {
+        let ids = book.issued_ids();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        book.rollback(
+            revision_id,
+            expected,
+            "op-1",
+            at,
+            Runtime::Native,
+            CatalogTrust::Hosted { issued: &refs },
+        )
+    }
+
+    #[test]
+    fn self_hosted_accepts_the_binding_a_hosted_document_must_not_name() {
+        let document = http_catalog(
+            "MARMOT_STORAGE_KEY",
+            "ENABLE_ORDERS_API",
+            "ORDERS_READY_URL",
+        );
+        validate_catalog(&document, Runtime::Native, CatalogTrust::SelfHosted).unwrap();
+        let error = validate_catalog(
+            &document,
+            Runtime::Native,
+            CatalogTrust::Hosted { issued: &[] },
+        )
+        .unwrap_err();
+        assert!(error.contains("was not issued"), "{error}");
+        assert!(!error.contains("MARMOT_STORAGE_KEY"), "{error}");
+    }
+
+    #[test]
+    fn rotate_revoke_and_rollback_keep_the_old_secret_unusable() {
+        let mut book = CatalogBook::default();
+        let old_id = book.issue_sender("orders", &[7u8; 32], 1).unwrap();
+        let old_secret = book.resolve(&old_id).unwrap().to_string();
+        let new_id = book.rotate(&old_id, &[9u8; 32], 2).unwrap();
+        let new_secret = book.resolve(&new_id).unwrap().to_string();
+        let enable = book.issue_sender("orders", &[5u8; 32], 3).unwrap();
+        let url = book.issue_sender("orders", &[6u8; 32], 4).unwrap();
+        book.revoke(&old_id, 5).unwrap();
+        assert!(book.resolve(&old_id).is_none());
+
+        let first_doc = http_catalog(&old_id, &enable, &url);
+        let second_doc = http_catalog(&new_id, &enable, &url);
+        let first = publish_hosted(&mut book, &first_doc, None, 6).unwrap();
+        let second = publish_hosted(&mut book, &second_doc, Some(first), 7).unwrap();
+        let conflict = publish_hosted(&mut book, &first_doc, Some(first), 8).unwrap_err();
+        assert!(conflict.contains("conflict"), "{conflict}");
+        assert_eq!(book.active_id(), Some(second));
+
+        let rolled = rollback_hosted(&mut book, first, Some(second), 9).unwrap();
+        assert_ne!(rolled, first);
+        let original = book.revision(first).unwrap();
+        let restored = book.revision(rolled).unwrap();
+        assert_eq!(original.hash, restored.hash);
+        assert_eq!(restored.author, "op-1");
+        assert_eq!(restored.at, 9);
+        let export = book.export_document().unwrap();
+        assert!(export.contains(&old_id), "{export}");
+        assert!(!export.contains(&old_secret), "{export}");
+        assert!(!export.contains(&new_secret), "{export}");
+        assert!(book.resolve(&old_id).is_none());
+        assert_eq!(book.resolve(&new_id), Some(new_secret.as_str()));
+        let audit = format!("{:?}", book.audits());
+        assert!(!audit.contains(&old_secret), "{audit}");
+        assert!(!audit.contains(&new_secret), "{audit}");
+        assert!(book.audits().iter().any(|row| row.operation == "revoke"
+            && row.credential_id.as_deref() == Some(old_id.as_str())));
+        assert!(book.audits().iter().any(|row| row.operation == "rollback"));
+    }
+
+    #[test]
+    fn an_invalid_document_or_an_embedded_secret_does_not_activate() {
+        let mut book = CatalogBook::default();
+        assert!(book
+            .publish(
+                "{",
+                None,
+                "op-1",
+                1,
+                Runtime::Native,
+                CatalogTrust::SelfHosted
+            )
+            .is_err());
+        assert!(book.active_id().is_none());
+
+        let id = book.issue_sender("orders", &[3u8; 32], 2).unwrap();
+        let secret = book.resolve(&id).unwrap().to_string();
+        let enable = book.issue_sender("orders", &[4u8; 32], 3).unwrap();
+        let url = book.issue_sender("orders", &[5u8; 32], 4).unwrap();
+        let document = http_catalog(&secret, &enable, &url);
+        let error = publish_hosted(&mut book, &document, None, 5).unwrap_err();
+        assert!(error.contains("credential secret"), "{error}");
+        assert!(book.active_id().is_none());
+        assert!(!error.contains(&secret), "{error}");
+    }
+}
