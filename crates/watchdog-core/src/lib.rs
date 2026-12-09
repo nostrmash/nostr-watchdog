@@ -1,4 +1,4 @@
-//! Platform-independent Nostr Watchdog domain logic.
+//! Platform-independent Watchdog domain logic.
 //!
 //! Check decisions, incident transitions, alert text, URL policy, and status
 //! derivation live here. Cloudflare and the native binary both call this crate.

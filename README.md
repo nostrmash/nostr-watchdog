@@ -1,6 +1,6 @@
-# Nostr Watchdog
+# Watchdog
 
-Nostr Watchdog monitors your infrastructure and sends encrypted Marmot alerts to your project’s conversation in WhiteNoise. Run it on Cloudflare or on your own infrastructure. You can also enable NIP-17 direct messages for other Nostr clients and Telegram for critical pages. [Alert delivery settings](docs/configuration.md#alert-delivery)
+Watchdog by NostrMash monitors your infrastructure and sends encrypted Marmot alerts to your project’s conversation in WhiteNoise. Run it on Cloudflare or on your own infrastructure. You can also enable NIP-17 direct messages for other Nostr clients and Telegram for critical pages. [Alert delivery settings](docs/configuration.md#alert-delivery)
 
 The default Cloudflare setup uses one Rust Worker for monitoring, alert delivery, and the internal Marmot Durable Object. New installations create their own D1 database and Durable Object namespace. [Cloudflare quick start](docs/deployment.md#cloudflare-install)
 

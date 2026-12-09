@@ -738,17 +738,31 @@ async fn ready<S: OperationalStore>(
         &watchdog_core::catalog::enabled_monitors(get),
         marmot_supported,
     );
-    let route_requested = watchdog_core::catalog::projects().iter().any(|project| {
-        let key = format!(
-            "NOTIFY_{}_TELEGRAM",
-            project.id.to_ascii_uppercase().replace('-', "_")
-        );
-        !get(&key).trim().is_empty()
-    });
+    let requested: Vec<String> = watchdog_core::catalog::projects()
+        .iter()
+        .filter(|project| {
+            let key = format!(
+                "NOTIFY_{}_TELEGRAM",
+                project.id.to_ascii_uppercase().replace('-', "_")
+            );
+            watchdog_core::readiness::telegram_notify_requests(&get(&key))
+        })
+        .map(|project| project.id.as_ref().to_string())
+        .collect();
+    let chat_map = if requested.is_empty() {
+        watchdog_core::readiness::classify_chat_map(&get("TELEGRAM_CHAT_IDS"))
+    } else {
+        watchdog_core::readiness::chats_for_projects(
+            &get("TELEGRAM_CHAT_IDS"),
+            &requested.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    };
+    let route_requested =
+        !requested.is_empty() || !matches!(chat_map, watchdog_core::readiness::ChatMap::Absent);
     let (telegram_state, telegram_blocks) =
         watchdog_core::readiness::assess_telegram(watchdog_core::readiness::TelegramFacts {
             token_present: !get("TELEGRAM_BOT_TOKEN").is_empty(),
-            chat_map: watchdog_core::readiness::classify_chat_map(&get("TELEGRAM_CHAT_IDS")),
+            chat_map,
             route_requested,
             emergency_disable: settings.emergency_disable_telegram,
             last_send,

@@ -21,40 +21,15 @@ strip_ids() {
   printf '%s\n' "$1" | sed '/^$/d; /^#/d' | paste -sd, -
 }
 
-live=$(pnpm exec wrangler deployments status --config "$config" --json 2>/dev/null | python3 -c 'import json,sys
-try:
-    data=json.load(sys.stdin)
-except Exception:
-    print("")
-    raise SystemExit(0)
-import re
-found=""
-pattern=re.compile(r"^[0-9a-fA-F]{40}$")
-def take(message):
-    for token in reversed(message.split()):
-        if pattern.match(token):
-            return token
-    return ""
-def walk(node):
-    global found
-    if isinstance(node, dict):
-        annotations=node.get("annotations") or {}
-        message=annotations.get("workers/message") or ""
-        if message:
-            found=take(message)
-            return
-        for value in node.values():
-            walk(value)
-            if found:
-                return
-    elif isinstance(node, list):
-        for value in node:
-            walk(value)
-            if found:
-                return
-walk(data)
-print(found)
-')
+status_file=$(mktemp)
+if ! pnpm exec wrangler deployments status --config "$config" --json >"$status_file"; then
+  echo "cannot read the live deployment" >&2
+  exit 1
+fi
+if ! live=$(python3 scripts/live-revision.py "$status_file"); then
+  echo "the live deployment identity cannot be read" >&2
+  exit 1
+fi
 
 if [ -n "$live" ] && [ "$live" != "$sha" ]; then
   if ! git cat-file -e "$live^{commit}" 2>/dev/null; then
@@ -82,8 +57,8 @@ decision=$(
   sh scripts/deploy-decision.sh
 )
 if [ "$decision" != "deploy" ]; then
-  echo "skipping upload: live revision ${live:-none} is not behind $sha"
-  exit 0
+  echo "refusing upload: live revision ${live:-none} is not behind $sha" >&2
+  exit 1
 fi
 
 if [ -n "$live" ] && git cat-file -e "$live^{commit}" 2>/dev/null; then
@@ -114,8 +89,45 @@ for id in "$@"; do
   esac
 done
 
+ledger_file=$(mktemp)
+if ! pnpm exec wrangler d1 execute DB --remote --config "$config" --command "SELECT name FROM d1_migrations ORDER BY id" --json >"$ledger_file"; then
+  echo "cannot read the D1 migration ledger" >&2
+  exit 1
+fi
+if ! applied=$(python3 - "$ledger_file" <<'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(3)
+names = []
+saw_results = False
+def walk(node):
+    global saw_results
+    if isinstance(node, dict):
+        if isinstance(node.get("results"), list):
+            saw_results = True
+            for row in node["results"]:
+                name = row.get("name") if isinstance(row, dict) else None
+                if isinstance(name, str) and name:
+                    names.append(name.removesuffix(".sql"))
+        for value in node.values():
+            walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            walk(value)
+walk(data)
+if not saw_results:
+    raise SystemExit(3)
+print(",".join(names))
+PY
+); then
+  echo "the D1 migration ledger cannot be read" >&2
+  exit 1
+fi
+
 set +e
-plan=$(LIVE_FORWARD="$live_forward" NEW_REQUIRED="$new_ids" NEW_FILES="$new_ids" APPLIED="" sh scripts/schema-plan.sh)
+plan=$(LIVE_FORWARD="$live_forward" NEW_REQUIRED="$new_ids" NEW_FILES="$new_ids" APPLIED="$applied" sh scripts/schema-plan.sh)
 plan_status=$?
 set -e
 printf '%s\n' "$plan"

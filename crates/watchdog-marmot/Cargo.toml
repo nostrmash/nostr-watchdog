@@ -3,7 +3,7 @@
 [package]
 name = "watchdog-marmot"
 version = "0.3.0"
-description = "Official MDK session for the native Nostr Watchdog."
+description = "Official MDK session for the native Watchdog."
 edition = "2021"
 license = "Unlicense"
 publish = false

@@ -344,6 +344,18 @@ async fn the_dashboard_is_served_with_a_policy_and_the_overview_behind_a_token()
     commit(&server, MonitorStatus::Healthy, watchdog_native::now_ms());
 
     // The page itself holds no data, so it needs no token.
+    let root = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("{}/", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(root.headers()["location"], "/dashboard");
+
     let page = server.get("/dashboard", None).await;
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
@@ -384,6 +396,7 @@ async fn the_dashboard_is_served_with_a_policy_and_the_overview_behind_a_token()
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
 
     let off = Server::start(&[("DASHBOARD_ENABLED", "false")]).await;
+    assert_eq!(off.get("/", None).await.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         off.get("/dashboard", None).await.status(),
         StatusCode::NOT_FOUND

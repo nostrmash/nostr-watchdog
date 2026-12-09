@@ -63,7 +63,10 @@ pub(crate) async fn confirmed<L: ProbeLocations>(
     remaining_ms: i64,
     prior: PriorLocation,
 ) -> CheckResult {
+    // The Primal socket needs longer than a peer confirmation is given, and a
+    // peer that cannot finish it would be counted as agreeing with the failure.
     if monitor.kind == CheckKind::SignedHeartbeat
+        || monitor.kind == CheckKind::PrimalWs
         || remaining_ms < MIN_CONFIRM_MS
         || !needs_confirmation(&local, settings.probe_quorum, locations.count())
     {
@@ -87,7 +90,11 @@ pub async fn probe_once<H: HttpClient>(
     now: i64,
 ) -> Option<CheckResult> {
     let monitor = monitor_by_id(monitor_id)?;
-    if monitor.kind == CheckKind::SignedHeartbeat || get(&monitor.enable_var) != "true" {
+    if matches!(
+        monitor.kind,
+        CheckKind::SignedHeartbeat | CheckKind::PrimalWs
+    ) || get(&monitor.enable_var) != "true"
+    {
         return None;
     }
     let timeout_ms = settings.timeout_ms.min(LOCATION_TIMEOUT_MS);

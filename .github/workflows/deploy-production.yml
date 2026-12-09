@@ -38,12 +38,31 @@ jobs:
   qualify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: production
     outputs:
       decision: ${{ steps.gate.outputs.decision }}
       sha: ${{ steps.gate.outputs.sha }}
       message: ${{ steps.gate.outputs.message }}
     steps:
+      - name: Reject a foreign or non-push event before any checkout
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if [ "$EVENT" = "workflow_run" ]; then
+            test "$HEAD_REPO" = "$REPO"
+            test "$HEAD_BRANCH" = "main"
+            test "$RUN_EVENT" = "push"
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            test "$GITHUB_REF" = "refs/heads/main"
+          else
+            echo "unexpected event" >&2
+            exit 1
+          fi
+
       - name: Resolve the candidate SHA
         id: candidate
         env:
@@ -105,6 +124,39 @@ jobs:
                 scan=$conclusion
               fi
             done
+          fi
+          if [ "$emergency" = "true" ]; then
+            echo "emergency dispatch skips the CI job list; the live ancestor check still applies"
+          else
+          checks=$(sed '/^#/d; /^$/d' .github/required-checks.txt)
+          job_rows=$(
+            {
+              gh run list --commit "$TARGET" --workflow CI --branch main --limit 5 --json databaseId,headSha,event,conclusion
+              echo
+              gh run list --commit "$TARGET" --workflow "Secret scan" --branch main --limit 5 --json databaseId,headSha,event,conclusion
+            } | python3 scripts/select-qualified-runs.py "$TARGET"
+          )
+          set -- $job_rows
+          if [ "$#" -ne 2 ]; then
+            echo "decision=skip" >> "$GITHUB_OUTPUT"
+            echo "sha=$TARGET" >> "$GITHUB_OUTPUT"
+            echo "message=skip" >> "$GITHUB_OUTPUT"
+            echo "CI and the secret scan do not both have a successful push run for $TARGET"
+            exit 0
+          fi
+          jobs=$(
+            for id in "$@"; do
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs" --jq '.jobs[] | [.name, .conclusion] | @tsv'
+            done
+          )
+          qualified=$(REQUIRED_CHECKS="$checks" JOBS="$jobs" sh scripts/qualify-jobs.sh)
+          if [ "$qualified" != "accept" ]; then
+            echo "decision=skip" >> "$GITHUB_OUTPUT"
+            echo "sha=$TARGET" >> "$GITHUB_OUTPUT"
+            echo "message=skip" >> "$GITHUB_OUTPUT"
+            echo "a required check did not succeed for $TARGET"
+            exit 0
+          fi
           fi
           if git merge-base --is-ancestor "$TARGET" origin/main; then
             on_main=yes
@@ -183,7 +235,29 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SHA: ${{ needs.qualify.outputs.sha }}
           DEPLOY_MESSAGE: ${{ needs.qualify.outputs.message }}
-        run: pnpm install --frozen-lockfile && pnpm build:production && sh scripts/production-deploy.sh
+        run: pnpm install --frozen-lockfile && sh scripts/build-production-workers.sh && sh scripts/production-deploy.sh
+
+      - name: Verify the live revision before calling the deploy successful
+        if: steps.mode.outputs.upload == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EXPECTED_SHA: ${{ needs.qualify.outputs.sha }}
+        run: |
+          set -eu
+          started=$(date +%s%3N)
+          # The scheduler cron is one minute. A deploy is not successful until
+          # the verifier has actually run against the captured evidence.
+          ok=0
+          for _ in 1 2 3 4; do
+            if DEPLOY_STARTED_MS="$started" sh scripts/collect-production-evidence.sh "$RUNNER_TEMP/evidence" \
+              && sh scripts/verify-production.sh --fixture "$RUNNER_TEMP/evidence"; then
+              ok=1
+              break
+            fi
+            sleep 20
+          done
+          test "$ok" = 1
 
       - name: Record that verification fixtures passed for this SHA
         if: steps.mode.outputs.upload != 'true'

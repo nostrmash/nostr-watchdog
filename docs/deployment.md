@@ -19,9 +19,9 @@ WATCHDOG_ENABLED = "false"
 ALERTS_ENABLED = "false"
 ENABLE_MARMOT = "false"
 ENABLE_NIP17 = "false"
-DATABASE_PATH = "/var/lib/nostr-watchdog/watchdog.sqlite"
+DATABASE_PATH = "/var/lib/watchdog/watchdog.sqlite"
 MARMOT_HELPER = "/usr/local/bin/watchdog-marmot"
-MARMOT_ROOT = "/var/lib/nostr-watchdog/marmot"
+MARMOT_ROOT = "/var/lib/watchdog/marmot"
 ```
 
 Set the project sender, recipient and `BOOTSTRAP_RELAYS` for the native helper. Set `ENABLE_MARMOT = "true"`, complete onboarding, and check the authenticated Marmot diagnostics before enabling monitors and alerts. Leave `ENABLE_NIP17 = "false"` and Telegram credentials unset for Marmot-only delivery. [Alert delivery settings](configuration.md#alert-delivery)
@@ -43,12 +43,12 @@ After state loss or a point-in-time restore, suspend Marmot delivery until the o
 The [Orders walkthrough](../examples/orders/README.md) uses the versioned image, a mounted service catalog and an isolated fixture. To build the image from source on a Linux amd64 or arm64 host, run the following.
 
 ```bash
-docker build -t nostr-watchdog:local .
+docker build -t watchdog:local .
 docker run --rm -p 127.0.0.1:8787:8787 -v watchdog-data:/data \
-  --env-file /path/to/isolated-watchdog.env nostr-watchdog:local
+  --env-file /path/to/isolated-watchdog.env watchdog:local
 ```
 
-The published image is Linux amd64. A source build produces an image for the architecture of the build host, and CI builds and tests both amd64 and arm64. The image runs as UID 10001 with `/data/watchdog.sqlite`, `/data/marmot`, and the helper at `/usr/local/bin/watchdog-marmot`. Keep the same volume when replacing a container. Keep these paths together for backup and recovery. Odin and the Rust toolchain stay in build stages. The optional `image-test-driver` stage builds the independent MDK qualification driver used in CI.
+The published image is Linux amd64. Release v0.3.0 is `ghcr.io/nostrmash/nostr-watchdog:0.3.0` (`sha256:e7aa7979254cc2edfecb9f2d61c22a339e143521e22cb96606faf2ffa21acb52`). Later releases of `nostrmash/watchdog` publish `ghcr.io/nostrmash/watchdog`. A source build produces an image for the architecture of the build host, and CI builds and tests both amd64 and arm64. The image runs as UID 10001 with `/data/watchdog.sqlite`, `/data/marmot`, and the helper at `/usr/local/bin/watchdog-marmot`. Keep the same volume when replacing a container. Keep these paths together for backup and recovery. Odin and the Rust toolchain stay in build stages. The optional `image-test-driver` stage builds the independent MDK qualification driver used in CI.
 
 ## Cloudflare install
 
@@ -80,7 +80,7 @@ Set `name` to the Worker name you want in your account. If Wrangler has access t
 Create the D1 database, then paste its returned ID into `database_id`.
 
 ```bash
-pnpm exec wrangler d1 create nostr-watchdog --config wrangler.install.toml --update-config=false
+pnpm exec wrangler d1 create watchdog --config wrangler.install.toml --update-config=false
 pnpm exec wrangler d1 migrations apply DB --remote --config wrangler.install.toml
 ```
 
@@ -122,18 +122,22 @@ Redeploy the Worker and follow the WhiteNoise acceptance procedure with your Wor
 
 This section covers the repository's existing production deployment. Fresh installations use the [Cloudflare install guide](#cloudflare-install).
 
-| Component             | Production configuration                                                                               |
-| --------------------- | ------------------------------------------------------------------------------------------------------ |
-| Worker                | `watchdog` at `https://watchdog.nostrmash.com`, managed by `wrangler.production.toml`                  |
-| Operational storage   | The existing `nostr-watchdog` D1 database through `DB`                                                 |
-| Scheduled jobs        | Checks and dispatch each minute, vendor updates each hour                                              |
-| Cryptographic storage | The existing SQLite-backed `MarmotSender` Durable Object namespace through `MARMOT_SENDER`             |
+| Component             | Production configuration                                                                                                                                                   |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker                | `watchdog`, managed by `wrangler.production.toml`. It answers `https://watchdog.nostrmash.com` and `https://watchdog.birwix.workers.dev`                                   |
+| Operational storage   | The existing D1 database `nostr-watchdog` (`fbb00d08-4cd1-40a3-a4c5-437a439c1a09`) through `DB`. The database keeps its name.                                              |
+| Scheduled jobs        | Checks and dispatch each minute, vendor updates each hour. Only `watchdog` may hold these triggers.                                                                        |
+| Cryptographic storage | The existing SQLite-backed `MarmotSender` namespace (`b47d426a56c1400394b9006a7225c355`) through `MARMOT_SENDER`                                                           |
 
-The production entry point forwards HTTP and cron events to the monitoring module and exports the internal `MarmotSender` Durable Object. The Worker uses a CPU budget of 30 seconds. Preserve the production monitor and recipient variables already attached to `watchdog`. Set project routing flags on that Worker so they survive subsequent deployments. `MARMOT_BOOTSTRAP_RELAYS` configures initial Marmot key-package discovery independently of the NIP-17 `BOOTSTRAP_RELAYS`.
+`wrangler.production.toml` deploys the existing production data as `watchdog`. It is not a fresh install. Its migration tag `marmot-transfer-v1` moved `MarmotSender` from the previous Worker onto `watchdog`. Wrangler applies that tag once. Leave it in the manifest so a later deploy does not create a second namespace. Do not add `deleted_classes` for `MarmotSender`. A new installation uses [the install guide](#cloudflare-install) and `new_sqlite_classes` instead of this transfer.
+
+The script `nostr-watchdog` no longer exists. Do not recreate it, and do not deploy a transfer that names it. A version rollback of `watchdog` does not move `MarmotSender`. Qualify a recovery on a non-production account before any further destructive change: a new script name, crons stopped on the live script first, the same storage key, and no restore of an older MLS snapshot onto the live object.
+
+The production entry point forwards HTTP and cron events to the monitoring module and exports the internal `MarmotSender` Durable Object. The Worker uses a CPU budget of 30 seconds. The plain-text monitor and route variables live in `wrangler.production.toml`, and `keep_vars` preserves any additional non-secret variables already on `watchdog`. `MARMOT_BOOTSTRAP_RELAYS` configures initial Marmot key-package discovery independently of the NIP-17 `BOOTSTRAP_RELAYS`.
 
 ### Build and deploy
 
-Production uploads go through `.github/workflows/deploy-production.yml`. The workflow runs after CI and the secret scan have succeeded for one commit on `main`. It checks out that commit, not whatever `main` points at when a later step starts. Deploys queue on the `watchdog-production` concurrency group. A failed or cancelled check does not upload. An older queued success does not upload once `main` has moved, and it does not upload over a live revision that is not its ancestor.
+Production uploads go through `.github/workflows/deploy-production.yml`. The workflow runs after CI and the secret scan have succeeded for one commit on `main`. It checks out that commit, not whatever `main` points at when a later step starts. Deploys queue on the `watchdog-production` concurrency group. A failed or cancelled check does not upload. An older queued success does not upload once `main` has moved, and it does not upload over a live revision that is not its ancestor. Wrangler packages the two compiled modules into one Worker and records that commit on the Worker version.
 
 The workflow uploads only when the repository variable `WATCHDOG_PRODUCTION_DEPLOY` is `true`. Until then it runs the gate fixtures and leaves production untouched. Set that variable in the same change that removes the Workers Builds deploy command for this Worker. A Builds project that can still upload is a bypass, and the concurrency group does not cover it.
 
@@ -153,7 +157,11 @@ rustup component add llvm-tools
 cargo install worker-build --version 0.9.0 --locked
 pnpm install --frozen-lockfile
 pnpm build:production
-pnpm deploy:production
+# The first deploy needs the original secrets. Later deploys inherit them:
+# pnpm deploy:production
+pnpm exec wrangler deploy --config wrangler.production.toml \
+  --secrets-file /secure/watchdog-production-secrets.json \
+  --message "$(git rev-parse HEAD)"
 ```
 
 ### Capacity and recovery

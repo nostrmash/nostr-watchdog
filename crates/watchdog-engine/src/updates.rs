@@ -585,7 +585,10 @@ fn vendor_error<T, U>(
         .into_iter()
         .flatten()
     {
-        if matches!(code, "rate_limited" | "permission_denied" | "timeout") {
+        if matches!(
+            code,
+            "rate_limited" | "permission_denied" | "timeout" | "response_too_large"
+        ) {
             return Some(code);
         }
     }
@@ -721,6 +724,7 @@ where
             })
         }
         Github::PermissionDenied => Ok(kept_cache(&cache, "permission_denied")),
+        Github::TooLarge => Ok(kept_cache(&cache, "response_too_large")),
         Github::Timeout => Ok(kept_cache(&cache, "timeout")),
         Github::Unavailable => Ok(kept_cache(&cache, "unavailable")),
         Github::Ok { etag, body } => {
@@ -774,11 +778,48 @@ enum Github {
     NotModified,
     RateLimited(Option<i64>),
     PermissionDenied,
+    TooLarge,
     Timeout,
     Unavailable,
 }
 
+fn smaller_page(path: &str) -> Option<String> {
+    for (from, to) in [("per_page=20", "per_page=5"), ("per_page=5", "per_page=1")] {
+        if path.contains(from) {
+            return Some(path.replace(from, to));
+        }
+    }
+    None
+}
+
 async fn request_github<H: HttpClient>(
+    api_base: &str,
+    path: &str,
+    token: &str,
+    etag: Option<&str>,
+    timeout_ms: i64,
+    http: &H,
+) -> Github {
+    let mut path = path.to_string();
+    let mut result = request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
+    if matches!(result, Github::PermissionDenied) && !token.is_empty() {
+        // A rejected token must not hide the public release list.
+        result = request_github_once(api_base, &path, "", etag, timeout_ms, http).await;
+    }
+    while matches!(result, Github::TooLarge) {
+        let Some(next) = smaller_page(&path) else {
+            break;
+        };
+        path = next;
+        result = request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
+        if matches!(result, Github::PermissionDenied) && !token.is_empty() {
+            result = request_github_once(api_base, &path, "", etag, timeout_ms, http).await;
+        }
+    }
+    result
+}
+
+async fn request_github_once<H: HttpClient>(
     api_base: &str,
     path: &str,
     token: &str,
@@ -850,10 +891,13 @@ fn github_limited(response: &ProbeResponse) -> bool {
 }
 
 fn classify_github(response: ProbeResponse) -> Github {
+    if response.too_large {
+        return Github::TooLarge;
+    }
     if response.status == 304 {
         return Github::NotModified;
     }
-    if (300..400).contains(&response.status) || response.too_large {
+    if (300..400).contains(&response.status) {
         return Github::Unavailable;
     }
     if github_limited(&response) {
@@ -1212,6 +1256,69 @@ mod tests {
             coverage_for(true, false, false, SecurityStatus::Unknown),
             "unavailable"
         );
+        let mut huge = reply(200, &[], "[]");
+        huge.too_large = true;
+        assert!(matches!(classify_github(huge), Github::TooLarge));
+        assert_eq!(
+            smaller_page("/repos/getAlby/hub/releases?per_page=20").as_deref(),
+            Some("/repos/getAlby/hub/releases?per_page=5")
+        );
+    }
+
+    struct FallbackHttp {
+        calls: std::cell::RefCell<Vec<(String, bool)>>,
+    }
+
+    impl HttpClient for FallbackHttp {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            let authed = request.headers.contains_key("authorization");
+            self.calls.borrow_mut().push((request.url.clone(), authed));
+            if request.url.contains("per_page=20") {
+                return Ok(ProbeResponse {
+                    status: 200,
+                    headers: std::collections::HashMap::new(),
+                    body: Vec::new(),
+                    too_large: true,
+                });
+            }
+            if authed {
+                return Ok(ProbeResponse {
+                    status: 401,
+                    headers: std::collections::HashMap::new(),
+                    body: b"token-must-not-be-stored".to_vec(),
+                    too_large: false,
+                });
+            }
+            Ok(ProbeResponse {
+                status: 200,
+                headers: std::collections::HashMap::new(),
+                body: b"[]".to_vec(),
+                too_large: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_and_an_oversized_list_fall_back_to_a_public_page() {
+        let http = FallbackHttp {
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let result = request_github(
+            "https://api.github.com",
+            "/repos/getAlby/hub/releases?per_page=20",
+            "super-secret-token",
+            None,
+            1_000,
+            &http,
+        )
+        .await;
+        assert!(matches!(result, Github::Ok { .. }));
+        let calls = http.calls.borrow().clone();
+        assert!(calls
+            .iter()
+            .any(|(url, authed)| url.contains("per_page=5") && !authed));
+        let text = format!("{calls:?}");
+        assert!(!text.contains("super-secret-token"));
     }
 
     use watchdog_core::settings::load_settings;

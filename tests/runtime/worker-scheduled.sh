@@ -322,6 +322,7 @@ assert 'watchdog_job_last_run_failed{job="checks"} 0\n' in metrics, metrics
 HISTORY
 
 echo "dashboard, monitor overview and public status on D1"
+curl -sS -D "$persist/root.headers" -o /dev/null "$base/"
 curl -sS -D "$persist/dashboard.headers" "$base/dashboard" -o "$persist/dashboard.html"
 curl -sS -D "$persist/status-page.headers" "$base/status" -o "$persist/status-page.html"
 curl -sS -H "$status_auth_header" "$base/v1/monitors?days=90" -o "$persist/overview.json"
@@ -334,7 +335,7 @@ import json, sys
 from pathlib import Path
 persist = Path(sys.argv[1])
 for name, view, title in (
-    ("dashboard", "operator", "Nostr Watchdog"),
+    ("dashboard", "operator", "Watchdog"),
     ("status-page", "public", "Runtime fixture status"),
 ):
     headers = (persist / f"{name}.headers").read_text().lower()
@@ -346,6 +347,10 @@ for name, view, title in (
     assert html.startswith("<!doctype html>"), html[:80]
     assert f'<body data-view="{view}">' in html and f"<title>{title}</title>" in html, name
     assert "runtime-operator-token" not in html and "runtime-status-token" not in html, name
+root = (persist / "root.headers").read_text().lower()
+assert " 307" in root.splitlines()[0], root
+location = next(line for line in root.splitlines() if line.startswith("location:"))
+assert location.endswith("/dashboard"), root
 overview = json.loads((persist / "overview.json").read_text())
 assert overview["operator"] is False and overview["recording"] is True, overview
 web = next(monitor for monitor in overview["monitors"] if monitor["id"] == "sfs-web")

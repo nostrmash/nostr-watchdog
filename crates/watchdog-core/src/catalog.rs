@@ -160,6 +160,24 @@ pub fn monitors() -> Vec<MonitorDefinition> {
             bearer_secret: None,
             status_from_body: None,
         }),
+        MonitorDefinition {
+            id: "nostrmash-primal".into(),
+            project_id: "nostrmash".into(),
+            kind: CheckKind::PrimalWs,
+            display_name: "NostrMash Primal cache".into(),
+            enable_var: "ENABLE_NOSTRMASH_PRIMAL".into(),
+            interval_seconds: COMMON_INTERVAL,
+            failure_threshold: COMMON_FAILURE,
+            recovery_threshold: COMMON_RECOVERY,
+            unknown_threshold: COMMON_UNKNOWN,
+            severity: Severity::Critical,
+            incident_on_degraded: false,
+            runbook_path: "/nostrmash/primal".into(),
+            http: None,
+            net: None,
+            version_vendor: None,
+            public: false,
+        },
         heartbeat(
             "nostrmash-ingestor",
             "nostrmash",
@@ -320,7 +338,13 @@ pub fn extra_probe_budget_ms(get: &impl Fn(&str) -> String, default_timeout_ms: 
                     .map_or(0, |timeout| (timeout - default_timeout_ms).max(0)),
                 _ => 0,
             };
-            http.max(tcp)
+            // The Primal socket needs several seconds beside the short probes.
+            let primal = if monitor.kind == CheckKind::PrimalWs {
+                6_000
+            } else {
+                0
+            };
+            http.max(tcp).max(primal)
         })
         .max()
         .unwrap_or(0)

@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use watchdog_core::domain::{
     AlertClass, AlertDraft, DeliveryState, Destination, IncidentKind, MonitorStatus, NoticeEvent,
     Severity,
@@ -13,6 +13,55 @@ use super::*;
 use crate::ClaimKind;
 use watchdog_core::domain::{check_result, Notice};
 use watchdog_core::transition::{transition, TransitionInput};
+
+#[test]
+fn an_unknown_ledger_id_is_refused_before_startup_writes_a_migration() {
+    let store = SqliteStore::memory().unwrap();
+    let version = crate::schema::SCHEMA_VERSION;
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE id = ?1",
+            params![version],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (id, applied_at) VALUES ('0099_unknown', 0)",
+            [],
+        )
+        .unwrap();
+    }
+    let error = store.migrate().unwrap_err();
+    assert!(error.to_string().contains("schema_unsupported"), "{error}");
+    let conn = store.lock().unwrap();
+    let restored: bool = conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE id = ?1",
+            params![version],
+            |_| Ok(true),
+        )
+        .optional()
+        .unwrap()
+        .unwrap_or(false);
+    assert!(!restored);
+}
+
+#[test]
+fn opening_again_does_not_apply_a_second_copy() {
+    let store = SqliteStore::memory().unwrap();
+    let count = |store: &SqliteStore| -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let before = count(&store);
+    store.migrate().unwrap();
+    assert_eq!(count(&store), before);
+}
 
 #[test]
 fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() {

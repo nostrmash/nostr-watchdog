@@ -75,6 +75,9 @@ fn first_check(kind: IncidentKind, probe: CheckKind) -> &'static str {
         (_, CheckKind::TlsExpiry) => "Check the certificate and its renewal.",
         (_, CheckKind::AlbyHub) => "Check Alby Hub status and its node connection.",
         (_, CheckKind::Btcpay) => "Check BTCPay Server health and node synchronization.",
+        (_, CheckKind::PrimalWs) => {
+            "Check the public Primal cache socket and the stored note it returns."
+        }
     }
 }
 

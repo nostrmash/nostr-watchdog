@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::future::{join, join_all};
 use uuid::Uuid;
 use watchdog_core::catalog::{project_by_id, telegram_chat};
 use watchdog_core::clock::Clock;
@@ -113,85 +113,67 @@ where
             .await?;
         let due = due_monitors(store, get, started).await?;
         let width = settings.concurrency.max(1) as usize;
-        for chunk in due.chunks(width) {
-            let renew_at = clock.unix_ms();
-            if renew_at >= deadline_ms {
-                cycle_error = Some("budget_exhausted".to_string());
-                break;
-            }
-            let remaining = (deadline_ms - renew_at).clamp(1_000, settings.timeout_ms);
-            if !store
-                .renew_lease("checks", &owner, renew_at + lease_ms, renew_at)
-                .await?
-            {
-                cycle_error = Some("lease_lost".to_string());
-                break;
-            }
-            let probed = join_all(chunk.iter().map(|monitor| async move {
-                let before = store
-                    .load_memory(&monitor.id)
-                    .await
-                    .map_err(|_| "monitor_load_failed")?;
-                let heartbeat = if monitor.kind == watchdog_core::CheckKind::SignedHeartbeat {
-                    store
-                        .read_heartbeat(&monitor.id)
-                        .await
-                        .map_err(|_| "heartbeat_read_failed")?
-                } else {
-                    None
-                };
-                let result = probe_monitor(
-                    monitor,
-                    get,
-                    &ProbeContext {
-                        private_network: settings.private_network,
-                        budget: ProbeBudget {
-                            default_timeout_ms: remaining,
-                            cycle_remaining_ms: deadline_ms.saturating_sub(clock.unix_ms()),
-                        },
-                        now: started,
-                        stale_seconds: settings.stale_seconds,
-                        progress_seconds: settings.progress_seconds,
-                        heartbeat: heartbeat.as_ref(),
-                        dns_resolver: &settings.dns_resolver,
-                    },
-                    http,
-                )
-                .await;
-                let prior = watchdog_core::locations::prior_location(
-                    before.memory.status,
-                    before.memory.consecutive_unknowns,
-                    before.memory.last_unknown_reason.as_deref(),
-                );
-                let result = confirmed(
-                    locations,
-                    settings,
-                    monitor,
-                    result,
-                    deadline_ms.saturating_sub(clock.unix_ms()),
-                    prior,
-                )
-                .await;
-                Ok::<_, &'static str>((monitor, before, result))
-            }))
-            .await;
-            for observation in probed {
-                let (monitor, before, result) = match observation {
-                    Ok(sample) => sample,
-                    Err(code) => {
-                        cycle_error = Some(String::from(code));
-                        continue;
-                    }
-                };
-                match apply_probe(store, settings, get, monitor, &before, &result, started).await {
-                    Ok(outcome) => {
-                        if !outcome.committed {
-                            // A newer generation won. The stale observation is discarded.
-                        }
-                    }
-                    Err(_) => cycle_error = Some("monitor_commit_failed".to_string()),
+        // The Primal socket needs several seconds. Run it beside the short
+        // probes so it does not stretch their wave or their request timeout.
+        let (primal_due, rest): (Vec<_>, Vec<_>) = due
+            .into_iter()
+            .partition(|monitor| monitor.kind == watchdog_core::CheckKind::PrimalWs);
+        let observation = Observation {
+            store,
+            settings,
+            get,
+            http,
+            locations,
+            started,
+            deadline_ms,
+        };
+        let primal_work = async {
+            let mut error = None;
+            for monitor in &primal_due {
+                let now = clock.unix_ms();
+                if now >= deadline_ms {
+                    error.get_or_insert("budget_exhausted");
+                    break;
+                }
+                if let Err(code) = observe(&observation, monitor, now, settings.timeout_ms).await {
+                    error.get_or_insert(code);
                 }
             }
+            error
+        };
+        let rest_work = async {
+            let mut error = None;
+            for chunk in rest.chunks(width) {
+                let renew_at = clock.unix_ms();
+                if renew_at >= deadline_ms {
+                    error.get_or_insert("budget_exhausted");
+                    break;
+                }
+                let remaining = (deadline_ms - renew_at).clamp(1_000, settings.timeout_ms);
+                if !store
+                    .renew_lease("checks", &owner, renew_at + lease_ms, renew_at)
+                    .await?
+                {
+                    error.get_or_insert("lease_lost");
+                    break;
+                }
+                let probed = join_all(
+                    chunk
+                        .iter()
+                        .map(|monitor| observe(&observation, monitor, renew_at, remaining)),
+                )
+                .await;
+                for observation in probed {
+                    if let Err(code) = observation {
+                        error.get_or_insert(code);
+                    }
+                }
+            }
+            Ok::<_, watchdog_store::StoreError>(error)
+        };
+        let (primal_error, rest_error) = join(primal_work, rest_work).await;
+        if let Some(code) = primal_error.or(rest_error?) {
+            cycle_error = Some(code.to_string());
         }
         let _ = store.prune(clock.unix_ms()).await;
         Ok::<(), watchdog_store::StoreError>(())
@@ -212,7 +194,13 @@ where
             cycle_error.is_none().then_some(finished),
         )
         .await?;
-    if watchdog_core::settings::deadman_due(cycle_error.is_none(), &settings.deadman_url) {
+    let monitors_fresh = monitors_are_fresh(store, get, settings, finished)
+        .await
+        .unwrap_or(false);
+    if watchdog_core::settings::deadman_due(
+        cycle_error.is_none() && monitors_fresh,
+        &settings.deadman_url,
+    ) {
         let _ = http
             .send(ProbeRequest {
                 method: "GET",
@@ -226,6 +214,116 @@ where
     }
     let _ = notifier;
     work
+}
+
+struct Observation<'a, S, H, L, G> {
+    store: &'a S,
+    settings: &'a Settings,
+    get: &'a G,
+    http: &'a H,
+    locations: &'a L,
+    started: i64,
+    deadline_ms: i64,
+}
+
+async fn observe<S, H, L, G>(
+    observation: &Observation<'_, S, H, L, G>,
+    monitor: &MonitorDefinition,
+    now_ms: i64,
+    request_timeout_ms: i64,
+) -> Result<(), &'static str>
+where
+    S: OperationalStore,
+    H: HttpClient,
+    L: ProbeLocations,
+    G: Fn(&str) -> String,
+{
+    let before = observation
+        .store
+        .load_memory(&monitor.id)
+        .await
+        .map_err(|_| "monitor_load_failed")?;
+    let heartbeat = if monitor.kind == watchdog_core::CheckKind::SignedHeartbeat {
+        observation
+            .store
+            .read_heartbeat(&monitor.id)
+            .await
+            .map_err(|_| "heartbeat_read_failed")?
+    } else {
+        None
+    };
+    let result = probe_monitor(
+        monitor,
+        observation.get,
+        &ProbeContext {
+            private_network: observation.settings.private_network,
+            budget: ProbeBudget {
+                default_timeout_ms: request_timeout_ms,
+                cycle_remaining_ms: observation.deadline_ms.saturating_sub(now_ms),
+            },
+            now: observation.started,
+            stale_seconds: observation.settings.stale_seconds,
+            progress_seconds: observation.settings.progress_seconds,
+            heartbeat: heartbeat.as_ref(),
+            dns_resolver: &observation.settings.dns_resolver,
+        },
+        observation.http,
+    )
+    .await;
+    let prior = watchdog_core::locations::prior_location(
+        before.memory.status,
+        before.memory.consecutive_unknowns,
+        before.memory.last_unknown_reason.as_deref(),
+    );
+    let result = confirmed(
+        observation.locations,
+        observation.settings,
+        monitor,
+        result,
+        observation.deadline_ms.saturating_sub(now_ms),
+        prior,
+    )
+    .await;
+    apply_probe(
+        observation.store,
+        observation.settings,
+        observation.get,
+        monitor,
+        &before,
+        &result,
+        observation.started,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|_| "monitor_commit_failed")
+}
+
+/// An idle cycle still counts when every enabled monitor was checked inside
+/// its freshness window. A missed monitor does not refresh the external checker.
+async fn monitors_are_fresh<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    settings: &Settings,
+    now: i64,
+) -> Result<bool, watchdog_store::StoreError> {
+    let last: HashMap<_, _> = store.last_checks().await?.into_iter().collect();
+    for monitor in watchdog_core::catalog::enabled_monitors(get) {
+        let Some(Some(at)) = last.get(monitor.id.as_ref()).copied() else {
+            return Ok(false);
+        };
+        let window = if monitor.kind == watchdog_core::CheckKind::SignedHeartbeat {
+            settings.stale_seconds.saturating_mul(1_000)
+        } else {
+            monitor
+                .interval_seconds
+                .saturating_mul(2_000)
+                .saturating_add(60_000)
+        };
+        if now.saturating_sub(at) > window {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 async fn due_monitors<S: OperationalStore>(

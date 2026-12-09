@@ -133,7 +133,53 @@ pub fn assess_telegram(facts: TelegramFacts) -> (&'static str, bool) {
     }
 }
 
-/// Classify a chat map without returning its contents.
+/// `false`, `off`, and `disabled` are not a request. An empty value is the
+/// default, which is also not a request.
+pub fn telegram_notify_requests(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "false" | "off" | "disabled"
+    )
+}
+
+fn numeric_chat(value: &serde_json::Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        !text.is_empty()
+            && text.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
+            && text.chars().any(|ch| ch.is_ascii_digit())
+    })
+}
+
+/// Every explicitly routed project needs its own numeric chat id.
+pub fn chats_for_projects(raw: &str, projects: &[&str]) -> ChatMap {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "{}" {
+        return if projects.is_empty() {
+            ChatMap::Absent
+        } else {
+            ChatMap::Invalid
+        };
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return ChatMap::Invalid;
+    };
+    if !map.values().all(numeric_chat) {
+        return ChatMap::Invalid;
+    }
+    if projects.is_empty() {
+        return if map.is_empty() {
+            ChatMap::Absent
+        } else {
+            ChatMap::Valid
+        };
+    }
+    if projects.iter().all(|project| map.get(*project).is_some()) {
+        ChatMap::Valid
+    } else {
+        ChatMap::Invalid
+    }
+}
+
 pub fn classify_chat_map(raw: &str) -> ChatMap {
     let raw = raw.trim();
     if raw.is_empty() || raw == "{}" {
@@ -145,13 +191,7 @@ pub fn classify_chat_map(raw: &str) -> ChatMap {
     if map.is_empty() {
         return ChatMap::Absent;
     }
-    let numeric = map.values().all(|value| {
-        value.as_str().is_some_and(|text| {
-            !text.is_empty()
-                && text.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
-                && text.chars().any(|ch| ch.is_ascii_digit())
-        })
-    });
+    let numeric = map.values().all(numeric_chat);
     if numeric {
         ChatMap::Valid
     } else {
@@ -259,6 +299,17 @@ mod tests {
         assert_eq!(classify_chat_map("{"), ChatMap::Invalid);
         assert_eq!(classify_chat_map(r#"{"shop":"123"}"#), ChatMap::Valid);
         assert_eq!(classify_chat_map(r#"{"shop":"desk"}"#), ChatMap::Invalid);
+        assert!(!telegram_notify_requests("false"));
+        assert!(!telegram_notify_requests(""));
+        assert!(telegram_notify_requests("true"));
+        assert_eq!(
+            chats_for_projects(r#"{"shop":"123"}"#, &["shop", "other"]),
+            ChatMap::Invalid
+        );
+        assert_eq!(
+            chats_for_projects(r#"{"shop":"123","other":"4"}"#, &["shop"]),
+            ChatMap::Valid
+        );
         assert_eq!(
             telegram_send(Some("failed"), Some("unauthorized")),
             TelegramSend::Rejected

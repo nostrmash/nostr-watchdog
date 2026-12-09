@@ -2,7 +2,7 @@
   "name": "nostr-watchdog",
   "version": "0.3.0",
   "private": true,
-  "description": "Local development and deployment tools for the Rust Nostr Watchdog.",
+  "description": "Local development and deployment tools for Watchdog.",
   "license": "Unlicense",
   "type": "module",
   "packageManager": "pnpm@12.21.0",
@@ -11,10 +11,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/nostrmash/nostr-watchdog.git"
+    "url": "https://github.com/nostrmash/watchdog.git"
   },
   "bugs": {
-    "url": "https://github.com/nostrmash/nostr-watchdog/issues"
+    "url": "https://github.com/nostrmash/watchdog/issues"
   },
   "keywords": [
     "cloudflare-workers",

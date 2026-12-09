@@ -1,6 +1,6 @@
 # Architecture
 
-Nostr Watchdog is one monitoring service with two process shapes. The domain rules live once, in `watchdog-core`. The native binary and the Worker both call `watchdog-engine`. The Worker storage is D1. The native storage is SQLite. MDK state is not in either of those databases.
+Watchdog is one monitoring service with two process shapes. The domain rules live once, in `watchdog-core`. The native binary and the Worker both call `watchdog-engine`. The Worker storage is D1. The native storage is SQLite. MDK state is not in either of those databases.
 
 ```text
 watchdog-core          decisions, URL policy, incident transitions, alert text
@@ -51,7 +51,7 @@ A check that fails can be repeated from other locations before the transition lo
 
 ## Cloudflare
 
-The Cloudflare Worker routes monitoring and delivery through its public entry point and per-project Marmot synchronization and maintenance through an internal Durable Object. The cryptographic module runs the official MDK engine with a synchronous storage provider and stores a sealed account per SQLite Durable Object. Each retirement commits the sealed account and authenticated history index in one SQLite transaction. Relay I/O happens after cryptographic admission. The monitoring module keeps only sanitized evidence.
+The Cloudflare Worker routes monitoring and delivery through its public entry point and per-project Marmot synchronization and maintenance through an internal Durable Object. When `ENABLE_NOSTRMASH_PRIMAL` is true, that same scheduled cycle also opens the public NostrMash Primal cache socket. The cryptographic module runs the official MDK engine with a synchronous storage provider and stores a sealed account per SQLite Durable Object. Each retirement commits the sealed account and authenticated history index in one SQLite transaction. Relay I/O happens after cryptographic admission. The monitoring module keeps only sanitized evidence.
 
 Both runtimes use the same conversation-mode policy. MDK projects an unnamed MLS chat with two distinct account IDs as direct. Each account can have multiple leaves. A nonempty profile name yields a group row. The roster component `0x800e` identifies the hidden account device-management group. WhiteNoise iOS reads MDK's presented chat-list projection. New direct chats use an empty profile name and description and normal Nostr routing, so WhiteNoise can render the other account's identity. [Pinned MDK projection](https://github.com/marmot-protocol/mdk/blob/ca52a04718628f08ed76b777df9c444594074182/crates/storage-sqlite/src/app/chat_list.rs) [WhiteNoise iOS projection client](https://github.com/marmot-protocol/whitenoise-ios/blob/develop/whitenoise-ios/Chats/ChatListProjectionClient.swift)
 

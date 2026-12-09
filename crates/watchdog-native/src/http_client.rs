@@ -1,8 +1,9 @@
 //! The probe HTTP client: pinned DNS, no redirects, no proxy, bounded bodies.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
-use watchdog_engine::{ConnectRequest, HttpClient, ProbeRequest, ProbeResponse};
+use watchdog_engine::{ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse};
 
 use crate::{net, tls};
 
@@ -68,6 +69,7 @@ impl HttpClient for ReqwestClient {
             "retry-after",
             "x-ratelimit-reset",
             "x-ratelimit-remaining",
+            "cf-mitigated",
         ] {
             if let Some(value) = response
                 .headers()
@@ -127,6 +129,17 @@ impl HttpClient for ReqwestClient {
     async fn certificate_expiry(&self, request: ConnectRequest) -> Result<i64, String> {
         let (address, remaining) = pinned(&request).await?;
         tls::certificate_not_after(&request.host, address, tls::public_roots(), remaining).await
+    }
+
+    async fn primal_cache(
+        &self,
+        url: &str,
+        note_id: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        crate::primal::NativePrimal
+            .converse(url, note_id, timeout)
+            .await
     }
 }
 

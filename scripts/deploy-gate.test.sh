@@ -68,4 +68,39 @@ assert_eq "$(plan 0002_future 0001_init,0002_future 0001_init,0002_future 0001_i
 
 sh scripts/check-migrations.sh
 
+checks=$(sed '/^#/d; /^$/d' .github/required-checks.txt)
+jobs=$(printf '%s\n' "$checks" | awk '{print $0 "\tsuccess"}')
+assert_eq "$(REQUIRED_CHECKS="$checks" JOBS="$jobs" sh scripts/qualify-jobs.sh)" "accept"
+# A skipped required job is not a success, and an unrelated success does not fill it.
+jobs=$(printf '%s\n' "$checks" | awk 'NR==1 {print $0 "\tskipped"; next} {print $0 "\tsuccess"}')
+assert_eq "$(REQUIRED_CHECKS="$checks" JOBS="$jobs" sh scripts/qualify-jobs.sh)" "reject"
+jobs=$(printf '%s\tsuccess\nunrelated\tsuccess\n' rust)
+assert_eq "$(REQUIRED_CHECKS="$checks" JOBS="$jobs" sh scripts/qualify-jobs.sh)" "reject"
+pair=$(printf '%s\n%s\n' \
+  '[{"databaseId":11,"headSha":"abc","event":"push","conclusion":"success"}]' \
+  '[{"databaseId":22,"headSha":"abc","event":"push","conclusion":"success"}]')
+assert_eq "$(printf '%s\n' "$pair" | python3 scripts/select-qualified-runs.py abc)" "11 22"
+skipped=$(printf '%s\n%s\n' \
+  '[{"databaseId":11,"headSha":"abc","event":"push","conclusion":"success"}]' \
+  '[{"databaseId":22,"headSha":"abc","event":"push","conclusion":"skipped"}]')
+assert_eq "$(printf '%s\n' "$skipped" | python3 scripts/select-qualified-runs.py abc)" ""
+newer=$(mktemp)
+printf '%s\n' '{"deployments":[
+  {"created_on":"2026-12-08T21:00:00Z","annotations":{"workers/message":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+  {"created_on":"2026-12-09T09:00:00Z","annotations":{"workers/message":"emergency octo: relay down bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+]}' >"$newer"
+assert_eq "$(python3 scripts/live-revision.py "$newer")" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+empty=$(mktemp)
+printf '%s\n' '{}' >"$empty"
+assert_eq "$(python3 scripts/live-revision.py "$empty")" ""
+if python3 scripts/live-revision.py "$newer" >/dev/null; then
+  :
+fi
+broken=$(mktemp)
+printf '%s\n' '{"deployments":[{"created_on":"2026-12-09T09:00:00Z","annotations":{"workers/message":"not-a-sha"}}]}' >"$broken"
+if python3 scripts/live-revision.py "$broken" >/dev/null; then
+  echo "an unreadable live revision must fail" >&2
+  exit 1
+fi
+
 echo "deploy gate ok"

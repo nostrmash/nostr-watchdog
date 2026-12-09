@@ -69,7 +69,30 @@ pub const SCHEMA_VERSION: &str = "0014_secondary_page_maintenance";
 ///
 /// A compatibility revision lists the next id here and does not add its SQL
 /// to [`MIGRATIONS`] or to `migrations/`. Knowing an id is not applying it.
-pub const FORWARD_COMPATIBLE: &[&str] = &[];
+/// Ids this binary recognizes and does not require. The file is the only list.
+pub fn forward_compatible_ids() -> Vec<&'static str> {
+    include_str!("../../../schema/forward-compatible.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect()
+}
+
+/// Refuse before any migration write when the ledger contains an id this
+/// binary does not know. Optional ids are accepted and are not returned as
+/// work. The caller applies only required ids that are still absent.
+#[cfg_attr(not(any(test, feature = "sqlite")), allow(dead_code))]
+pub fn startup_plan(applied: &[String]) -> Result<(), &'static str> {
+    let optional = forward_compatible_ids();
+    for id in applied {
+        let required = MIGRATIONS.iter().any(|(known, _)| known == id);
+        let known = required || optional.iter().any(|row| row == id);
+        if !known {
+            return Err("schema_unsupported");
+        }
+    }
+    Ok(())
+}
 
 /// How a binary treats one migration id.
 ///
@@ -255,7 +278,8 @@ pub const REQUIRED_TABLES: &[&str] = &[
 /// know is a newer schema and is refused.
 pub fn schema_status(applied: &[String], missing: &[String]) -> Result<(), &'static str> {
     let required: Vec<&str> = MIGRATIONS.iter().map(|(id, _)| *id).collect();
-    ledger_status(&required, FORWARD_COMPATIBLE, applied, missing)
+    let optional = forward_compatible_ids();
+    ledger_status(&required, &optional, applied, missing)
 }
 
 #[cfg(test)]
@@ -280,9 +304,13 @@ mod tests {
         newer.push("0010_future".to_string());
         assert_eq!(schema_status(&newer, &[]), Err("schema_unsupported"));
         assert_eq!(SCHEMA_VERSION, MIGRATIONS.last().unwrap().0);
-        for id in FORWARD_COMPATIBLE {
-            assert!(!MIGRATIONS.iter().any(|(known, _)| known == id));
+        for id in forward_compatible_ids() {
+            assert!(!MIGRATIONS.iter().any(|(known, _)| *known == id));
         }
+        assert_eq!(startup_plan(&all()), Ok(()));
+        let mut unknown = all();
+        unknown.push("0099_unknown".to_string());
+        assert_eq!(startup_plan(&unknown), Err("schema_unsupported"));
     }
 
     #[test]

@@ -598,7 +598,12 @@
     return el(
       "section",
       { class: "card signin" },
-      el("header", {}, el("h1", { text: "Nostr Watchdog" })),
+      el(
+        "header",
+        {},
+        el("h1", { text: "Watchdog" }),
+        el("div", { class: "small muted", text: "by NostrMash" }),
+      ),
       el(
         "div",
         { class: "body" },
@@ -1098,10 +1103,10 @@
         el(
           "div",
           { class: "grow" },
-          el("h1", { text: "Nostr Watchdog" }),
+          el("h1", { text: "Watchdog" }),
           el("div", {
             class: "small muted",
-            text: "Updated " + clock(overview.generatedAt),
+            text: "by NostrMash · Updated " + clock(overview.generatedAt),
           }),
         ),
         el("span", {

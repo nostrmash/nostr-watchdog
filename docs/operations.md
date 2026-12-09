@@ -25,6 +25,7 @@
 | `GET /v1/monitors/:monitorId/uptime`       | operator or read-only bearer | Uptime, check counts and latency for the last 24 hours, 7, 30 and 90 days, and one entry per day                                                                                  |
 | `GET /metrics`                             | operator or read-only bearer | Prometheus text format                                                                                                                                                            |
 | `GET /v1/monitors`                         | operator or read-only bearer | Every catalog monitor with its current state. `days=90` adds 7, 30 and 90 day uptime and one value per day                                                                        |
+| `GET /`                                    | none                         | Redirects to `/dashboard` while that page is enabled. 404 when `DASHBOARD_ENABLED=false`                                                                                          |
 | `GET /dashboard`                           | none for the page            | The operator dashboard, as one HTML page. It holds no data and asks for a token. `DASHBOARD_ENABLED=false` removes it                                                             |
 | `GET /status`                              | none                         | The public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                                                      |
 | `GET /v1/public/status`                    | none                         | The data behind the public status page. 404 unless `PUBLIC_STATUS_PAGE=true`                                                                                                      |
@@ -106,7 +107,7 @@ Only monitors that are switched on have series. A monitor that has not been chec
 
 ```yaml
 scrape_configs:
-  - job_name: nostr-watchdog
+  - job_name: watchdog
     scheme: https
     metrics_path: /metrics
     authorization:

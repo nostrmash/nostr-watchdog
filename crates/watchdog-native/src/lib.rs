@@ -1,4 +1,4 @@
-//! Native Nostr Watchdog. No Cloudflare account is required.
+//! Native Watchdog. No Cloudflare account is required.
 
 use std::collections::HashMap;
 
@@ -10,6 +10,7 @@ pub mod loops;
 pub mod marmot;
 pub mod net;
 pub mod notifier;
+mod primal;
 pub mod relay;
 pub mod routes;
 pub mod tls;

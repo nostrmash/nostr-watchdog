@@ -50,6 +50,18 @@ pub trait HttpClient {
         let _ = request;
         async { Err(UNSUPPORTED.to_string()) }
     }
+
+    /// Speaks the public Primal cache socket. A runtime that cannot open it
+    /// returns [`UNSUPPORTED`].
+    fn primal_cache(
+        &self,
+        url: &str,
+        note_id: &str,
+        timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<(), String>> {
+        let _ = (url, note_id, timeout);
+        async { Err(UNSUPPORTED.to_string()) }
+    }
 }
 
 /// One connection to open, after the destination rules passed.
@@ -223,6 +235,9 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
                 http,
             )
             .await
+        }
+        watchdog_core::CheckKind::PrimalWs => {
+            crate::primal::probe_primal(get, private_network, budget, http).await
         }
     }
 }

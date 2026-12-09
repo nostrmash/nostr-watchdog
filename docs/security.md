@@ -1,6 +1,6 @@
 # Security model
 
-Nostr Watchdog sends operational alerts. Treat the sender keys, operator token, vendor tokens, and stored Marmot MLS state as secrets. The service does not need the operator's personal Nostr key.
+Watchdog sends operational alerts. Treat the sender keys, operator token, vendor tokens, and stored Marmot MLS state as secrets. The service does not need the operator's personal Nostr key.
 
 ## What the native process protects
 

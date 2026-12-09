@@ -635,7 +635,7 @@ impl Session {
         }
         let test_id = format!("migration-test:{}", payload_hash(&format!("{project}:{id}")));
         if action == "test" {
-            let text = format!("Nostr Watchdog {project} conversation migration test ({id}).");
+            let text = format!("Watchdog {project} conversation migration test ({id}).");
             view["test"] = self.send_in_project(&test_id, project, &account, &target, &text, &[recipient]).await?;
             return Ok(view);
         }

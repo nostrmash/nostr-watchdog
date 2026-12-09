@@ -74,6 +74,8 @@ Blossom `/ready` already reports database, storage, pending commits, dead letter
 
 The worker heartbeat's `loopAt` is the last claim-loop iteration. `idle` is true only after that loop has successfully claimed an empty queue and nothing is in flight. A claim error is not idle. Completing a job changes `progress`. The ingestor does not send a sample until the relay manager has reported state. `idle` is true when at least one configured relay is connected, including a quiet relay. It is false when no relays are configured or every configured relay is disconnected. A quiet connected relay is not a failed ingestor. A failed heartbeat send does not stop ingestion.
 
+`nostrmash-primal` checks the public iOS cache path. Set `ENABLE_NOSTRMASH_PRIMAL` to `true`. The probe uses `NOSTRMASH_API_READY_URL` for its origin, so that readiness URL has to be set too. It reads `GET /ready`, selects one stored note from trending discovery, and reads that note back over `wss://<host>/primal/ws/v1` with zlib, the iOS default settings, and the note id. A passing run is healthy. Two failures open a critical incident. The check runs in the same scheduled cycle as the other monitors. `GET /ready` stays the dependency check; this one proves the public cache socket.
+
 ## Read and publish gateways
 
 `nostrmash-read-gateway` and `nostrmash-publish-gateway` are HTTP monitors. Both stay disabled until their enable flag is `true` and the matching URL is set. Readiness is `GET /health` with `status` equal to `ok`. That does not prove a read or a publish works.

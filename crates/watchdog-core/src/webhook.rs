@@ -250,7 +250,7 @@ fn pagerduty_event(routing_key: &str, alert: &WebhookAlert<'_>) -> Value {
         "routing_key": routing_key,
         "event_action": action,
         "dedup_key": alert.incident_id.unwrap_or(alert.dedupe_key),
-        "client": "Nostr Watchdog",
+        "client": "Watchdog",
         "payload": {
             "summary": summary,
             "source": alert.monitor_id,
