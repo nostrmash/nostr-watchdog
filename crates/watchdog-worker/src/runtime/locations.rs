@@ -112,7 +112,7 @@ impl DurableObject for ProbeLocation {
             Some(id) if req.method() == Method::Post && !id.is_empty() => id,
             _ => return Response::error("not_found", 404),
         };
-        let Ok(vars) = read_config(&self.env) else {
+        let Ok(vars) = read_config(&self.env).await else {
             return Response::error("catalog_configuration_invalid", 503);
         };
         let get = |key: &str| vars.get(key).cloned().unwrap_or_default();

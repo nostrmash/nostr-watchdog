@@ -114,8 +114,11 @@ mod tests {
 
     impl Scratch {
         fn file(name: &str, text: &str) -> (Self, String) {
-            let dir =
-                std::env::temp_dir().join(format!("watchdog-config-{}-{name}", std::process::id()));
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("watchdog-config-{}-{n}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join(name);
             std::fs::write(&path, text).unwrap();
