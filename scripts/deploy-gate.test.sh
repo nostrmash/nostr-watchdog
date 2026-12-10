@@ -134,4 +134,18 @@ fi
 
 sh scripts/place-production-bundles.test.sh
 
+bundle=$(mktemp -d)
+mkdir -p "$bundle/crates/watchdog-worker/build/worker" \
+  "$bundle/crates/watchdog-marmot-worker/worker/build/worker"
+printf 'worker\n' >"$bundle/crates/watchdog-worker/build/worker/shim.mjs"
+printf 'marmot\n' >"$bundle/crates/watchdog-marmot-worker/worker/build/worker/shim.mjs"
+archive=$(mktemp)
+sh scripts/pack-production-bundles.sh "$bundle" "$archive"
+tar -tf "$archive" | grep -qx 'crates/watchdog-worker/build/worker/shim.mjs'
+tar -tf "$archive" | grep -qx 'crates/watchdog-marmot-worker/worker/build/worker/shim.mjs'
+restored=$(mktemp -d)
+sh scripts/restore-production-bundles.sh "$archive" "$restored"
+assert_eq "$(cat "$restored/crates/watchdog-worker/build/worker/shim.mjs")" "worker"
+assert_eq "$(cat "$restored/crates/watchdog-marmot-worker/worker/build/worker/shim.mjs")" "marmot"
+
 echo "deploy gate ok"

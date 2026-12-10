@@ -230,12 +230,13 @@ jobs:
       - name: Build the production bundles without Cloudflare credentials
         run: sh scripts/build-production-workers.sh
 
+      - name: Pack the production bundles with their repository paths
+        run: sh scripts/pack-production-bundles.sh "$PWD" "$RUNNER_TEMP/production-bundles.tar"
+
       - uses: actions/upload-artifact@v4
         with:
           name: production-bundles
-          path: |
-            crates/watchdog-worker/build
-            crates/watchdog-marmot-worker/worker/build
+          path: ${{ runner.temp }}/production-bundles.tar
           if-no-files-found: error
 
   deploy:
@@ -259,10 +260,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: production-bundles
-          path: bundles
+          path: ${{ runner.temp }}/production-bundles
 
-      - name: Put the built workers where the production module imports them
-        run: sh candidate/scripts/place-production-bundles.sh "$GITHUB_WORKSPACE/bundles" "$GITHUB_WORKSPACE/candidate"
+      - name: Restore the production bundles onto the qualified tree
+        run: sh candidate/scripts/restore-production-bundles.sh "$RUNNER_TEMP/production-bundles/production-bundles.tar" candidate
 
       - uses: actions/setup-node@v7
         with:
