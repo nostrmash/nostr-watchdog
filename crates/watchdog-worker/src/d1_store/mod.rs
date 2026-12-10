@@ -16,6 +16,7 @@ use watchdog_store::{
 };
 use worker::{D1Database, D1PreparedStatement};
 
+mod catalog;
 mod heartbeat;
 mod history;
 mod incident;
@@ -31,6 +32,7 @@ mod status;
 mod transport;
 mod vendor;
 
+pub use catalog::published_catalog;
 pub use probe::probe_completion_fence;
 pub use schema::schema_ready;
 

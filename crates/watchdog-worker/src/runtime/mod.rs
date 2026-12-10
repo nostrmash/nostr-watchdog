@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use serde_json::Value;
 use watchdog_core::clock::SystemClock;
@@ -44,7 +45,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         }));
     }
     if req.method() == Method::Get && path == "/" {
-        let Ok(vars) = read_config(&env) else {
+        let Ok(vars) = read_config(&env).await else {
             return Response::error("catalog_configuration_invalid", 503);
         };
         let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
@@ -57,15 +58,16 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         url.set_fragment(None);
         return Response::redirect_with_status(url, 307);
     }
-    // The two pages need no database, and anyone may ask for the public
-    // status, so a reusable answer is returned before D1 is read at all.
+    // The pages need no schema check. A published catalog is still read, so
+    // the dashboard follows the stored revision. Anyone may ask for the
+    // public status, and a fresh answer is returned without another read.
     if req.method() == Method::Get
         && matches!(
             path.as_str(),
             "/dashboard" | "/status" | "/v1/public/status"
         )
     {
-        let Ok(vars) = read_config(&env) else {
+        let Ok(vars) = read_config(&env).await else {
             return Response::error("catalog_configuration_invalid", 503);
         };
         let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
@@ -82,7 +84,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     }
     // Another instance asks this one to repeat a check. Nothing is stored.
     if let (Method::Post, Some(monitor_id)) = (req.method(), path.strip_prefix("/v1/probe/")) {
-        let Ok(vars) = read_config(&env) else {
+        let Ok(vars) = read_config(&env).await else {
             return Response::error("catalog_configuration_invalid", 503);
         };
         let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
@@ -113,7 +115,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     if let Err(error) = d1_store::schema_ready(&db).await {
         return Response::error(schema_error(&error), 503);
     }
-    let vars = match read_config(&env) {
+    let vars = match read_config(&env).await {
         Ok(vars) => vars,
         Err(_) => return Response::error("catalog_configuration_invalid", 503),
     };
@@ -285,7 +287,7 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     d1_store::schema_ready(&db)
         .await
         .map_err(|error| worker::Error::RustError(schema_error(&error).to_string()))?;
-    let vars = read_config(&env)?;
+    let vars = read_config(&env).await?;
     let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
     let store = D1Store::new(&db);
     let notifier = WorkerNotifier {
@@ -333,25 +335,75 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     Ok(())
 }
 
-fn read_config(env: &Env) -> Result<HashMap<String, String>> {
+struct InstalledCatalog {
+    revision_id: Option<i64>,
+    source: Option<String>,
+}
+
+fn catalog_cache() -> &'static Mutex<Option<InstalledCatalog>> {
+    static CACHE: Mutex<Option<InstalledCatalog>> = Mutex::new(None);
+    &CACHE
+}
+
+fn environment_catalog(env: &Env) -> Result<Option<String>> {
     let binding = js_sys::Reflect::get(env, &"WATCHDOG_CATALOG".into())?;
-    let source = if binding.is_undefined() {
-        None
+    if binding.is_undefined() {
+        Ok(None)
     } else if let Some(text) = binding.as_string() {
-        Some(text)
+        Ok(Some(text))
     } else {
-        Some(env.object_var::<Value>("WATCHDOG_CATALOG")?.to_string())
+        Ok(Some(
+            env.object_var::<Value>("WATCHDOG_CATALOG")?.to_string(),
+        ))
+    }
+}
+
+async fn published_revision(env: &Env) -> Result<Option<(i64, String)>> {
+    let Ok(db) = env.d1("DB") else {
+        return Ok(None);
     };
-    watchdog_core::catalog::configure(
-        source.as_deref(),
-        watchdog_core::catalog::Runtime::Cloudflare,
+    crate::d1_store::published_catalog(&db)
+        .await
+        .map_err(|error| worker::Error::RustError(error.to_string()))
+}
+
+fn install_catalog(revision_id: Option<i64>, source: Option<&str>) -> Result<()> {
+    let mut cache = catalog_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let active = watchdog_core::catalog::active_source();
+    if let Some(installed) = cache.as_ref() {
+        if installed.revision_id == revision_id
+            && installed.source.as_deref() == source
+            && active.as_deref() == source
+        {
+            return Ok(());
+        }
+    }
+    watchdog_core::catalog::reload(source, watchdog_core::catalog::Runtime::Cloudflare)
+        .map_err(worker::Error::RustError)?;
+    *cache = Some(InstalledCatalog {
+        revision_id,
+        source: source.map(str::to_string),
+    });
+    Ok(())
+}
+
+async fn read_config(env: &Env) -> Result<HashMap<String, String>> {
+    let environment = environment_catalog(env)?;
+    let published = published_revision(env).await?;
+    let revision_id = published.as_ref().map(|(id, _)| *id);
+    let source = crate::logic::catalog::preferred_catalog(
+        published.as_ref().map(|(_, document)| document.as_str()),
+        environment.as_deref(),
     )
-    .map_err(worker::Error::RustError)?;
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    install_catalog(revision_id, source)?;
     let mut vars = HashMap::new();
     let mut keys: std::collections::BTreeSet<String> =
         CONFIG_KEYS.iter().map(|s| s.to_string()).collect();
     keys.extend(["STATUS_READER_TOKEN".into(), "STATUS_SIGNING_KEY".into()]);
-    if source.is_some() {
+    if !watchdog_core::catalog::uses_builtin_catalog() {
         for p in watchdog_core::catalog::projects() {
             keys.insert(p.sender_secret.into());
             let project = p.id.to_ascii_uppercase().replace('-', "_");
