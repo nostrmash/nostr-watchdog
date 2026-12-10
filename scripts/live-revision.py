@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Print the commit SHA of the newest deployment in wrangler JSON.
 
-Exits 0 and prints nothing when the document is an empty object or list,
-which is a Worker with no deployment yet. Exits 3 when a deployment exists
-but its commit cannot be read. The SHA is the last 40-hex token of
-workers/message, so an emergency message can carry a reason and the SHA.
+Accepts a deployments list or the single object printed by
+`wrangler deployments status --json`. Exits 0 and prints nothing when the
+document is an empty object or list, which is a Worker with no deployment
+yet. Exits 3 when a deployment exists but its commit cannot be read. The SHA
+is the last 40-hex token of workers/message, so an emergency message can
+carry a reason and the SHA.
 """
 
 import json
@@ -37,6 +39,10 @@ def deployments(data):
             return result["deployments"]
         if isinstance(data.get("deployments"), list):
             return data["deployments"]
+        # `wrangler deployments status --json` prints the latest deployment
+        # object itself. A list wrapper is the deployments API shape.
+        if any(key in data for key in ("created_on", "annotations", "versions")):
+            return [data]
     if isinstance(data, list):
         return data
     return []
