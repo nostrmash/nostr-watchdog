@@ -53,6 +53,23 @@ struct Revision {
     document: String,
 }
 
+/// A revision the store has not written yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedRevision {
+    pub id: u64,
+    pub document: String,
+    pub hash: String,
+    pub author: String,
+    pub at: i64,
+    pub operation: String,
+}
+
+/// A self-hosted catalog change. Rollback names an existing revision.
+pub enum DocumentChange<'a> {
+    Publish { document: &'a str },
+    Rollback { revision_id: u64 },
+}
+
 /// The stored facts for one catalog revision. The document itself is read
 /// through [`CatalogBook::export_document`] for the active revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +210,61 @@ impl CatalogBook {
             runtime,
             trust,
             operation: "rollback",
+        })
+    }
+
+    /// Validates a self-hosted publish or rollback without opening credentials.
+    /// The caller stores the result as a new revision and moves `catalog_head`.
+    pub fn plan_self_hosted(
+        revisions: Vec<StoredRevision>,
+        active: Option<u64>,
+        change: DocumentChange<'_>,
+        expected_active: Option<u64>,
+        at: i64,
+        runtime: Runtime,
+    ) -> Result<PlannedRevision, String> {
+        let mut book = Self::restore(CatalogSnapshot {
+            revisions,
+            active,
+            credentials: Vec::new(),
+            audits: Vec::new(),
+        })?;
+        let id = match change {
+            DocumentChange::Publish { document } => book.publish(
+                document,
+                expected_active,
+                "operator",
+                at,
+                runtime,
+                CatalogTrust::SelfHosted,
+            )?,
+            DocumentChange::Rollback { revision_id } => book.rollback(
+                revision_id,
+                expected_active,
+                "operator",
+                at,
+                runtime,
+                CatalogTrust::SelfHosted,
+            )?,
+        };
+        let snapshot = book.snapshot();
+        let row = snapshot
+            .revisions
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or("catalog snapshot is invalid")?;
+        let operation = snapshot
+            .audits
+            .last()
+            .map(|row| row.operation.clone())
+            .ok_or("catalog snapshot is invalid")?;
+        Ok(PlannedRevision {
+            id,
+            document: row.document.clone(),
+            hash: row.hash.clone(),
+            author: row.author.clone(),
+            at: row.at,
+            operation,
         })
     }
 

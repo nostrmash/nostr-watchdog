@@ -16,6 +16,7 @@ use crate::d1_store::{self, D1Store};
 use crate::transport_health;
 
 mod api;
+mod catalog_route;
 mod cycle;
 mod http;
 mod locations;
@@ -114,6 +115,11 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     };
     if let Err(error) = d1_store::schema_ready(&db).await {
         return Response::error(schema_error(&error), 503);
+    }
+    if req.method() == Method::Post
+        && matches!(path.as_str(), "/v1/catalog" | "/v1/catalog/rollback")
+    {
+        return catalog_route::handle(&mut req, &env, &db).await;
     }
     let vars = match read_config(&env).await {
         Ok(vars) => vars,
