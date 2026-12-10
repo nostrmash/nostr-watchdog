@@ -84,4 +84,34 @@ printf '%s\n' "$out" | grep -q "remote failure is not a rollback"
 printf '%s\n' "$out" | grep -q "operational warning: other also has cron triggers"
 printf '%s\n' "$out" | grep -q "coverage unavailable"
 
+python3 - <<'PY'
+import importlib.util
+spec = importlib.util.spec_from_file_location("production_evidence", "scripts/production_evidence.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+assert mod.looks_like_challenge(403, {}, b"")
+assert mod.looks_like_challenge(503, {"cf-mitigated": "challenge"}, b"")
+assert mod.looks_like_challenge(200, {}, b"<!DOCTYPE html>Just a moment")
+assert not mod.looks_like_challenge(503, {}, b'{"ready":false,"database":"unavailable"}')
+assert not mod.looks_like_challenge(200, {}, b'{"live":true,"status":"ok"}')
+assert mod.classify_http(503, {}, b'{"ready":false}') == "fail"
+assert mod.classify_http(200, {}, b'{"live":true}') == "ok"
+assert mod.classify_http(200, {}, b"Just a moment") == "challenge"
+
+live = {"live": True, "status": "ok"}
+ready = {"database": "ok", "schema": "ok", "configuration": "ok"}
+challenge = {"available": False, "observation": "challenge"}
+failure = {"available": False, "observation": "fail"}
+assert mod.document_from("ok", b'{"live":true,"status":"ok"}') == live
+assert mod.document_from("challenge", b"Just a moment") == challenge
+assert mod.document_from("ok", b"<html>") == failure
+assert mod.document_from("fail", b'{"database":"unavailable","schema":"ok","configuration":"ok"}')["database"] == "unavailable"
+assert mod.choose_document(challenge, live) == live
+assert mod.choose_document(live, challenge) == live
+assert mod.choose_document(challenge, challenge) == challenge
+assert mod.choose_document(challenge, failure) == failure
+assert mod.choose_document(failure, challenge) == failure
+PY
+
 echo "production evidence ok"
