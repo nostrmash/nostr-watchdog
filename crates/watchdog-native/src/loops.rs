@@ -279,7 +279,14 @@ pub async fn reload_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atom
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            match crate::config::reload_catalog(&state.vars) {
+            let stored = match state.store.active_catalog_document() {
+                Ok(document) => document,
+                Err(error) => {
+                    tracing::warn!(%error, "catalog head cannot be read; the running catalog stays");
+                    continue;
+                }
+            };
+            match crate::config::reload_preferred(&state.vars, stored.as_deref()) {
                 Ok(true) => info!("catalog reloaded"),
                 Ok(false) => info!("catalog unchanged"),
                 Err(error) => {
