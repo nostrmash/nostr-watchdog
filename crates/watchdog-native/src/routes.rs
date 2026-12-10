@@ -49,6 +49,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/maintenance", get(maintenance))
         .route("/v1/probe/{monitor_id}", post(peer_probe))
         .route("/v1/maintenance/{id}/end", post(end_maintenance))
+        .route("/v1/catalog", post(publish_catalog))
+        .route("/v1/catalog/rollback", post(rollback_catalog))
         .route("/metrics", get(metrics))
         .route("/v1/monitors", get(monitors_overview))
         .route("/v1/public/status", get(public_status))
@@ -109,6 +111,126 @@ fn operator_authorized(state: &AppState, headers: &HeaderMap) -> bool {
         .map(String::as_str)
         .unwrap_or("");
     watchdog_core::crypto::operator_authorized(&authorization, operator)
+}
+
+async fn publish_catalog(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    if !operator_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        );
+    }
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_catalog_request"})),
+        );
+    };
+    let Some(document) = request.get("document").and_then(Value::as_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"catalog_document_must_be_text"})),
+        );
+    };
+    let Ok(expected) = expected_revision(&request) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_catalog_revision"})),
+        );
+    };
+    match state
+        .store
+        .publish_self_hosted(document, expected, now_ms())
+    {
+        Ok(revision) => install_published(&state, revision),
+        Err(error) => catalog_failure(error),
+    }
+}
+
+async fn rollback_catalog(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    if !operator_authorized(&state, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        );
+    }
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_catalog_request"})),
+        );
+    };
+    let Some(revision) = request.get("revision").and_then(Value::as_u64) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_catalog_revision"})),
+        );
+    };
+    let Ok(expected) = expected_revision(&request) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_catalog_revision"})),
+        );
+    };
+    match state
+        .store
+        .rollback_self_hosted(revision, expected, now_ms())
+    {
+        Ok(revision) => install_published(&state, revision),
+        Err(error) => catalog_failure(error),
+    }
+}
+
+fn expected_revision(body: &Value) -> Result<Option<u64>, ()> {
+    match body.get("expectedRevision") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number.as_u64().map(Some).ok_or(()),
+        Some(_) => Err(()),
+    }
+}
+
+fn install_published(state: &AppState, revision: u64) -> (StatusCode, Json<Value>) {
+    let stored = match state.store.active_catalog_document() {
+        Ok(document) => document,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"catalog_reload_rejected","revision":revision})),
+            );
+        }
+    };
+    match crate::config::reload_preferred(&state.vars, stored.as_deref()) {
+        Ok(_) => (StatusCode::OK, Json(json!({"revision": revision}))),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"catalog_reload_rejected","revision":revision})),
+        ),
+    }
+}
+
+fn catalog_failure(error: watchdog_store::StoreError) -> (StatusCode, Json<Value>) {
+    let text = error.to_string();
+    let message = text
+        .strip_prefix("database error: ")
+        .unwrap_or(text.as_str());
+    let status = if message.contains("conflict") {
+        StatusCode::CONFLICT
+    } else if message.contains("unknown catalog revision") {
+        StatusCode::NOT_FOUND
+    } else if matches!(error, watchdog_store::StoreError::Poison) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(json!({"error": message})))
 }
 
 async fn monitor_diagnostics(

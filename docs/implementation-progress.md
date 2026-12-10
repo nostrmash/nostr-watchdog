@@ -2,7 +2,7 @@
 
 Status of the approved roadmap. Secret values and private payloads are not recorded here. Another session can resume from the latest row whose status is past "in progress".
 
-`main` is `25afa504560e78ae122eeb848900db0cdf53b35d`. Production is `bb6aa460640980b0dcc8f3a00c6f8289cc7de146`. Deploy run `48613483329` uploaded that SHA at 20:21 Europe/Riga. The first post-upload check failed and the second passed. This branch adds native catalog precedence and no migration. Do not re-run `48513099793` or `48492702064`. Do not recreate Workers Builds.
+`main` is `34f4f1fc53204041eb6f91a461d2857750b6ec81`. Production is `bb6aa460640980b0dcc8f3a00c6f8289cc7de146`, uploaded by deploy run `48613483329` at 20:21 Europe/Riga. CI on `5035fc2` succeeded after its deploy had already skipped, and `34f4f1f` is now the commit waiting for CI. This branch adds the native publish and rollback routes and no migration. Do not re-run `48513099793` or `48492702064`. Do not recreate Workers Builds.
 
 | Roadmap | Status | Where | Evidence | Remaining |
 | --- | --- | --- | --- | --- |
@@ -15,6 +15,6 @@ Status of the approved roadmap. Secret values and private payloads are not recor
 | 3.10 Physical WhiteNoise | Blocked | `docs/acceptance.md` | Relay acceptance is not phone delivery | Owner runs the iPhone script. |
 | 6.2 Multi-arch release | Merged, not tagged | `.github/workflows/release.yml` | workflow is on `main` | v0.4.0 is not tagged. v0.3.0 names stay. |
 | 8.0 Credential lifecycle | Stored on the native SQLite adapter, sealed with a caller-supplied key | `crates/watchdog-store/src/sqlite/catalog.rs` | catalog round-trip test: rotate, revoke, roll back, wrong key fails, a second writer conflicts | No operator route. No real `nsec` is minted. The Worker reads the published document and does not open the sealed credential rows. |
-| 8.1 Dynamic catalog | Native startup and `SIGHUP`, and the Worker, load the published revision ahead of the file, the environment, and the built-in catalog | `crates/watchdog-native/src/config.rs`, `crates/watchdog-worker/src/logic/catalog.rs` | native `preferred_catalog` and the Worker tests | No operator route. No dashboard edit. An invalid stored document does not fall through. |
+| 8.1 Dynamic catalog | Native startup, `SIGHUP`, and `POST /v1/catalog` load a published revision ahead of the file. The Worker loads it from D1. | `crates/watchdog-native/src/routes.rs`, `crates/watchdog-store/src/sqlite/catalog.rs` | route test publishes, conflicts, edits, and rolls back; sealed credentials stay sealed | The Worker has no publish route. No dashboard edit. A hosted customer URL is not accepted. An invalid document does not become active. |
 | 8.4 Acknowledgement links | Merged, not enabled | `crates/watchdog-core/src/ack_link.rs` | engine `ack_link` test and CI on `6b5602f` | Links stay off until `ACK_LINK_BASE` and `ACK_LINK_SECRET` are set. |
 | Force-push protection on `main` | Blocked | GitHub branch protection | HTTP 403 reading branch protection | An administrator must block force-pushes. |

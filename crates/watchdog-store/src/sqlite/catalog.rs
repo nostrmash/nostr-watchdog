@@ -9,6 +9,7 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use watchdog_core::catalog::{CatalogTrust, Runtime};
 use watchdog_core::catalog_book::AuditRow;
 use watchdog_core::catalog_book::{CatalogBook, CatalogSnapshot, CredentialRecord, StoredRevision};
 
@@ -269,6 +270,164 @@ impl SqliteStore {
         tx.commit()?;
         Ok(())
     }
+
+    /// Publishes one self-hosted catalog document.
+    ///
+    /// The document names environment variables. This does not open sealed
+    /// credentials and does not rewrite them. `expected_active` is the revision
+    /// the caller read, or `None` when nothing is published. A mismatch is a
+    /// conflict and leaves the head where it was.
+    pub fn publish_self_hosted(
+        &self,
+        document: &str,
+        expected_active: Option<u64>,
+        at: i64,
+    ) -> Result<u64, StoreError> {
+        self.activate_self_hosted(SelfHostedChange::Publish { document }, expected_active, at)
+    }
+
+    /// Publishes a new revision whose document is an older revision's document.
+    /// The older row stays unchanged.
+    pub fn rollback_self_hosted(
+        &self,
+        revision_id: u64,
+        expected_active: Option<u64>,
+        at: i64,
+    ) -> Result<u64, StoreError> {
+        self.activate_self_hosted(
+            SelfHostedChange::Rollback { revision_id },
+            expected_active,
+            at,
+        )
+    }
+
+    fn activate_self_hosted(
+        &self,
+        change: SelfHostedChange<'_>,
+        expected_active: Option<u64>,
+        at: i64,
+    ) -> Result<u64, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation = tx
+            .query_row(
+                "SELECT generation FROM catalog_head WHERE singleton = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let active = tx
+            .query_row(
+                "SELECT revision_id FROM catalog_head WHERE singleton = 1",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(u64_from_i64)
+            .transpose()?;
+        let mut revisions = Vec::new();
+        {
+            let mut statement = tx.prepare(
+                "SELECT id, hash, author, created_at, document FROM catalog_revisions ORDER BY id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, hash, author, created_at, document) = row?;
+                revisions.push(StoredRevision {
+                    id: u64_from_i64(id)?,
+                    hash,
+                    author,
+                    at: created_at,
+                    document,
+                });
+            }
+        }
+        let mut book = CatalogBook::restore(CatalogSnapshot {
+            revisions,
+            active,
+            credentials: Vec::new(),
+            audits: Vec::new(),
+        })
+        .map_err(StoreError::Database)?;
+        let id = match change {
+            SelfHostedChange::Publish { document } => book.publish(
+                document,
+                expected_active,
+                "operator",
+                at,
+                Runtime::Native,
+                CatalogTrust::SelfHosted,
+            ),
+            SelfHostedChange::Rollback { revision_id } => book.rollback(
+                revision_id,
+                expected_active,
+                "operator",
+                at,
+                Runtime::Native,
+                CatalogTrust::SelfHosted,
+            ),
+        }
+        .map_err(StoreError::Database)?;
+        let snapshot = book.snapshot();
+        let row = snapshot
+            .revisions
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or(StoreError::Invalid)?;
+        tx.execute(
+            "INSERT INTO catalog_revisions (id, document, hash, author, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                i64_from_u64(row.id)?,
+                row.document,
+                row.hash,
+                row.author,
+                row.at
+            ],
+        )?;
+        let audit = snapshot.audits.last().ok_or(StoreError::Invalid)?;
+        let seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM catalog_audits",
+            [],
+            |record| record.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO catalog_audits
+             (seq, operation, credential_id, previous_credential_id, revision_id, at)
+             VALUES (?1, ?2, NULL, NULL, ?3, ?4)",
+            params![seq, audit.operation, i64_from_u64(id)?, audit.at],
+        )?;
+        let next = generation.checked_add(1).ok_or(StoreError::Invalid)?;
+        let updated = tx.execute(
+            "INSERT INTO catalog_head (singleton, revision_id, generation)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(singleton) DO UPDATE SET
+               revision_id = excluded.revision_id,
+               generation = excluded.generation
+             WHERE catalog_head.generation = ?3",
+            params![i64_from_u64(id)?, next, generation],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::Database("catalog commit conflict".into()));
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+}
+
+enum SelfHostedChange<'a> {
+    Publish { document: &'a str },
+    Rollback { revision_id: u64 },
 }
 
 fn seal_secret(key: &[u8; 32], id: &str, secret: &str) -> Result<([u8; 12], Vec<u8>), StoreError> {
@@ -469,5 +628,52 @@ mod tests {
         assert!(loaded.book.active_id().is_none());
         assert!(loaded.book.export_document().is_none());
         assert!(store.active_catalog_document().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_self_hosted_publish_leaves_sealed_credentials_and_rolls_back() {
+        let store = SqliteStore::memory().unwrap();
+        let key = [4u8; 32];
+        let mut session = store.open_catalog(&key).unwrap();
+        let id = session.book.issue_sender("orders", &[7u8; 32], 1).unwrap();
+        let secret = session.book.resolve(&id).unwrap().to_string();
+        store.commit_catalog(&key, &session).unwrap();
+
+        let document = http_catalog("ORDERS_BOT_NSEC", "ORDERS_ENABLED", "ORDERS_URL");
+        let first = store.publish_self_hosted(&document, None, 10).unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(
+            store.active_catalog_document().unwrap().as_deref(),
+            Some(document.as_str())
+        );
+        let loaded = store.open_catalog(&key).unwrap();
+        assert_eq!(loaded.book.resolve(&id), Some(secret.as_str()));
+        assert!(!text_dump(&store).contains(&secret));
+
+        let conflict = store.publish_self_hosted(&document, None, 11).unwrap_err();
+        assert!(conflict.to_string().contains("conflict"), "{conflict}");
+        let invalid = store.publish_self_hosted("{", Some(first), 12).unwrap_err();
+        assert!(!invalid.to_string().contains("conflict"), "{invalid}");
+        assert_eq!(
+            store.active_catalog_document().unwrap().as_deref(),
+            Some(document.as_str())
+        );
+
+        let edited = http_catalog("ORDERS_BOT_NSEC", "ORDERS_ENABLED", "ORDERS_READY_URL");
+        let second = store.publish_self_hosted(&edited, Some(first), 13).unwrap();
+        let rolled = store.rollback_self_hosted(first, Some(second), 14).unwrap();
+        assert_ne!(rolled, first);
+        assert_eq!(
+            store.active_catalog_document().unwrap().as_deref(),
+            Some(document.as_str())
+        );
+        let embedded = store
+            .publish_self_hosted(&format!("{document}nsec1"), Some(rolled), 15)
+            .unwrap_err();
+        assert!(embedded.to_string().contains("credential"), "{embedded}");
+        assert_eq!(
+            store.open_catalog(&key).unwrap().book.resolve(&id),
+            Some(secret.as_str())
+        );
     }
 }
