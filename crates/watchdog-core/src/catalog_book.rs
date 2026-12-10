@@ -1,21 +1,48 @@
-//! In-memory catalog revisions and dedicated sender credentials.
+//! Catalog revisions and dedicated sender credentials.
 //!
-//! This is the policy the stored catalog will follow. It does not open a
-//! database. A later revision adds `0015_catalog_revisions` and persists the
-//! same decisions. Rollback publishes an older document as a new revision.
-//! It does not make a revoked sender usable again, and neither the exported
-//! catalog nor an audit row contains the secret.
+//! Rollback publishes an older document as a new revision. It does not make a
+//! revoked sender usable again, and neither the exported catalog nor an audit
+//! row contains the secret. The native store persists this book; this module
+//! does not open a database.
 
 use crate::catalog::{validate_catalog, CatalogTrust, Runtime};
 use crate::crypto::sha256_hex;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditRow {
-    pub operation: &'static str,
+    pub operation: String,
     pub credential_id: Option<String>,
     pub previous_credential_id: Option<String>,
     pub revision_id: Option<u64>,
     pub at: i64,
+}
+
+/// One credential as the store sees it. The secret is empty once revoked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRecord {
+    pub id: String,
+    pub project_id: String,
+    pub secret: String,
+    pub usable: bool,
+}
+
+/// One immutable catalog document, including the text the export returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredRevision {
+    pub id: u64,
+    pub hash: String,
+    pub author: String,
+    pub at: i64,
+    pub document: String,
+}
+
+/// The whole book. Persistence uses this to write and to reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogSnapshot {
+    pub revisions: Vec<StoredRevision>,
+    pub active: Option<u64>,
+    pub credentials: Vec<CredentialRecord>,
+    pub audits: Vec<AuditRow>,
 }
 
 struct Revision {
@@ -73,7 +100,7 @@ impl CatalogBook {
             usable: true,
         });
         self.audits.push(AuditRow {
-            operation: "issue",
+            operation: "issue".to_string(),
             credential_id: Some(id.clone()),
             previous_credential_id: None,
             revision_id: self.active,
@@ -98,7 +125,7 @@ impl CatalogBook {
             .ok_or_else(|| "credential is not active".to_string())?;
         let id = self.issue_sender(&project_id, entropy, at)?;
         if let Some(row) = self.audits.last_mut() {
-            row.operation = "rotate";
+            row.operation = "rotate".to_string();
             row.previous_credential_id = Some(previous_id.to_string());
         }
         Ok(id)
@@ -112,7 +139,7 @@ impl CatalogBook {
         row.secret.clear();
         let active = self.active;
         self.audits.push(AuditRow {
-            operation: "revoke",
+            operation: "revoke".to_string(),
             credential_id: Some(id.to_string()),
             previous_credential_id: None,
             revision_id: active,
@@ -208,6 +235,120 @@ impl CatalogBook {
         &self.audits
     }
 
+    pub fn snapshot(&self) -> CatalogSnapshot {
+        CatalogSnapshot {
+            revisions: self
+                .revisions
+                .iter()
+                .map(|row| StoredRevision {
+                    id: row.id,
+                    hash: row.hash.clone(),
+                    author: row.author.clone(),
+                    at: row.at,
+                    document: row.document.clone(),
+                })
+                .collect(),
+            active: self.active,
+            credentials: self
+                .credentials
+                .iter()
+                .map(|row| CredentialRecord {
+                    id: row.id.clone(),
+                    project_id: row.project_id.clone(),
+                    secret: row.secret.clone(),
+                    usable: row.usable,
+                })
+                .collect(),
+            audits: self.audits.clone(),
+        }
+    }
+
+    /// Rebuilds a book from a snapshot the store loaded. A hash that does not
+    /// match its document, a secret inside a document, or a usable credential
+    /// with an empty secret is rejected.
+    pub fn restore(snapshot: CatalogSnapshot) -> Result<Self, String> {
+        if snapshot.revisions.len() > 10_000 || snapshot.credentials.len() > 10_000 {
+            return Err("catalog snapshot is invalid".into());
+        }
+        let mut revisions = Vec::with_capacity(snapshot.revisions.len());
+        for (index, row) in snapshot.revisions.iter().enumerate() {
+            if row.id != (index as u64) + 1 || sha256_hex(row.document.as_bytes()) != row.hash {
+                return Err("catalog snapshot is invalid".into());
+            }
+            if !id_ok(&row.author)
+                || snapshot.credentials.iter().any(|credential| {
+                    !credential.secret.is_empty() && row.author == credential.secret
+                })
+            {
+                return Err("catalog snapshot is invalid".into());
+            }
+            revisions.push(Revision {
+                id: row.id,
+                hash: row.hash.clone(),
+                author: row.author.clone(),
+                at: row.at,
+                document: row.document.clone(),
+            });
+        }
+        if snapshot
+            .active
+            .is_some_and(|id| !revisions.iter().any(|row| row.id == id))
+        {
+            return Err("catalog snapshot is invalid".into());
+        }
+        let mut credentials = Vec::with_capacity(snapshot.credentials.len());
+        for row in &snapshot.credentials {
+            if !id_ok(&row.id)
+                || !id_ok(&row.project_id)
+                || credentials
+                    .iter()
+                    .any(|seen: &Credential| seen.id == row.id)
+                || row.usable == row.secret.is_empty()
+            {
+                return Err("catalog snapshot is invalid".into());
+            }
+            credentials.push(Credential {
+                id: row.id.clone(),
+                project_id: row.project_id.clone(),
+                secret: row.secret.clone(),
+                usable: row.usable,
+            });
+        }
+        for row in &snapshot.revisions {
+            if credentials.iter().any(|credential| {
+                !credential.secret.is_empty() && row.document.contains(&credential.secret)
+            }) || row.document.contains("nsec1")
+            {
+                return Err("catalog snapshot is invalid".into());
+            }
+        }
+        for row in &snapshot.audits {
+            if !matches!(
+                row.operation.as_str(),
+                "issue" | "rotate" | "revoke" | "publish" | "rollback"
+            ) {
+                return Err("catalog snapshot is invalid".into());
+            }
+            if row
+                .credential_id
+                .as_ref()
+                .is_some_and(|id| !credentials.iter().any(|credential| credential.id == *id))
+                || row
+                    .previous_credential_id
+                    .as_ref()
+                    .is_some_and(|id| !credentials.iter().any(|credential| credential.id == *id))
+            {
+                return Err("catalog snapshot is invalid".into());
+            }
+        }
+        Ok(Self {
+            revisions,
+            active: snapshot.active,
+            credentials,
+            audits: snapshot.audits,
+        })
+    }
+
     fn activate(&mut self, request: Activation<'_>) -> Result<u64, String> {
         if !id_ok(request.author)
             || self
@@ -239,7 +380,7 @@ impl CatalogBook {
         });
         self.active = Some(id);
         self.audits.push(AuditRow {
-            operation: request.operation,
+            operation: request.operation.to_string(),
             credential_id: None,
             previous_credential_id: None,
             revision_id: Some(id),
@@ -396,5 +537,26 @@ mod tests {
         assert!(error.contains("credential secret"), "{error}");
         assert!(book.active_id().is_none());
         assert!(!error.contains(&secret), "{error}");
+    }
+
+    #[test]
+    fn a_restored_book_matches_and_a_tampered_hash_is_refused() {
+        let mut book = CatalogBook::default();
+        let id = book.issue_sender("orders", &[8u8; 32], 1).unwrap();
+        let secret = book.resolve(&id).unwrap().to_string();
+        let document = http_catalog(&id, &id, &id);
+        publish_hosted(&mut book, &document, None, 2).unwrap();
+        let restored = CatalogBook::restore(book.snapshot()).unwrap();
+        assert_eq!(restored.resolve(&id), Some(secret.as_str()));
+        assert_eq!(restored.export_document(), book.export_document());
+        let mut tampered = book.snapshot();
+        tampered.revisions[0].hash = "0".repeat(64);
+        match CatalogBook::restore(tampered) {
+            Err(error) => {
+                assert_eq!(error, "catalog snapshot is invalid");
+                assert!(!error.contains(&secret));
+            }
+            Ok(_) => panic!("tampered snapshot was restored"),
+        }
     }
 }
