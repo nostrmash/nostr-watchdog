@@ -1,6 +1,7 @@
 //! Decisions the Worker makes that need neither D1 nor the Workers runtime.
 //! This module also builds for the host, where its tests run.
 
+pub(crate) mod catalog;
 pub(crate) mod marmot;
 pub(crate) mod transport_health;
 
