@@ -22,6 +22,8 @@ use crate::request::{
 };
 use crate::{sql, OperationalStore};
 
+mod catalog;
+pub use catalog::CatalogSession;
 mod heartbeat;
 mod history;
 mod incident;

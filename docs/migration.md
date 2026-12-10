@@ -22,8 +22,9 @@ Apply the files in order. Track the applied versions in each environment. Take a
 | `0012_transport_evidence.sql`         | Sanitized evidence and timestamps.                                                              |
 | `0013_check_history.sql`              | Per-check history and daily totals for uptime.                                                  |
 | `0014_secondary_page_maintenance.sql` | Maintenance windows, and when an incident became critical and was paged to the secondary route. |
+| `0015_catalog_revisions.sql`          | Catalog revisions, encrypted sender credentials, and audit rows that do not contain the secret. |
 
-`0015_catalog_revisions` is listed in `schema/forward-compatible.txt` and has no SQL file yet. This binary accepts the id when it is already in the ledger and does not apply it. The catalog trust rules do not read that table. The following revision adds the file, removes the id from the forward-compatible list, and is the first build that can store a catalog revision.
+`0015_catalog_revisions` is required by this binary. The previous revision declared the id and did not apply it. A production upload of this file is allowed only when the Worker already running declared that id. The native process applies the file when it opens a database that does not have it yet. Catalog documents and audit rows are plaintext references. The sender secret is ciphertext and is not in the document.
 
 A build refuses to run against a database that is missing one of its required migrations: every route except `/healthz` answers `schema_not_ready` with HTTP 503 and the scheduled cycle does not start. It also refuses a ledger id it does not know (`schema_unsupported`). An id listed in `schema/forward-compatible.txt` may be present or absent, and this binary does not apply it.
 
