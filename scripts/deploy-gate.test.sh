@@ -116,6 +116,9 @@ printf '%s\n' '{"deployments":[
   {"created_on":"2026-12-09T09:00:00Z","annotations":{"workers/message":"emergency octo: relay down bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
 ]}' >"$newer"
 assert_eq "$(python3 scripts/live-revision.py "$newer")" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+single=$(mktemp)
+printf '%s\n' '{"id":"deploy-1","created_on":"2026-12-09T16:29:31.790963Z","annotations":{"workers/message":"cccccccccccccccccccccccccccccccccccccccc"},"versions":[{"version_id":"v1","percentage":100}]}' >"$single"
+assert_eq "$(python3 scripts/live-revision.py "$single")" "cccccccccccccccccccccccccccccccccccccccc"
 empty=$(mktemp)
 printf '%s\n' '{}' >"$empty"
 assert_eq "$(python3 scripts/live-revision.py "$empty")" ""
