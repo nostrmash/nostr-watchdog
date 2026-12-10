@@ -132,4 +132,6 @@ if python3 scripts/live-revision.py "$broken" >/dev/null; then
   exit 1
 fi
 
+sh scripts/place-production-bundles.test.sh
+
 echo "deploy gate ok"
