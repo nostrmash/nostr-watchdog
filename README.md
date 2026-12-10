@@ -8,7 +8,7 @@ The project is licensed under the [Unlicense](LICENSE). Third-party crates keep 
 
 ## Monitor your own service
 
-Use the tagged Linux amd64 image and the Orders example to run a readiness check, trigger an outage, and receive the recovery in WhiteNoise. The same JSON catalog configures native and Cloudflare deployments. [First service walkthrough](examples/orders/README.md) · [Catalog configuration](docs/configuration.md#service-catalog)
+Use the tagged Linux amd64 image and the Orders example to run a readiness check, trigger an outage, and receive the recovery in WhiteNoise. The same JSON catalog configures native and Cloudflare deployments. [First service walkthrough](examples/orders/README.md) · [Self-hosted trial](docs/self-host-trial.md) · [Catalog configuration](docs/configuration.md#service-catalog)
 
 ## Capabilities
 
