@@ -25,6 +25,12 @@ async fn main() {
         .cloned()
         .unwrap_or_else(|| "data/watchdog.sqlite".to_string());
     let store = SqliteStore::open(PathBuf::from(&database).as_path()).expect("open sqlite");
+    if let Some(document) = store
+        .active_catalog_document()
+        .expect("read the stored catalog")
+    {
+        config::reload_preferred(&vars, Some(&document)).expect("stored catalog");
+    }
     let state = Arc::new(AppState {
         store,
         vars,

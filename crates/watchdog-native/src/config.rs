@@ -54,6 +54,36 @@ pub fn reload_catalog(vars: &HashMap<String, String>) -> Result<bool, String> {
     Ok(watchdog_core::catalog::active_source().as_deref() != before.as_deref())
 }
 
+/// The catalog to install. A published stored revision wins. Otherwise the
+/// choice is the file, the inline environment value, or the built-in catalog.
+pub fn preferred_catalog(
+    vars: &HashMap<String, String>,
+    stored: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(document) = stored {
+        if document.is_empty() {
+            return Err("stored catalog revision is empty".into());
+        }
+        return Ok(Some(document.to_string()));
+    }
+    catalog_source(vars)
+}
+
+/// Re-reads the catalog that should be running. A stored revision replaces
+/// the file. Without one, this is [`reload_catalog`].
+pub fn reload_preferred(
+    vars: &HashMap<String, String>,
+    stored: Option<&str>,
+) -> Result<bool, String> {
+    if stored.is_none() {
+        return reload_catalog(vars);
+    }
+    let before = watchdog_core::catalog::active_source();
+    let source = preferred_catalog(vars, stored)?;
+    watchdog_core::catalog::reload(source.as_deref(), watchdog_core::catalog::Runtime::Native)?;
+    Ok(watchdog_core::catalog::active_source().as_deref() != before.as_deref())
+}
+
 /// The catalog JSON the configuration names: inline, from a file, or none
 /// for the bundled catalog.
 pub fn catalog_source(vars: &HashMap<String, String>) -> Result<Option<String>, String> {
@@ -84,8 +114,11 @@ mod tests {
 
     impl Scratch {
         fn file(name: &str, text: &str) -> (Self, String) {
-            let dir =
-                std::env::temp_dir().join(format!("watchdog-config-{}-{name}", std::process::id()));
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("watchdog-config-{}-{n}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join(name);
             std::fs::write(&path, text).unwrap();
@@ -183,5 +216,20 @@ mod tests {
             unreadable.starts_with("cannot read catalog: "),
             "{unreadable}"
         );
+    }
+
+    #[test]
+    fn a_stored_revision_wins_over_the_file() {
+        let vars = |pairs: &[(&str, &str)]| env(pairs).into_iter().collect::<HashMap<_, _>>();
+        let (_scratch, path) = Scratch::file("catalog.json", "{\"projects\":[]}");
+        let stored = r#"{"version":1,"projects":[],"monitors":[]}"#;
+        let chosen =
+            preferred_catalog(&vars(&[("WATCHDOG_CATALOG_FILE", &path)]), Some(stored)).unwrap();
+        assert_eq!(chosen.as_deref(), Some(stored));
+        assert_eq!(
+            preferred_catalog(&vars(&[]), Some("")).unwrap_err(),
+            "stored catalog revision is empty"
+        );
+        assert_eq!(preferred_catalog(&vars(&[]), None).unwrap(), None);
     }
 }

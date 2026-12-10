@@ -21,6 +21,34 @@ pub struct CatalogSession {
 }
 
 impl SqliteStore {
+    /// The document named by `catalog_head`, when a revision has been published.
+    /// An empty head is `Ok(None)`. A head that names a missing revision is an
+    /// error, so startup does not fall through to another catalog.
+    pub fn active_catalog_document(&self) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let revision_id: Option<i64> = conn
+            .query_row(
+                "SELECT revision_id FROM catalog_head WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(revision_id) = revision_id else {
+            return Ok(None);
+        };
+        let document: Option<String> = conn
+            .query_row(
+                "SELECT document FROM catalog_revisions WHERE id = ?1",
+                params![revision_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        document
+            .map(Some)
+            .ok_or_else(|| StoreError::Database("catalog head names a missing revision".into()))
+    }
+
     pub fn open_catalog(&self, key: &[u8; 32]) -> Result<CatalogSession, StoreError> {
         let conn = self.lock()?;
         let generation = conn
@@ -390,6 +418,10 @@ mod tests {
         assert!(loaded.book.resolve(&old_id).is_none());
         assert_eq!(loaded.book.resolve(&new_id), Some(new_secret.as_str()));
         let export = loaded.book.export_document().unwrap();
+        assert_eq!(
+            store.active_catalog_document().unwrap().as_deref(),
+            Some(export)
+        );
         assert!(export.contains(&old_id));
         assert!(!export.contains(&old_secret));
         assert!(loaded
@@ -436,5 +468,6 @@ mod tests {
         assert_eq!(loaded.book.issued_ids(), before);
         assert!(loaded.book.active_id().is_none());
         assert!(loaded.book.export_document().is_none());
+        assert!(store.active_catalog_document().unwrap().is_none());
     }
 }
