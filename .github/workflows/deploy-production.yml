@@ -259,7 +259,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: production-bundles
-          path: candidate
+          path: bundles
+
+      - name: Put the built workers where the production module imports them
+        run: sh candidate/scripts/place-production-bundles.sh "$GITHUB_WORKSPACE/bundles" "$GITHUB_WORKSPACE/candidate"
 
       - uses: actions/setup-node@v7
         with:
