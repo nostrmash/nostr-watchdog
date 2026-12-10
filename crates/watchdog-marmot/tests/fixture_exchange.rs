@@ -2778,6 +2778,11 @@ fn sql_id(id: &str) -> String {
 }
 
 fn sql_value(db: &Path, statement: &str) -> String {
+    // sqlite3 creates a missing path. A poll that runs before the watchdog
+    // opens its file must not create an empty database beside it.
+    if !db.is_file() {
+        return String::new();
+    }
     let output = Command::new("sqlite3")
         .arg("-cmd")
         .arg(".timeout 2500")
@@ -2785,8 +2790,17 @@ fn sql_value(db: &Path, statement: &str) -> String {
         .arg(statement)
         .output()
         .expect("sqlite3");
-    assert!(output.status.success(), "sqlite read failed");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+    if output.status.success() {
+        return String::from_utf8_lossy(&output.stdout).trim().to_string();
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    // The watchdog may still be opening the schema, or holding a write.
+    // A poll treats that as "not yet". A real query error still fails here.
+    if detail.contains("locked") || detail.contains("busy") || detail.contains("no such table") {
+        eprintln!("sqlite read waiting: {detail}");
+        return String::new();
+    }
+    panic!("sqlite read failed: {detail}");
 }
 
 fn sql_exec(db: &Path, statement: &str) {
