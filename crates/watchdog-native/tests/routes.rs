@@ -3,8 +3,9 @@
 //! These use the built-in catalog and an in-memory store. No monitor is
 //! enabled, so nothing here probes or delivers.
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
@@ -24,7 +25,45 @@ struct Server {
     store: SqliteStore,
     client: Client,
     task: tokio::task::JoinHandle<()>,
+    _lock: RouteGuard,
 }
+
+struct RouteGuard {
+    unlock: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        DEPTH.with(|depth| {
+            let next = depth.get() - 1;
+            depth.set(next);
+            if next == 0 {
+                self.unlock.take();
+            }
+        });
+    }
+}
+
+thread_local! {
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn route_lock() -> RouteGuard {
+    DEPTH.with(|depth| {
+        if depth.get() == 0 {
+            let unlock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            depth.set(1);
+            RouteGuard {
+                unlock: Some(unlock),
+            }
+        } else {
+            depth.set(depth.get() + 1);
+            RouteGuard { unlock: None }
+        }
+    })
+}
+
+static LOCK: Mutex<()> = Mutex::new(());
 
 impl Server {
     async fn start(extra: &[(&str, &str)]) -> Self {
@@ -39,6 +78,7 @@ impl Server {
             vars.insert((*key).to_string(), (*value).to_string());
         }
         vars.retain(|_, value| !value.is_empty());
+        let lock = route_lock();
         let store = SqliteStore::memory().unwrap();
         let state = Arc::new(AppState {
             store: store.clone(),
@@ -57,6 +97,7 @@ impl Server {
             store,
             client: Client::builder().no_proxy().build().unwrap(),
             task,
+            _lock: lock,
         }
     }
 
@@ -172,6 +213,8 @@ async fn operator_routes_require_the_operator_token() {
         "/v1/diagnostics/marmot/onboard",
         "/v1/monitors/sfs-web/maintenance",
         "/v1/maintenance/mw_missing/end",
+        "/v1/catalog",
+        "/v1/catalog/rollback",
     ];
     for path in writes {
         assert_eq!(
@@ -716,5 +759,74 @@ async fn status_is_unsigned_without_a_signing_secret_and_readable_with_the_statu
             .await
             .status(),
         StatusCode::UNAUTHORIZED
+    );
+}
+
+struct RestoreBuiltin;
+
+impl Drop for RestoreBuiltin {
+    fn drop(&mut self) {
+        let _ = watchdog_core::catalog::reload(None, watchdog_core::catalog::Runtime::Native);
+    }
+}
+
+#[tokio::test]
+async fn an_operator_publishes_and_rolls_back_a_catalog_without_a_restart() {
+    let server = Server::start(&[]).await;
+    let _restore = RestoreBuiltin;
+    let document = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"ORDERS_BOT_NSEC"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"ORDERS_ENABLED","severity":"critical","http":{"urlVar":"ORDERS_URL","path":"/ready"}}]}"#;
+    let published = server
+        .post("/v1/catalog", Some(OPERATOR), json!({"document": document}))
+        .await;
+    assert_eq!(published.status(), StatusCode::OK);
+    assert_eq!(body(published).await["revision"], 1);
+    assert_eq!(
+        server.store.active_catalog_document().unwrap().as_deref(),
+        Some(document)
+    );
+    assert!(watchdog_core::catalog::monitors()
+        .iter()
+        .any(|monitor| monitor.id.as_ref() == "orders-api"));
+
+    let conflict = server
+        .post("/v1/catalog", Some(OPERATOR), json!({"document": document}))
+        .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    let edited = document.replace("ORDERS_URL", "ORDERS_READY_URL");
+    let second = server
+        .post(
+            "/v1/catalog",
+            Some(OPERATOR),
+            json!({"document": edited, "expectedRevision": 1}),
+        )
+        .await;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(body(second).await["revision"], 2);
+
+    let rolled = server
+        .post(
+            "/v1/catalog/rollback",
+            Some(OPERATOR),
+            json!({"revision": 1, "expectedRevision": 2}),
+        )
+        .await;
+    assert_eq!(rolled.status(), StatusCode::OK);
+    let rolled_id = body(rolled).await["revision"].as_u64().unwrap();
+    assert_ne!(rolled_id, 1);
+    assert_eq!(
+        server.store.active_catalog_document().unwrap().as_deref(),
+        Some(document)
+    );
+    assert_eq!(
+        server
+            .post(
+                "/v1/catalog",
+                Some(OPERATOR),
+                json!({"document": {"version": 1}, "expectedRevision": rolled_id}),
+            )
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
     );
 }

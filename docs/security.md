@@ -4,6 +4,7 @@ Watchdog sends operational alerts. Treat the sender keys, operator token, vendor
 
 ## What the native process protects
 
+- `POST /v1/catalog` and `POST /v1/catalog/rollback` accept a self-hosted catalog document from the operator token. The document names environment variables. It is rejected when it contains `nsec1`, when it does not validate, or when `expectedRevision` is not the current revision. The route does not open sealed credentials and does not accept a customer URL. Probe, redirect, size, and private-address rules still apply when a check runs. The Worker has no such route. A hosted customer document remains a separate API and is not exposed.
 - Probe URLs must be `https`, or `http` only when `PRIVATE_NETWORK_PROFILE=true`, on the host that was configured. Credentials, non-default ports, localhost, `.local`, `.internal`, `.home.arpa`, and private, link-local, metadata, CGNAT, and documentation addresses are rejected. Decimal and hex IPv4 literals are rejected.
 - Redirects are limited to two hops and the original host. An authenticated probe does not follow a redirect.
 - A `tcp` or `tls_expiry` check connects only to a host that passes the same host rules. The native process resolves the name first and refuses a private result unless `PRIVATE_NETWORK_PROFILE=true`. A `tls_expiry` check verifies the certificate against the public authorities and the host name before it reads the expiry.
