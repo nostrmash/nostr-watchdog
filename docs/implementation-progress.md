@@ -6,7 +6,7 @@ Status of the approved roadmap. Secret values and private payloads are not recor
 
 | Roadmap | Status | Where | Evidence | Remaining |
 | --- | --- | --- | --- | --- |
-| 3.1 CI-gated deploy | Live revision matches `f7dd639`. The gated uploader has not uploaded yet. | `.github/workflows/deploy-production.yml` | CI run `48348131275`. Deploy run `48354290401` refused the upload. Workers Builds config returns 404. | The next green push to `main` uploads if the variable is `true`. Do not recreate Workers Builds. |
+| 3.1 CI-gated deploy | Live revision matches `f7dd639`. The gated uploader has not uploaded yet. | `.github/workflows/deploy-production.yml` | CI run `48348131275`. Deploy run `48354290401` refused the upload. Workers Builds config returns 404. Attempt 3 of run `48379000107` received both Cloudflare secrets and stopped because `wrangler deployments status --json` is one deployment object. | This change reads that object. The next green push to `main` uploads if the variable is `true`. Do not recreate Workers Builds. |
 | 3.3 Schema sequence | `0015_catalog_revisions` is declared and not applied | `schema/forward-compatible.txt` | `startup_plan` accepts that id and does not require it | The following revision adds the SQL file and removes the id from the forward-compatible list. This branch does not add the file. |
 | 3.5 Telegram states | Merged, not exercised in production | readiness | readiness unit tests | No production test send. |
 | 3.6 Vendor coverage | Merged. Production still reports stale feeds | `updates.rs` | live `vendor_checks` rows at 19:20 Europe/Riga | Alby Hub advisories and BTCPay releases and advisories were cached and stale. The updates job recorded `vendor_checks_failed`. |
