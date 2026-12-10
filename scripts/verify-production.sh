@@ -54,11 +54,21 @@ python3 - "$health" "$ready" <<'PY' || fail=1
 import json, sys
 health = json.loads(sys.argv[1])
 ready = json.loads(sys.argv[2])
-if health.get("live") is not True or health.get("status") != "ok":
+
+def challenged(document):
+    return document.get("observation") == "challenge"
+
+# A challenge is the runner not being allowed to read the page. It is not a
+# Worker that answered and said it was down. Both documents have to be
+# unreadable for that to stand in for the health check. The scheduler check
+# still has to pass.
+if challenged(health) and challenged(ready):
+    print("operational: public health returned a challenge; the runner did not read it")
+elif health.get("live") is not True or health.get("status") != "ok":
     raise SystemExit("healthz is not live")
-if ready.get("database") != "ok" or ready.get("schema") != "ok":
+elif ready.get("database") != "ok" or ready.get("schema") != "ok":
     raise SystemExit("database or schema is not compatible")
-if ready.get("configuration") != "ok":
+elif ready.get("configuration") != "ok":
     raise SystemExit("configuration did not load")
 PY
 
@@ -104,8 +114,27 @@ if dead.get("available") is False or "newDeployFaults" not in dead:
     raise SystemExit("dead-letter evidence is unavailable")
 if int(dead.get("newDeployFaults") or 0) > 0:
     raise SystemExit("a new deploy-fault dead letter appeared")
-if workers != "ok":
-    raise SystemExit("workers.dev did not answer")
+health = json.loads((fixture / "healthz.json").read_text())
+ready = json.loads((fixture / "readyz.json").read_text())
+public_ok = (
+    health.get("live") is True
+    and health.get("status") == "ok"
+    and ready.get("database") == "ok"
+    and ready.get("schema") == "ok"
+    and ready.get("configuration") == "ok"
+)
+public_challenge = (
+    health.get("observation") == "challenge" and ready.get("observation") == "challenge"
+)
+if public_challenge and workers == "ok":
+    raise SystemExit("healthz is not live")
+if workers == "challenge":
+    print("operational: workers.dev returned a challenge; origin was not observed")
+elif workers != "ok":
+    if public_ok:
+        print("operational warning: workers.dev did not answer")
+    else:
+        raise SystemExit("workers.dev did not answer")
 if canonical == "challenge":
     print("operational: canonical hostname returned a challenge; origin was not observed")
 elif canonical != "ok":

@@ -186,6 +186,19 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
 def live_source(account, token, base, workers):
     """Read production. Tokens stay in the request header and are not logged."""
 
+    cache = {}
+    resolved = {"host": workers}
+
+    def fetch(url):
+        if url not in cache:
+            cache[url] = fetch_public(url)
+        return cache[url]
+
+    def workers_url():
+        if not resolved["host"]:
+            resolved["host"] = workers_host(account, token)
+        return resolved["host"]
+
     class Live:
         def read(self, name):
             if name == "deployment.json":
@@ -229,9 +242,17 @@ def live_source(account, token, base, workers):
                 ]
                 return {"names": names}
             if name == "healthz.json":
-                return json.loads(http_body(f"{base}/healthz"))
+                host = workers_url()
+                return choose_document(
+                    document_from(*fetch(f"{base}/healthz")),
+                    document_from(*fetch(f"{host}/healthz")) if host else None,
+                )
             if name == "readyz.json":
-                return json.loads(http_body(f"{base}/readyz"))
+                host = workers_url()
+                return choose_document(
+                    document_from(*fetch(f"{base}/readyz")),
+                    document_from(*fetch(f"{host}/readyz")) if host else None,
+                )
             if name == "scheduler.json":
                 return d1("SELECT job_name, last_finished_at, last_success_at, last_error, run_owner FROM scheduler_runs")
             if name == "monitors.json":
@@ -246,12 +267,12 @@ def live_source(account, token, base, workers):
 
         def text(self, name):
             if name == "canonical.txt":
-                return http_status_class(base + "/healthz")
+                return fetch(base + "/healthz")[0]
             if name == "workers_dev.txt":
-                host = workers or workers_host(account, token)
+                host = workers_url()
                 if not host:
                     raise Unavailable("workers.dev")
-                return http_status_class(host + "/healthz")
+                return fetch(host + "/healthz")[0]
             raise Unavailable(name)
 
     return Live()
@@ -289,23 +310,86 @@ def d1(sql):
     return json.loads(raw)
 
 
-def http_body(url):
-    request = urllib.request.Request(url)
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return response.read().decode()
+CHALLENGE_MARKERS = (
+    b"just a moment",
+    b"cf-challenge",
+    b"challenge-platform",
+    b"attention required",
+)
 
 
-def http_status_class(url):
+def looks_like_challenge(status, headers, body):
+    """A Cloudflare interstitial is not the Worker answering."""
+    if headers is not None and headers.get("cf-mitigated"):
+        return True
+    sample = (body or b"")[:800].lower()
+    if any(marker in sample for marker in CHALLENGE_MARKERS):
+        return True
+    return status == 403
+
+
+def classify_http(status, headers, body):
+    if looks_like_challenge(status, headers, body):
+        return "challenge"
+    if status == 200:
+        return "ok"
+    return "fail"
+
+
+def fetch_public(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "watchdog-deploy-verify"})
     try:
-        request = urllib.request.Request(url)
         with urllib.request.urlopen(request, timeout=20) as response:
-            return "ok" if response.status == 200 else "fail"
+            body = response.read()
+            return classify_http(response.status, response.headers, body), body
     except urllib.error.HTTPError as error:
-        if error.code in (403, 503):
-            return "challenge"
-        return "fail"
+        body = b""
+        if error.fp is not None:
+            try:
+                body = error.read()
+            except Exception:
+                body = b""
+        return classify_http(error.code, error.headers, body), body
     except urllib.error.URLError:
-        return "fail"
+        return "fail", b""
+
+
+def document_from(kind, body):
+    if kind == "challenge":
+        return {"available": False, "observation": "challenge"}
+    parsed = None
+    if body:
+        try:
+            text = body.decode() if isinstance(body, bytes) else body
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+    if isinstance(parsed, dict) and kind in {"ok", "fail"}:
+        return parsed
+    return {"available": False, "observation": "fail"}
+
+
+def document_observed(document):
+    if not isinstance(document, dict):
+        return False
+    if document.get("observation") in {"challenge", "fail"}:
+        return False
+    if document.get("available") is False and "live" not in document and "database" not in document:
+        return False
+    return True
+
+
+def choose_document(primary, origin):
+    """Prefer a real Worker document. Use workers.dev when the public name is challenged."""
+    if document_observed(primary):
+        return primary
+    if origin is not None and document_observed(origin):
+        return origin
+    primary_challenge = isinstance(primary, dict) and primary.get("observation") == "challenge"
+    origin_challenge = isinstance(origin, dict) and origin.get("observation") == "challenge"
+    if primary_challenge and (origin is None or origin_challenge):
+        return {"available": False, "observation": "challenge"}
+    return {"available": False, "observation": "fail"}
 
 
 def workers_host(account, token):
