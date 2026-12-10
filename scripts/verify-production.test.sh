@@ -94,4 +94,60 @@ if sh scripts/verify-production.sh --fixture "$root/unknown" >/tmp/verify-unknow
   exit 1
 fi
 
+# The runner saw a challenge on the public names and on workers.dev. That is
+# not the Worker reporting itself down. A checks success after upload still
+# has to be present, and it is, so the deploy can pass.
+write_base "$root/challenge" abc abc
+printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/challenge/healthz.json"
+printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/challenge/readyz.json"
+printf '%s\n' 'challenge' >"$root/challenge/workers_dev.txt"
+out=$(sh scripts/verify-production.sh --fixture "$root/challenge")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "public health returned a challenge"
+printf '%s\n' "$out" | grep -q "workers.dev returned a challenge"
+if printf '%s\n' "$out" | grep -q "not live"; then
+  echo "a challenge was called not live" >&2
+  exit 1
+fi
+
+# The same unread pages do not excuse a checks run that never succeeded.
+write_base "$root/challenge-scheduler" abc abc
+printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/challenge-scheduler/healthz.json"
+printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/challenge-scheduler/readyz.json"
+printf '%s\n' 'challenge' >"$root/challenge-scheduler/workers_dev.txt"
+printf '%s\n' '{"successAfterUpload":false}' >"$root/challenge-scheduler/scheduler.json"
+if sh scripts/verify-production.sh --fixture "$root/challenge-scheduler" >/tmp/verify-challenge-scheduler.txt 2>&1; then
+  echo "a challenge hid a missing scheduler success" >&2
+  exit 1
+fi
+grep -q "no checks scheduler success" /tmp/verify-challenge-scheduler.txt
+
+# workers.dev failed to connect, and the public pages were only a challenge.
+# That is a down origin, not a challenge.
+write_base "$root/down" abc abc
+printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/down/healthz.json"
+printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/down/readyz.json"
+printf '%s\n' 'fail' >"$root/down/workers_dev.txt"
+if sh scripts/verify-production.sh --fixture "$root/down" >/tmp/verify-down.txt 2>&1; then
+  echo "an unanswered workers.dev passed verification" >&2
+  exit 1
+fi
+grep -q "workers.dev did not answer" /tmp/verify-down.txt
+
+# The public health document was read. workers.dev being unreachable is a warning.
+write_base "$root/workers-warn" abc abc
+printf '%s\n' 'fail' >"$root/workers-warn/workers_dev.txt"
+out=$(sh scripts/verify-production.sh --fixture "$root/workers-warn")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "operational warning: workers.dev did not answer"
+
+# An unread health document is still a failure when workers.dev claims it answered.
+write_base "$root/unread" abc abc
+printf '%s\n' '{"available":false}' >"$root/unread/healthz.json"
+if sh scripts/verify-production.sh --fixture "$root/unread" >/tmp/verify-unread.txt 2>&1; then
+  echo "unreadable health passed verification" >&2
+  exit 1
+fi
+grep -q "healthz is not live" /tmp/verify-unread.txt
+
 echo "verify production ok"
