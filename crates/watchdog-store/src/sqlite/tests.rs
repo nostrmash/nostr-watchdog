@@ -6,7 +6,8 @@ use watchdog_core::domain::{
 
 use crate::model::{ClaimOwnership, HeartbeatWrite, LoadedMemory, RetryMode, StoreError};
 use crate::request::{
-    CheckCommit, Completion, DeliveryFinish, HeartbeatReport, OutboxClaim, TransportReport,
+    CatalogFence, CheckCommit, Completion, DeliveryFinish, HeartbeatReport, OutboxClaim,
+    TransportReport,
 };
 
 use super::*;
@@ -147,6 +148,7 @@ fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() 
                 notices: &next.notices,
                 alerts: &alerts,
                 record_history: true,
+                catalog: CatalogFence::NONE,
             })
             .unwrap();
         assert!(outcome.committed);
@@ -164,6 +166,7 @@ fn two_failures_open_one_incident_and_a_lost_generation_does_not_duplicate_it() 
             notices: &[],
             alerts: &[],
             record_history: true,
+            catalog: CatalogFence::NONE,
         })
         .unwrap();
     assert!(!stale.committed);
@@ -988,6 +991,7 @@ fn an_acknowledged_incident_does_not_accept_a_stale_reminder() {
                     notices: &next.notices,
                     alerts: &alerts,
                     record_history: true,
+                    catalog: CatalogFence::NONE,
                 })
                 .unwrap()
                 .committed
@@ -1038,6 +1042,7 @@ fn an_acknowledged_incident_does_not_accept_a_stale_reminder() {
                 notices: std::slice::from_ref(&remind),
                 alerts: std::slice::from_ref(&reminder),
                 record_history: true,
+                catalog: CatalogFence::NONE,
             })
             .unwrap()
             .committed
@@ -1094,6 +1099,7 @@ fn reminder_after_ack(store: &SqliteStore, loaded: &LoadedMemory, incident_id: &
             notices: &[remind],
             alerts: &[reminder],
             record_history: true,
+            catalog: CatalogFence::NONE,
         })
         .unwrap()
         .committed
@@ -1660,8 +1666,13 @@ fn an_interrupted_migration_does_not_leave_the_new_columns() {
     let tx = conn.unchecked_transaction().unwrap();
     tx.execute_batch(last_sql).unwrap();
     tx.rollback().unwrap();
-    assert!(conn.prepare("SELECT id FROM catalog_revisions").is_err());
-    assert!(conn.prepare("SELECT critical_at FROM incidents").is_ok());
+    assert!(conn
+        .prepare("SELECT catalog_revision FROM check_history")
+        .is_err());
+    assert!(conn
+        .prepare("SELECT catalog_revision FROM incidents")
+        .is_err());
+    assert!(conn.prepare("SELECT id FROM catalog_revisions").is_ok());
     let tx = conn.unchecked_transaction().unwrap();
     tx.execute_batch(last_sql).unwrap();
     tx.execute(

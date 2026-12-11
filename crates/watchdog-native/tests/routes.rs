@@ -14,7 +14,7 @@ use watchdog_core::crypto::{canonical_heartbeat, hmac_sha256_hex, verify_hmac_sh
 use watchdog_core::domain::{check_result, MonitorStatus};
 use watchdog_native::http_client::ReqwestClient;
 use watchdog_native::{routes, AppState};
-use watchdog_store::{CheckCommit, SqliteStore};
+use watchdog_store::{CatalogFence, CheckCommit, SqliteStore};
 
 const OPERATOR: &str = "operator-token-for-route-tests";
 const HEARTBEAT_KEY: &str = "heartbeat-key-for-route-tests-0001";
@@ -304,6 +304,7 @@ async fn history_uptime_incidents_and_metrics_are_served_over_http() {
                 notices: &[],
                 alerts: &[],
                 record_history: true,
+                catalog: CatalogFence::NONE,
             })
             .unwrap()
             .committed;
@@ -375,6 +376,7 @@ fn commit(server: &Server, status: MonitorStatus, now: i64) {
             notices: &[],
             alerts: &[],
             record_history: true,
+            catalog: CatalogFence::NONE,
         })
         .unwrap()
         .committed;

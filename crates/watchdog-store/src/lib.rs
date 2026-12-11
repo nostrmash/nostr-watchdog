@@ -21,8 +21,8 @@ pub use model::{
     INVALID_ROW_ERROR,
 };
 pub use request::{
-    CheckCommit, ClaimKind, Completion, DeliveryFinish, EnqueueGuard, HeartbeatReport,
-    IncidentFilter, OutboxClaim, TransportReport, VendorCommit,
+    CatalogFence, CheckCommit, ClaimKind, Completion, DeliveryFinish, EnqueueGuard,
+    HeartbeatReport, IncidentFilter, OutboxClaim, TransportReport, VendorCommit,
 };
 pub use schema::{
     schema_status, MIGRATIONS, REQUIRED_COLUMNS, REQUIRED_INDEXES, REQUIRED_TABLES, SCHEMA_VERSION,

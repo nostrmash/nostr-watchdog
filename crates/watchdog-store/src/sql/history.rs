@@ -36,8 +36,10 @@ ON CONFLICT(monitor_id, day) DO UPDATE SET
     END";
 
     /// Records one check when the monitor row still carries this cycle's commit token.
-    RECORD_CHECK = "INSERT OR IGNORE INTO check_history (monitor_id, checked_at, status, latency_ms, error_class)
-SELECT ?1, ?2, ?3, ?4, ?5 FROM monitor_state
+    RECORD_CHECK = "INSERT OR IGNORE INTO check_history (
+    monitor_id, checked_at, status, latency_ms, error_class, catalog_revision
+)
+SELECT ?1, ?2, ?3, ?4, ?5, NULLIF(?8, 0) FROM monitor_state
 WHERE monitor_id = ?1 AND generation = ?6 AND commit_token = ?7";
 
     /// The checks of one monitor before `?2`, newest first.

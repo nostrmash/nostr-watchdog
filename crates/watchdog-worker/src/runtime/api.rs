@@ -1,7 +1,7 @@
 //! The shared HTTP API, served from D1, and the runtime-fence diagnostic.
 
 use watchdog_engine::{ApiRequest, ApiResponse};
-use watchdog_store::CheckCommit;
+use watchdog_store::{CatalogFence, CheckCommit};
 use worker::{Headers, Method, Request, Response, Result};
 
 use crate::d1_store::{self, D1Store};
@@ -260,6 +260,7 @@ pub(super) async fn runtime_fence(store: &D1Store<'_>, now: i64) -> Result<Respo
             notices: &[],
             alerts: &[],
             record_history: false,
+            catalog: CatalogFence::NONE,
         })
         .await
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
@@ -274,6 +275,7 @@ pub(super) async fn runtime_fence(store: &D1Store<'_>, now: i64) -> Result<Respo
             notices: &[],
             alerts: &[],
             record_history: false,
+            catalog: CatalogFence::NONE,
         })
         .await
         .map_err(|error| worker::Error::RustError(error.to_string()))?;

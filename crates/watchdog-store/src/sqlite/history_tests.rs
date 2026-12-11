@@ -1,9 +1,12 @@
 use rusqlite::params;
-use watchdog_core::domain::{check_result, MonitorStatus};
+use watchdog_core::domain::{
+    check_result, AlertClass, AlertDraft, Destination, IncidentKind, MonitorStatus, Notice,
+    NoticeEvent, Severity,
+};
 
 use super::SqliteStore;
 use crate::model::CheckTotals;
-use crate::request::{CheckCommit, IncidentFilter};
+use crate::request::{CatalogFence, CheckCommit, IncidentFilter};
 use crate::sql;
 
 const DAY: i64 = 86_400_000;
@@ -29,6 +32,7 @@ fn record(
             notices: &[],
             alerts: &[],
             record_history: true,
+            catalog: CatalogFence::NONE,
         })
         .unwrap()
         .committed
@@ -122,6 +126,7 @@ fn a_check_that_lost_its_generation_records_nothing() {
             notices: &[],
             alerts: &[],
             record_history: true,
+            catalog: CatalogFence::NONE,
         })
         .unwrap();
     assert!(!stale.committed);
@@ -144,6 +149,7 @@ fn history_is_not_written_when_it_is_switched_off() {
             notices: &[],
             alerts: &[],
             record_history: false,
+            catalog: CatalogFence::NONE,
         })
         .unwrap()
         .committed;
@@ -564,4 +570,120 @@ fn the_metrics_snapshot_reports_monitors_incidents_outbox_and_jobs() {
     assert_eq!(metrics.runs.len(), 1);
     assert_eq!(metrics.runs[0].name, "checks");
     assert_eq!(metrics.runs[0].success_at, Some(6_000));
+}
+
+#[test]
+fn a_stale_catalog_revision_writes_nothing_and_the_current_one_is_recorded() {
+    let store = SqliteStore::memory().unwrap();
+    assert!(record(
+        &store,
+        "edge",
+        MonitorStatus::Healthy,
+        Some(10),
+        1_000
+    ));
+    let revision: Option<i64> = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT catalog_revision FROM check_history WHERE monitor_id = 'edge'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(revision, None);
+
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO catalog_revisions (id, document, hash, author, created_at)
+             VALUES (7, '{}', 'h', 'operator', 2_000)",
+            [],
+        )
+        .unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO catalog_head (singleton, revision_id, generation) VALUES (1, 7, 3)",
+            [],
+        )
+        .unwrap();
+    let loaded = store.load_memory("edge").unwrap();
+    let notice = Notice {
+        opened_at: 3_000,
+        event: NoticeEvent::Open,
+        incident_id: "inc_stale".into(),
+        kind: IncidentKind::Outage,
+        severity: Severity::Critical,
+        reason: "down".into(),
+        occurred_at: 3_000,
+        monitor_status: MonitorStatus::Down,
+        decision_generation: 0,
+        reminder_count: 0,
+        secondary_paged: false,
+    };
+    let alert = AlertDraft {
+        id: "alert_stale".into(),
+        alert_class: AlertClass::Outage,
+        incident_id: Some("inc_stale".into()),
+        monitor_id: "edge".into(),
+        project_id: "shop".into(),
+        dedupe_key: "edge:outage".into(),
+        destination: Destination::Marmot,
+        severity: Severity::Critical,
+        text: "down".into(),
+    };
+    let stale = store
+        .commit_check(&CheckCommit {
+            monitor_id: "edge",
+            project_id: "shop",
+            previous_generation: loaded.generation,
+            memory: &loaded.memory,
+            check: &check_result(MonitorStatus::Down, Some("http_status"), "down", None, None),
+            now: 3_000,
+            notices: &[notice],
+            alerts: &[alert],
+            record_history: true,
+            catalog: CatalogFence::NONE,
+        })
+        .unwrap();
+    assert!(!stale.committed);
+    assert_eq!(count(&store, "check_history"), 1);
+    assert_eq!(count(&store, "incidents"), 0);
+    assert_eq!(count(&store, "alert_outbox"), 0);
+    assert_eq!(
+        store.load_memory("edge").unwrap().generation,
+        loaded.generation
+    );
+
+    let current = store.catalog_fence().unwrap();
+    assert_eq!(current.generation, 3);
+    assert_eq!(current.revision_id, 7);
+    let kept = store
+        .commit_check(&CheckCommit {
+            monitor_id: "edge",
+            project_id: "shop",
+            previous_generation: loaded.generation,
+            memory: &loaded.memory,
+            check: &check_result(MonitorStatus::Healthy, None, "ok", Some(12), None),
+            now: 4_000,
+            notices: &[],
+            alerts: &[],
+            record_history: true,
+            catalog: current,
+        })
+        .unwrap();
+    assert!(kept.committed);
+    let recorded: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT catalog_revision FROM check_history WHERE monitor_id = 'edge' AND checked_at = 4000",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 7);
 }

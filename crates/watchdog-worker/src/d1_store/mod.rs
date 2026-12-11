@@ -10,9 +10,9 @@ use wasm_bindgen::JsValue;
 use watchdog_core::domain::{AlertDraft, Destination};
 use watchdog_core::status::{StatusSnapshot, VendorView};
 use watchdog_store::{
-    CheckCommit, CommitOutcome, Completion, DeliveryFinish, FailedAlert, HeartbeatReport,
-    HeartbeatStored, LoadedMemory, MarmotProjectRow, OperationalStore, OutboxClaim, OutboxRow,
-    StoreError, UpstreamRow, VendorCommit, VersionRow,
+    CatalogFence, CheckCommit, CommitOutcome, Completion, DeliveryFinish, FailedAlert,
+    HeartbeatReport, HeartbeatStored, LoadedMemory, MarmotProjectRow, OperationalStore,
+    OutboxClaim, OutboxRow, StoreError, UpstreamRow, VendorCommit, VersionRow,
 };
 use worker::{D1Database, D1PreparedStatement};
 
@@ -138,6 +138,23 @@ impl OperationalStore for D1Store<'_> {
 
     async fn commit_check(&self, commit: &CheckCommit<'_>) -> Result<CommitOutcome, StoreError> {
         D1Store::commit_check(self, commit).await
+    }
+
+    async fn catalog_fence(&self) -> Result<CatalogFence, StoreError> {
+        let row = self
+            .first(
+                "SELECT COALESCE((SELECT generation FROM catalog_head WHERE singleton = 1), 0) AS generation,
+                        COALESCE((SELECT revision_id FROM catalog_head WHERE singleton = 1), 0) AS revision_id",
+                &[],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(CatalogFence::NONE);
+        };
+        Ok(CatalogFence {
+            generation: as_i64(&row["generation"]),
+            revision_id: as_i64(&row["revision_id"]),
+        })
     }
 
     async fn acquire_lease(

@@ -13,9 +13,28 @@ use watchdog_core::status::VendorView;
 
 use crate::model::VersionRow;
 
+/// The published catalog generation a check was started under.
+///
+/// `revision_id` is 0 when no stored revision is published. The check commit
+/// matches this pair inside the same statement as the monitor write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogFence {
+    pub generation: i64,
+    pub revision_id: i64,
+}
+
+impl CatalogFence {
+    /// Nothing is published. Built-in and file catalogs use this until a
+    /// stored revision exists.
+    pub const NONE: Self = Self {
+        generation: 0,
+        revision_id: 0,
+    };
+}
+
 /// One monitor observation and everything that follows from it. The store
 /// writes all of it in one transaction, or none of it when
-/// `previous_generation` is no longer current.
+/// `previous_generation` or [`CatalogFence`] is no longer current.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckCommit<'a> {
     pub monitor_id: &'a str,
@@ -28,6 +47,8 @@ pub struct CheckCommit<'a> {
     pub alerts: &'a [AlertDraft],
     /// Whether to add this check to the monitor's history and daily totals.
     pub record_history: bool,
+    /// Catalog head captured when this check's configuration was read.
+    pub catalog: CatalogFence,
 }
 
 /// The condition under which one alert of a check may be queued, as the

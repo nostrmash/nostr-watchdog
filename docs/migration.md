@@ -23,8 +23,9 @@ Apply the files in order. Track the applied versions in each environment. Take a
 | `0013_check_history.sql`              | Per-check history and daily totals for uptime.                                                  |
 | `0014_secondary_page_maintenance.sql` | Maintenance windows, and when an incident became critical and was paged to the secondary route. |
 | `0015_catalog_revisions.sql`          | Catalog revisions, encrypted sender credentials, and audit rows that do not contain the secret. |
+| `0016_catalog_revision.sql`           | Nullable `catalog_revision` on new check history and incident rows.                             |
 
-`0015_catalog_revisions` is required by this binary. The previous revision declared the id and did not apply it. A production upload of this file is allowed only when the Worker already running declared that id. The native process applies the file when it opens a database that does not have it yet. Catalog documents and audit rows are plaintext references. The sender secret is ciphertext and is not in the document.
+`0016_catalog_revision` is required by this binary. The previous revision declared the id and did not apply it. A production upload of this file is allowed only when the Worker already running declared that id. The native process applies the file when it opens a database that does not have it yet. A null `catalog_revision` means the row was written before the column. Existing rows are not rewritten. Catalog documents and audit rows are plaintext references. The sender secret is ciphertext and is not in the document.
 
 A build refuses to run against a database that is missing one of its required migrations: every route except `/healthz` answers `schema_not_ready` with HTTP 503 and the scheduled cycle does not start. It also refuses a ledger id it does not know (`schema_unsupported`). An id listed in `schema/forward-compatible.txt` may be present or absent, and this binary does not apply it.
 
