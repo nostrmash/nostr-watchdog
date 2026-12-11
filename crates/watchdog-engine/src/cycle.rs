@@ -56,6 +56,27 @@ where
     run_check_cycle_with(engine, http, &NoLocations, now, deadline_ms).await
 }
 
+/// One check cycle bound to a catalog head captured with the configuration
+/// this process is evaluating. A later publication fails the commit.
+pub async fn run_check_cycle_fenced<S, H, L, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
+    http: &H,
+    locations: &L,
+    now: i64,
+    deadline_ms: i64,
+    catalog: CatalogFence,
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    H: HttpClient,
+    L: ProbeLocations,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    run_check_cycle_under(engine, http, locations, now, deadline_ms, catalog).await
+}
+
 /// One check cycle. A check that fails here is repeated from `locations`
 /// before it counts, when there are any.
 pub async fn run_check_cycle_with<S, H, L, N, C, G>(
@@ -64,6 +85,26 @@ pub async fn run_check_cycle_with<S, H, L, N, C, G>(
     locations: &L,
     now: i64,
     deadline_ms: i64,
+) -> Result<(), watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    H: HttpClient,
+    L: ProbeLocations,
+    N: Notifier,
+    C: Clock,
+    G: Fn(&str) -> String,
+{
+    let catalog = engine.store.catalog_fence().await?;
+    run_check_cycle_under(engine, http, locations, now, deadline_ms, catalog).await
+}
+
+async fn run_check_cycle_under<S, H, L, N, C, G>(
+    engine: &Engine<'_, S, N, C, G>,
+    http: &H,
+    locations: &L,
+    now: i64,
+    deadline_ms: i64,
+    catalog: CatalogFence,
 ) -> Result<(), watchdog_store::StoreError>
 where
     S: OperationalStore,
@@ -94,9 +135,14 @@ where
             .await?;
         return Ok(());
     }
+    // The caller captured `catalog` with the configuration now installed.
+    // Copy the monitors before the first await so a later reload cannot
+    // change which definitions this cycle evaluates.
+    let monitors = watchdog_core::catalog::enabled_monitors(get);
+    let catalog_epoch = watchdog_core::catalog::epoch();
     let owner = Uuid::new_v4().to_string();
     let started = now;
-    let monitor_count = watchdog_core::catalog::enabled_monitors(get).len() as i64;
+    let monitor_count = monitors.len() as i64;
     let width_for_lease = settings.concurrency.max(1);
     let waves = (monitor_count + width_for_lease - 1) / width_for_lease;
     let lease_ms =
@@ -112,11 +158,9 @@ where
         store
             .mark_run("checks", &owner, Some(started), None, None, None)
             .await?;
-        // One catalog for every probe in this cycle. A publish or reload
-        // after this point cannot mix a newer definition into these commits.
-        let catalog = store.catalog_fence().await?;
-        let catalog_epoch = watchdog_core::catalog::epoch();
-        let due = due_monitors(store, get, started).await?;
+        // `catalog` is the head from when these monitors were loaded. A
+        // publication after that read matches zero rows in the commit.
+        let due = due_monitors(store, &monitors, started).await?;
         let width = settings.concurrency.max(1) as usize;
         // The Primal socket needs several seconds. Run it beside the short
         // probes so it does not stretch their wave or their request timeout.
@@ -201,7 +245,7 @@ where
             cycle_error.is_none().then_some(finished),
         )
         .await?;
-    let monitors_fresh = monitors_are_fresh(store, get, settings, finished)
+    let monitors_fresh = monitors_are_fresh(store, &monitors, settings, finished)
         .await
         .unwrap_or(false);
     if watchdog_core::settings::deadman_due(
@@ -303,12 +347,12 @@ where
 /// its freshness window. A missed monitor does not refresh the external checker.
 async fn monitors_are_fresh<S: OperationalStore>(
     store: &S,
-    get: &impl Fn(&str) -> String,
+    monitors: &[MonitorDefinition],
     settings: &Settings,
     now: i64,
 ) -> Result<bool, watchdog_store::StoreError> {
     let last: HashMap<_, _> = store.last_checks().await?.into_iter().collect();
-    for monitor in watchdog_core::catalog::enabled_monitors(get) {
+    for monitor in monitors {
         let Some(Some(at)) = last.get(monitor.id.as_ref()).copied() else {
             return Ok(false);
         };
@@ -329,7 +373,7 @@ async fn monitors_are_fresh<S: OperationalStore>(
 
 async fn due_monitors<S: OperationalStore>(
     store: &S,
-    get: &impl Fn(&str) -> String,
+    monitors: &[MonitorDefinition],
     now: i64,
 ) -> Result<Vec<MonitorDefinition>, watchdog_store::StoreError> {
     let last: HashMap<_, _> = store.last_checks().await?.into_iter().collect();
@@ -340,13 +384,14 @@ async fn due_monitors<S: OperationalStore>(
         .await?
         .into_iter()
         .collect();
-    Ok(watchdog_core::catalog::enabled_monitors(get)
-        .into_iter()
+    Ok(monitors
+        .iter()
         .filter(|monitor| !paused.contains(monitor.id.as_ref()))
         .filter(|monitor| match last.get(monitor.id.as_ref()) {
             None | Some(None) => true,
             Some(Some(at)) => now - at >= due_after_ms(monitor.interval_seconds),
         })
+        .cloned()
         .collect())
 }
 

@@ -10,6 +10,7 @@ use watchdog_core::settings::{config_alias, load_settings, marmot_enabled_for, C
 use watchdog_engine::{
     handle, page, run_update_cycle, ApiRequest, Engine, Page, PublicStatusCache,
 };
+use watchdog_store::CatalogFence;
 use worker::{console_log, Env, Method, Request, Response, Result, ScheduledEvent};
 
 use crate::d1_store::{self, D1Store};
@@ -46,10 +47,10 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         }));
     }
     if req.method() == Method::Get && path == "/" {
-        let Ok(vars) = read_config(&env).await else {
+        let Ok(loaded) = read_config(&env).await else {
             return Response::error("catalog_configuration_invalid", 503);
         };
-        let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
+        let settings = load_settings(|key| loaded.vars.get(key).cloned().unwrap_or_default());
         if !settings.dashboard {
             return Response::error("not_found", 404);
         }
@@ -68,10 +69,10 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             "/dashboard" | "/status" | "/v1/public/status"
         )
     {
-        let Ok(vars) = read_config(&env).await else {
+        let Ok(loaded) = read_config(&env).await else {
             return Response::error("catalog_configuration_invalid", 503);
         };
-        let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
+        let settings = load_settings(|key| loaded.vars.get(key).cloned().unwrap_or_default());
         match path.as_str() {
             "/dashboard" => return exact_response(page(&settings, Page::Dashboard)),
             "/status" => return exact_response(page(&settings, Page::Status)),
@@ -85,10 +86,10 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     }
     // Another instance asks this one to repeat a check. Nothing is stored.
     if let (Method::Post, Some(monitor_id)) = (req.method(), path.strip_prefix("/v1/probe/")) {
-        let Ok(vars) = read_config(&env).await else {
+        let Ok(loaded) = read_config(&env).await else {
             return Response::error("catalog_configuration_invalid", 503);
         };
-        let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+        let get = |key: &str| loaded.vars.get(key).cloned().unwrap_or_default();
         let settings = load_settings(get);
         let authorization = req.headers().get("authorization").ok().flatten();
         return exact_response(
@@ -121,10 +122,11 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     {
         return catalog_route::handle(&mut req, &env, &db).await;
     }
-    let vars = match read_config(&env).await {
-        Ok(vars) => vars,
+    let loaded = match read_config(&env).await {
+        Ok(loaded) => loaded,
         Err(_) => return Response::error("catalog_configuration_invalid", 503),
     };
+    let vars = loaded.vars;
     let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
     let store = D1Store::new(&db);
     let marmot = env.durable_object("MARMOT_SENDER").ok();
@@ -182,6 +184,27 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             return Response::error("unauthorized", 401);
         }
         return runtime_fence(&store, now_ms()).await;
+    }
+    if req.method() == Method::Post && path == "/v1/diagnostics/catalog-race" {
+        if get("ENVIRONMENT") != "test" {
+            return Response::error("not_found", 404);
+        }
+        let authorization = req.headers().get("authorization").ok().flatten();
+        if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
+            return Response::error("unauthorized", 401);
+        }
+        let drill = d1_store::stale_publisher_drill(&db, now_ms())
+            .await
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        return Response::from_json(&serde_json::json!({
+            "staleConflict": drill.stale_conflict,
+            "rollbackConflict": drill.rollback_conflict,
+            "unexpectedConflict": drill.unexpected_conflict,
+            "documents": drill.documents,
+            "headDocument": drill.head_document,
+            "headGeneration": drill.head_generation,
+            "auditRevisions": drill.audit_revisions,
+        }));
     }
     if req.method() == Method::Get && path == "/readyz" {
         let mut response = handle(
@@ -293,7 +316,9 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     d1_store::schema_ready(&db)
         .await
         .map_err(|error| worker::Error::RustError(schema_error(&error).to_string()))?;
-    let vars = read_config(&env).await?;
+    let loaded = read_config(&env).await?;
+    let catalog = loaded.catalog;
+    let vars = loaded.vars;
     let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
     let store = D1Store::new(&db);
     let notifier = WorkerNotifier {
@@ -334,7 +359,7 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     }
     let locations = HintedLocations::from_env(&env, &get);
     futures_util::join!(
-        run_operational_cycle(&store, &notifier, &locations, &settings, &get, started),
+        run_operational_cycle(&store, &notifier, &locations, &settings, &get, started, catalog),
         drive_marmot_lifecycle(&store, &notifier, &settings, &get, started),
         observe_transport_health(&store, &notifier, &settings, &get, started),
     );
@@ -364,13 +389,21 @@ fn environment_catalog(env: &Env) -> Result<Option<String>> {
     }
 }
 
-async fn published_revision(env: &Env) -> Result<Option<(i64, String)>> {
+async fn published_revision(env: &Env) -> Result<d1_store::CatalogSnapshot> {
     let Ok(db) = env.d1("DB") else {
-        return Ok(None);
+        return Ok(d1_store::CatalogSnapshot {
+            fence: CatalogFence::NONE,
+            document: None,
+        });
     };
-    crate::d1_store::published_catalog(&db)
+    d1_store::catalog_snapshot(&db)
         .await
         .map_err(|error| worker::Error::RustError(error.to_string()))
+}
+
+struct RuntimeConfig {
+    vars: HashMap<String, String>,
+    catalog: CatalogFence,
 }
 
 fn install_catalog(revision_id: Option<i64>, source: Option<&str>) -> Result<()> {
@@ -395,12 +428,12 @@ fn install_catalog(revision_id: Option<i64>, source: Option<&str>) -> Result<()>
     Ok(())
 }
 
-async fn read_config(env: &Env) -> Result<HashMap<String, String>> {
+async fn read_config(env: &Env) -> Result<RuntimeConfig> {
     let environment = environment_catalog(env)?;
     let published = published_revision(env).await?;
-    let revision_id = published.as_ref().map(|(id, _)| *id);
+    let revision_id = (published.fence.revision_id != 0).then_some(published.fence.revision_id);
     let source = crate::logic::catalog::preferred_catalog(
-        published.as_ref().map(|(_, document)| document.as_str()),
+        published.document.as_deref(),
         environment.as_deref(),
     )
     .map_err(|error| worker::Error::RustError(error.to_string()))?;
@@ -446,7 +479,10 @@ async fn read_config(env: &Env) -> Result<HashMap<String, String>> {
         let canonical = config_alias(&key).unwrap_or(&key);
         vars.entry(canonical.to_string()).or_insert(value);
     }
-    Ok(vars)
+    Ok(RuntimeConfig {
+        vars,
+        catalog: published.fence,
+    })
 }
 
 fn now_ms() -> i64 {

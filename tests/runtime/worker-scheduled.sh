@@ -892,4 +892,91 @@ PEER
 test "$(scalar "$web_checks")" = "$checks_before"
 rm "$persist/probe-status"
 
+echo "two publishers race while a probe is in flight"
+test "$(scalar "SELECT COUNT(*) FROM catalog_revisions")" = "0"
+test "$(scalar "SELECT COUNT(*) FROM catalog_head")" = "0"
+web_generation=$(scalar "SELECT generation FROM monitor_state WHERE monitor_id = 'sfs-web'")
+web_history=$(scalar "$web_checks")
+web_incidents=$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web'")
+web_outbox=$(scalar "SELECT COUNT(*) FROM alert_outbox WHERE monitor_id = 'sfs-web'")
+d1 "UPDATE monitor_state SET last_check_at = 0 WHERE monitor_id = 'sfs-web'" >/dev/null
+rm -f "$persist/reminder-race" "$persist/reminder-race.entered"
+touch "$persist/reminder-race"
+curl -fsS --max-time 25 "$base/__scheduled?cron=*+*+*+*+*" >"$persist/catalog-race-tick.json" &
+race_pid=$!
+i=0
+while [ ! -f "$persist/reminder-race.entered" ]; do
+  i=$((i + 1))
+  if [ "$i" -gt 150 ] || ! kill -0 "$race_pid" 2>/dev/null; then
+    echo "the delayed probe did not reach the fixture" >&2
+    exit 1
+  fi
+  sleep 0.02
+done
+python3 - "$persist/catalog-a.json" "$persist/catalog-b.json" <<'PY'
+import json, sys
+def body(url):
+    document = (
+        '{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"ORDERS_BOT_NSEC"}],'
+        '"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http",'
+        '"enableVar":"ORDERS_ENABLED","severity":"critical","http":{"urlVar":"%s","path":"/ready"}}]}'
+        % url
+    )
+    return {"document": document}
+json.dump(body("ORDERS_URL"), open(sys.argv[1], "w"))
+json.dump(body("ORDERS_READY_URL"), open(sys.argv[2], "w"))
+PY
+curl -sS --max-time 3 -o "$persist/pub-a.json" -w "%{http_code}" -X POST \
+  -H "$monitor_auth_header" -H "content-type: application/json" \
+  --data @"$persist/catalog-a.json" "$base/v1/catalog" >"$persist/pub-a.code" &
+pub_a=$!
+curl -sS --max-time 3 -o "$persist/pub-b.json" -w "%{http_code}" -X POST \
+  -H "$monitor_auth_header" -H "content-type: application/json" \
+  --data @"$persist/catalog-b.json" "$base/v1/catalog" >"$persist/pub-b.code" &
+pub_b=$!
+wait "$pub_a" || true
+wait "$pub_b" || true
+rm -f "$persist/reminder-race"
+wait "$race_pid"
+rm -f "$persist/reminder-race.entered"
+python3 - "$persist/pub-a.code" "$persist/pub-b.code" "$persist/pub-a.json" "$persist/pub-b.json" <<'PY'
+import pathlib, sys
+codes = sorted(int(pathlib.Path(path).read_text() or "0") for path in sys.argv[1:3])
+bodies = [pathlib.Path(path).read_text() for path in sys.argv[3:]]
+assert codes == [200, 409], (codes, bodies)
+assert any("conflict" in body for body in bodies), bodies
+PY
+test "$(scalar "SELECT COUNT(*) FROM catalog_revisions")" = "1"
+test "$(scalar "SELECT COUNT(*) FROM catalog_audits")" = "1"
+test "$(scalar "SELECT generation FROM catalog_head WHERE singleton = 1")" = "1"
+test "$(scalar "SELECT generation FROM monitor_state WHERE monitor_id = 'sfs-web'")" = "$web_generation"
+test "$(scalar "$web_checks")" = "$web_history"
+test "$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web'")" = "$web_incidents"
+test "$(scalar "SELECT COUNT(*) FROM alert_outbox WHERE monitor_id = 'sfs-web'")" = "$web_outbox"
+stored=$(scalar "SELECT document FROM catalog_revisions")
+case "$stored" in
+  *ORDERS_URL*|*ORDERS_READY_URL*) ;;
+  *) echo "stored document is neither publish" >&2; exit 1 ;;
+esac
+
+echo "a stale publisher does not delete a historical revision"
+unauth=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "$base/v1/diagnostics/catalog-race")
+test "$unauth" = "401"
+curl -fsS --max-time 20 -X POST -H "$monitor_auth_header" \
+  "$base/v1/diagnostics/catalog-race" -o "$persist/catalog-drill.json"
+python3 - "$persist/catalog-drill.json" <<'PY'
+import json, sys
+body = json.load(open(sys.argv[1]))
+assert body["staleConflict"] and body["rollbackConflict"] and body["unexpectedConflict"], body
+text = "\n".join(body["documents"])
+for marker in ("RACE_BASE_URL", "RACE_SECOND_URL", "RACE_THIRD_URL", "RACE_LATER_URL"):
+    assert marker in text, (marker, body)
+assert "RACE_STALE_URL" not in text, body
+assert text.count("RACE_BASE_URL") == 1, body
+assert "RACE_LATER_URL" in body["headDocument"], body
+assert body["headGeneration"] >= 4, body
+assert len(body["auditRevisions"]) == len(body["documents"]), body
+assert len(set(body["auditRevisions"])) == len(body["auditRevisions"]), body
+PY
+
 echo "workerd suite passed"

@@ -102,6 +102,32 @@ impl SqliteStore {
         })
     }
 
+    /// The head and the document it names, from one statement.
+    pub fn catalog_snapshot(&self) -> Result<(CatalogFence, Option<String>), StoreError> {
+        let conn = self.lock()?;
+        let (generation, revision_id, document): (i64, i64, Option<String>) = conn.query_row(
+            "SELECT COALESCE((SELECT generation FROM catalog_head WHERE singleton = 1), 0),
+                    COALESCE((SELECT revision_id FROM catalog_head WHERE singleton = 1), 0),
+                    (SELECT document FROM catalog_revisions WHERE id = (
+                        SELECT revision_id FROM catalog_head WHERE singleton = 1
+                    ))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if revision_id != 0 && document.as_deref().unwrap_or("").is_empty() {
+            return Err(StoreError::Database(
+                "catalog head names a missing revision".into(),
+            ));
+        }
+        Ok((
+            CatalogFence {
+                generation,
+                revision_id,
+            },
+            document.filter(|_| revision_id != 0),
+        ))
+    }
+
     pub fn memory() -> Result<Self, StoreError> {
         let store = Self {
             conn: Arc::new(Mutex::new(Connection::open_in_memory()?)),

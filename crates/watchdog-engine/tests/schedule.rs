@@ -5,9 +5,10 @@ use std::cell::Cell;
 use serde_json::json;
 use watchdog_core::{clock::ManualClock, settings::load_settings};
 use watchdog_engine::{
-    run_check_cycle, DeliveryOutcome, Engine, HttpClient, Notifier, ProbeRequest, ProbeResponse,
+    run_check_cycle, run_check_cycle_fenced, DeliveryOutcome, Engine, HttpClient, NoLocations,
+    Notifier, ProbeRequest, ProbeResponse,
 };
-use watchdog_store::{OutboxRow, SqliteStore};
+use watchdog_store::{CatalogFence, OutboxRow, SqliteStore};
 
 #[derive(Default)]
 struct Counting {
@@ -88,4 +89,38 @@ async fn a_monitor_is_checked_once_per_interval_despite_scheduler_jitter() {
     assert_eq!(cycle(&store, late + 10_000).await, 0);
     assert_eq!(cycle(&store, late + 50_000).await, 0);
     assert_eq!(cycle(&store, late + 57_000).await, 1);
+}
+
+#[tokio::test]
+async fn a_cycle_keeps_the_catalog_fence_from_when_its_configuration_was_read() {
+    let store = SqliteStore::memory().unwrap();
+    let start = 1_780_000_000_000;
+    assert_eq!(cycle(&store, start).await, 1);
+    let generation = store.load_memory("sfs-web").unwrap().generation;
+    let document = r#"{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"ORDERS_BOT_NSEC"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"ORDERS_ENABLED","severity":"critical","http":{"urlVar":"ORDERS_URL","path":"/ready"}}]}"#;
+    store.publish_self_hosted(document, None, start).unwrap();
+    let http = Counting::default();
+    let settings = load_settings(get);
+    run_check_cycle_fenced(
+        &Engine {
+            store: &store,
+            settings: &settings,
+            get: &get,
+            notifier: &Silent,
+            clock: &ManualClock::new(start + 120_000),
+        },
+        &http,
+        &NoLocations,
+        start + 120_000,
+        start + 150_000,
+        CatalogFence::NONE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(http.probes.get(), 1, "the probe still runs");
+    assert_eq!(
+        store.load_memory("sfs-web").unwrap().generation,
+        generation,
+        "the commit keeps the fence from before the publish"
+    );
 }

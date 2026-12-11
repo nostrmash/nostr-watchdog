@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A D1 catalog publish stores its revision only while the catalog head is still the one the caller read. A publisher that loses that race writes nothing and does not delete or replace another revision.
+- A check cycle commits under the catalog generation and revision captured with the configuration it is evaluating. A publication after that read does not make the stale result count.
 - Rename the public product to Watchdog by NostrMash. The native binary remains `nostr-watchdog`, and the published v0.3.0 image remains `ghcr.io/nostrmash/nostr-watchdog:0.3.0`.
 - Give release, advisory, and transport-failure notices the same alert frame as incidents.
 - Use one version, `0.3.0`, for every crate in the three Cargo workspaces. They previously reported `1.0.0-dev` and `0.1.0`.

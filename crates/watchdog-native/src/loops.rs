@@ -78,7 +78,18 @@ pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atomi
         let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
         let notifier = native_notifier(&state, settings.timeout_ms);
         let peers = PeerLocations::from_config(&state.http, &settings, &get);
-        if let Err(error) = watchdog_engine::run_check_cycle_with(
+        let (fence, document) = match state.store.catalog_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::error!(%error, "catalog snapshot failed");
+                continue;
+            }
+        };
+        if let Err(error) = crate::config::reload_preferred(&state.vars, document.as_deref()) {
+            tracing::error!(%error, "catalog snapshot rejected");
+            continue;
+        }
+        if let Err(error) = watchdog_engine::run_check_cycle_fenced(
             &Engine {
                 store: &state.store,
                 settings: &settings,
@@ -90,6 +101,7 @@ pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atomi
             &peers,
             now_ms(),
             now_ms() + 55_000,
+            fence,
         )
         .await
         {
