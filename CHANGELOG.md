@@ -2,11 +2,15 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-12
+
+A catalog publish no longer deletes a revision that lost the race, and a check cycle keeps the catalog snapshot it started with. The published v0.3.0 image is unchanged.
+
 - A D1 catalog publish stores its revision only while the catalog head is still the one the caller read. A publisher that loses that race writes nothing and does not delete or replace another revision.
 - A check cycle commits under the catalog generation and revision captured with the configuration it is evaluating. A publication after that read does not make the stale result count.
 - Rename the public product to Watchdog by NostrMash. The native binary remains `nostr-watchdog`, and the published v0.3.0 image remains `ghcr.io/nostrmash/nostr-watchdog:0.3.0`.
 - Give release, advisory, and transport-failure notices the same alert frame as incidents.
-- Use one version, `0.3.0`, for every crate in the three Cargo workspaces. They previously reported `1.0.0-dev` and `0.1.0`.
+- Report `0.4.0` from the product workspace. The Marmot helper workspaces stay at `0.3.0`. Those crates previously reported `1.0.0-dev` and `0.1.0`.
 - Fail CI on any clippy warning.
 - Install the `wasm32-unknown-unknown` target and `llvm-tools` from `rust-toolchain.toml`.
 - Move the rewrite's engineering records to `docs/internal/` and add `docs/delivery-states.md` for the canonical state names.
