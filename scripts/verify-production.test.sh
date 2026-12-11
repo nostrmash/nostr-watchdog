@@ -29,6 +29,13 @@ printf '%s\n' "$out" | grep -q "operational warning: remote was already down"
 printf '%s\n' "$out" | grep -q "operational warning: alby coverage unavailable"
 printf '%s\n' "$out" | grep -q "challenge"
 
+write_base "$root/reason" abc abc
+printf '%s\n' '{"monitors":[{"id":"remote","status":"down","failureKind":"timeout"}],"vendorFeeds":[{"id":"alby","coverage":"unavailable","reason":"feeds_unavailable"},{"id":"btcpay","coverage":"unavailable","reason":"not a token"}]}' >"$root/reason/after.json"
+out=$(sh scripts/verify-production.sh --fixture "$root/reason")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "operational warning: alby coverage unavailable (feeds_unavailable)"
+printf '%s\n' "$out" | grep -q "operational warning: btcpay coverage unavailable$"
+
 write_base "$root/sha" abc def
 if sh scripts/verify-production.sh --fixture "$root/sha" >/tmp/verify-sha.txt 2>&1; then
   echo "a wrong revision passed verification" >&2
