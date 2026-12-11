@@ -128,26 +128,57 @@ async fn activate(
     let seq = seq_row.as_ref().map(|row| as_i64(&row["seq"])).unwrap_or(1);
     let new_generation = generation.checked_add(1).ok_or(StoreError::Invalid)?;
     let id = i64::try_from(planned.id).map_err(|_| StoreError::Invalid)?;
+    // Both publishers read the head before either batch runs, so both plan the
+    // same revision id. The revision row is inserted first: catalog_head
+    // references it. The head write then matches only the generation this
+    // caller read. A lost race leaves the head where it was, and the delete
+    // removes a revision row that the head does not name.
     let revision = store.prepare(
         "INSERT INTO catalog_revisions (id, document, hash, author, created_at)
          SELECT ?1, ?2, ?3, ?4, ?5
-         WHERE (SELECT generation FROM catalog_head WHERE singleton = 1) = ?6
-           AND (SELECT revision_id FROM catalog_head WHERE singleton = 1) = ?1",
+         WHERE NOT EXISTS (SELECT 1 FROM catalog_revisions WHERE id = ?1)",
         &[
             number(id),
             text(&planned.document),
             text(&planned.hash),
             text(&planned.author),
             number(planned.at),
-            number(new_generation),
         ],
+    )?;
+    let head_write = if head.is_none() {
+        store.prepare(
+            "INSERT INTO catalog_head (singleton, revision_id, generation)
+             SELECT 1, ?1, ?2
+             WHERE NOT EXISTS (SELECT 1 FROM catalog_head WHERE singleton = 1)
+               AND EXISTS (SELECT 1 FROM catalog_revisions WHERE id = ?1)",
+            &[number(id), number(new_generation)],
+        )?
+    } else {
+        store.prepare(
+            "UPDATE catalog_head
+             SET revision_id = ?1, generation = ?2
+             WHERE singleton = 1 AND generation = ?3
+               AND EXISTS (SELECT 1 FROM catalog_revisions WHERE id = ?1)",
+            &[number(id), number(new_generation), number(generation)],
+        )?
+    };
+    let forget = store.prepare(
+        "DELETE FROM catalog_revisions
+         WHERE id = ?1
+           AND NOT EXISTS (
+             SELECT 1 FROM catalog_head
+             WHERE singleton = 1 AND revision_id = ?1 AND generation = ?2
+           )",
+        &[number(id), number(new_generation)],
     )?;
     let audit = store.prepare(
         "INSERT INTO catalog_audits
          (seq, operation, credential_id, previous_credential_id, revision_id, at)
          SELECT ?1, ?2, NULL, NULL, ?3, ?4
          WHERE (SELECT generation FROM catalog_head WHERE singleton = 1) = ?5
-           AND (SELECT revision_id FROM catalog_head WHERE singleton = 1) = ?3",
+           AND (SELECT revision_id FROM catalog_head WHERE singleton = 1) = ?3
+           AND EXISTS (SELECT 1 FROM catalog_revisions WHERE id = ?3)
+           AND NOT EXISTS (SELECT 1 FROM catalog_audits WHERE seq = ?1)",
         &[
             number(seq),
             text(&planned.operation),
@@ -156,25 +187,8 @@ async fn activate(
             number(new_generation),
         ],
     )?;
-    let head_write = if head.is_none() {
-        store.prepare(
-            "INSERT INTO catalog_head (singleton, revision_id, generation)
-             SELECT 1, ?1, ?2
-             WHERE NOT EXISTS (SELECT 1 FROM catalog_head WHERE singleton = 1)",
-            &[number(id), number(new_generation)],
-        )?
-    } else {
-        store.prepare(
-            "UPDATE catalog_head
-             SET revision_id = ?1, generation = ?2
-             WHERE singleton = 1 AND generation = ?3",
-            &[number(id), number(new_generation), number(generation)],
-        )?
-    };
-    // The head write is first. The revision and audit inserts match only the
-    // head this batch just wrote, so a lost race stores no row.
     let results = db
-        .batch(vec![head_write, revision, audit])
+        .batch(vec![revision, head_write, forget, audit])
         .await
         .map_err(|error| StoreError::Database(error.to_string()))?;
     let stored = results

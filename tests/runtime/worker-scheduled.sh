@@ -892,4 +892,59 @@ PEER
 test "$(scalar "$web_checks")" = "$checks_before"
 rm "$persist/probe-status"
 
+echo "two publishers race while a probe is in flight"
+test "$(scalar "SELECT COUNT(*) FROM catalog_revisions")" = "0"
+test "$(scalar "SELECT COUNT(*) FROM catalog_head")" = "0"
+web_generation=$(scalar "SELECT generation FROM monitor_state WHERE monitor_id = 'sfs-web'")
+web_history=$(scalar "$web_checks")
+web_incidents=$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web'")
+web_outbox=$(scalar "SELECT COUNT(*) FROM alert_outbox WHERE monitor_id = 'sfs-web'")
+d1 "UPDATE monitor_state SET last_check_at = 0 WHERE monitor_id = 'sfs-web'" >/dev/null
+rm -f "$persist/reminder-race" "$persist/reminder-race.entered"
+touch "$persist/reminder-race"
+curl -fsS --max-time 25 "$base/__scheduled?cron=*+*+*+*+*" >"$persist/catalog-race-tick.json" &
+race_pid=$!
+i=0
+while [ ! -f "$persist/reminder-race.entered" ]; do
+  i=$((i + 1))
+  if [ "$i" -gt 150 ] || ! kill -0 "$race_pid" 2>/dev/null; then
+    echo "the delayed probe did not reach the fixture" >&2
+    exit 1
+  fi
+  sleep 0.02
+done
+document='{"version":1,"projects":[{"id":"orders","name":"Orders","senderSecret":"ORDERS_BOT_NSEC"}],"monitors":[{"id":"orders-api","project":"orders","name":"Orders API","kind":"http","enableVar":"ORDERS_ENABLED","severity":"critical","http":{"urlVar":"ORDERS_URL","path":"/ready"}}]}'
+python3 - "$persist/catalog-body.json" "$document" <<'PY'
+import json, sys
+json.dump({"document": sys.argv[2]}, open(sys.argv[1], "w"))
+PY
+curl -sS --max-time 3 -o "$persist/pub-a.json" -w "%{http_code}" -X POST \
+  -H "$monitor_auth_header" -H "content-type: application/json" \
+  --data @"$persist/catalog-body.json" "$base/v1/catalog" >"$persist/pub-a.code" &
+pub_a=$!
+curl -sS --max-time 3 -o "$persist/pub-b.json" -w "%{http_code}" -X POST \
+  -H "$monitor_auth_header" -H "content-type: application/json" \
+  --data @"$persist/catalog-body.json" "$base/v1/catalog" >"$persist/pub-b.code" &
+pub_b=$!
+wait "$pub_a" || true
+wait "$pub_b" || true
+rm -f "$persist/reminder-race"
+wait "$race_pid"
+rm -f "$persist/reminder-race.entered"
+python3 - "$persist/pub-a.code" "$persist/pub-b.code" "$persist/pub-a.json" "$persist/pub-b.json" <<'PY'
+import pathlib, sys
+codes = sorted(int(pathlib.Path(path).read_text() or "0") for path in sys.argv[1:3])
+bodies = [pathlib.Path(path).read_text() for path in sys.argv[3:]]
+assert codes == [200, 409], (codes, bodies)
+assert any("conflict" in body for body in bodies), bodies
+PY
+test "$(scalar "SELECT COUNT(*) FROM catalog_revisions")" = "1"
+test "$(scalar "SELECT COUNT(*) FROM catalog_audits")" = "1"
+test "$(scalar "SELECT generation FROM catalog_head WHERE singleton = 1")" = "1"
+test "$(scalar "SELECT revision_id FROM catalog_head WHERE singleton = 1")" = "1"
+test "$(scalar "SELECT generation FROM monitor_state WHERE monitor_id = 'sfs-web'")" = "$web_generation"
+test "$(scalar "$web_checks")" = "$web_history"
+test "$(scalar "SELECT COUNT(*) FROM incidents WHERE monitor_id = 'sfs-web'")" = "$web_incidents"
+test "$(scalar "SELECT COUNT(*) FROM alert_outbox WHERE monitor_id = 'sfs-web'")" = "$web_outbox"
+
 echo "workerd suite passed"
