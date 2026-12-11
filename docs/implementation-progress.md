@@ -10,7 +10,7 @@ Production is `dc87516781a79650df001979e8d655c70b0501c1`, uploaded by deploy run
 | 3.3 Schema sequence | applied | `migrations/0016_catalog_revision.sql` | Deploy `48805903255` printed `APPLY 0016_catalog_revision` and marked the file applied before upload. | No further migration is declared. |
 | 3.4 Verification evidence | live | `dc87516781a79650df001979e8d655c70b0501c1` | Deploy `48871968309` rejected two reads with no post-upload scheduler success, then passed. | Vendor coverage warnings are operational, not a failed deploy. A scheduler row is not yet tied to the software revision. |
 | 3.5 Telegram states | Merged, not exercised in production | readiness | readiness unit tests | No production test send. |
-| 5.1 NIP-17 recipients | implemented | `crates/watchdog-engine/src/nip17.rs` | A list of up to eight keys fans out to independent outbox rows. One string stays one row. Marmot still rejects an array. | Not merged. A cycle still claims the existing NIP-17 batch size, so a fanout drains across passes. |
+| 5.1 NIP-17 recipients | implemented | `crates/watchdog-engine/src/nip17.rs` | A list of up to eight keys fans out to independent outbox rows. One string stays one row. Marmot still rejects an array. | Merged as `93aeb18`. A cycle still claims the existing NIP-17 batch size, so a fanout drains across passes. |
 | 3.6 Vendor coverage | Explained. Alby is rate limited and BTCPay is not fresh | `updates.rs` | Deploy `48871968309` warned `sfs-alby-hub` coverage unavailable (`rate_limited`) and `sfs-btcpay` coverage unavailable (`feeds_not_fresh`) | No cached GitHub body restored coverage. A rate limit does not count as a hard vendor failure. Alert settings stay as they are. |
 | 3.7 Dead-man | Merged, production unset | `cycle.rs` | freshness rule is in the cycle | No external account. Do not buy one. |
 | 3.8 Location quorum | Merged | `locations.rs` | workerd job success on `5c1a2a0` | `PROBE_LOCATIONS` stays unset until an operator sets it. |
@@ -24,6 +24,7 @@ Production is `dc87516781a79650df001979e8d655c70b0501c1`, uploaded by deploy run
 | 8.3 Dashboard | partial | existing pages | | No catalog editor. The page lists the current catalog, so a removed id is not offered there. The history and uptime routes still return its retained rows. |
 | 9.1 Nostr relay monitor | not started | | | Read-only relay checks are not implemented. |
 | 9.2 Blossom integrity | not started | | | Digest checks are not implemented. |
+| 9.3 Bitcoin diagnostics | read-only | `crates/watchdog-core/src/classify.rs` | Alby Hub reports Electrum, Esplora, or bitcoind without the endpoint. BTCPay separates Lightning from the on-chain processor. | No payment, invoice, or spending call. A chain source address is not stored. |
 | 10 Hosted beta | not started | | | No separate customer Worker. Invitations stay with the owner. |
 | 11 Commercial hosting | intentionally deferred | | | Billing waits for real beta evidence. |
 | Force-push protection on `main` | owner acceptance pending | GitHub branch protection | HTTP 403 reading branch protection | An administrator must block force-pushes. |
