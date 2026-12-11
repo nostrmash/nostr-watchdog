@@ -105,9 +105,6 @@ pub(crate) async fn history<S: OperationalStore>(
     if let Some(denied) = authorize(get, authorization, true) {
         return denied;
     }
-    if monitor_by_id(monitor_id).is_none() {
-        return json_response(404, json!({"error": "unknown_monitor"}));
-    }
     let (Ok(limit), Ok(before)) = (query_number(query, "limit"), query_number(query, "before"))
     else {
         return invalid_query();
@@ -115,6 +112,17 @@ pub(crate) async fn history<S: OperationalStore>(
     let limit = limit.unwrap_or(DEFAULT_CHECKS);
     if !(1..=MAX_CHECKS).contains(&limit) {
         return invalid_query();
+    }
+    // A removed monitor keeps the checks already stored for its id. A name
+    // that was never stored is still unknown.
+    if monitor_by_id(monitor_id).is_none() {
+        match store.recent_checks(monitor_id, i64::MAX, 1).await {
+            Ok(rows) if rows.is_empty() => {
+                return json_response(404, json!({"error": "unknown_monitor"}));
+            }
+            Ok(_) => {}
+            Err(_) => return unavailable(),
+        }
     }
     // A check committed in this millisecond is still included.
     let before = before.unwrap_or(now.saturating_add(1));
@@ -157,9 +165,6 @@ pub(crate) async fn uptime<S: OperationalStore>(
     if let Some(denied) = authorize(get, authorization, true) {
         return denied;
     }
-    if monitor_by_id(monitor_id).is_none() {
-        return json_response(404, json!({"error": "unknown_monitor"}));
-    }
     let today = day_of(now);
     let longest = DAY_WINDOWS.iter().map(|(_, days)| *days).max().unwrap_or(1);
     let (Ok(last_day), Ok(days)) = (
@@ -170,6 +175,17 @@ pub(crate) async fn uptime<S: OperationalStore>(
     ) else {
         return unavailable();
     };
+    if monitor_by_id(monitor_id).is_none() && last_day.checks == 0 && days.is_empty() {
+        let older = store.daily_totals(monitor_id, i64::MIN).await;
+        let any_check = store.recent_checks(monitor_id, i64::MAX, 1).await;
+        match (older, any_check) {
+            (Ok(rows), Ok(checks)) if rows.is_empty() && checks.is_empty() => {
+                return json_response(404, json!({"error": "unknown_monitor"}));
+            }
+            (Ok(_), Ok(_)) => {}
+            _ => return unavailable(),
+        }
+    }
     let mut windows = serde_json::Map::new();
     windows.insert("24h".to_string(), totals_json(&last_day));
     for (name, length) in DAY_WINDOWS {
