@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add Discord and ntfy webhook presets. Discord receives `{"content": ...}`. ntfy receives the message as plain text with a priority. Neither preset creates a payment or sends a production test by itself.
+
 ## 0.4.0 - 2026-12-12
 
 A catalog publish no longer deletes a revision that lost the race, and a check cycle keeps the catalog snapshot it started with. The published v0.3.0 image is unchanged.
