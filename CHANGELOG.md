@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. One string recipient is unchanged. Marmot still accepts one recipient.
+
 ## 0.4.0 - 2026-12-12
 
 A catalog publish no longer deletes a revision that lost the race, and a check cycle keeps the catalog snapshot it started with. The published v0.3.0 image is unchanged.

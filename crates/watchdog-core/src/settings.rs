@@ -379,14 +379,33 @@ pub fn config_alias(key: &str) -> Option<&'static str> {
 }
 
 /// Drop the transport suffix so two failed transports share one fallback key.
+///
+/// A NIP-17 fanout row ends in `:nostr:` plus the recipient hex. That hex is
+/// removed first, so every recipient of one incident still shares the fallback.
 pub fn logical_notification_key(dedupe_key: &str) -> &str {
-    match dedupe_key.rsplit_once(':') {
+    let key = strip_nip17_recipient(dedupe_key);
+    match key.rsplit_once(':') {
         Some((head, tail))
             if crate::domain::Destination::parse(tail).is_some() && !head.is_empty() =>
         {
             head
         }
-        _ => dedupe_key,
+        _ => key,
+    }
+}
+
+fn strip_nip17_recipient(dedupe_key: &str) -> &str {
+    let Some((head, tail)) = dedupe_key.rsplit_once(':') else {
+        return dedupe_key;
+    };
+    if head.ends_with(":nostr")
+        && tail.len() == 64
+        && tail.chars().all(|ch| ch.is_ascii_hexdigit())
+        && !tail.chars().any(|ch| ch.is_ascii_uppercase())
+    {
+        head
+    } else {
+        dedupe_key
     }
 }
 
@@ -934,6 +953,21 @@ mod tests {
             "incident:inc_1:open"
         );
         assert_eq!(logical_notification_key("test:plain"), "test:plain");
+        let recipient = "ab".repeat(32);
+        assert_eq!(
+            logical_notification_key(&format!("incident:inc_1:open:nostr:{recipient}")),
+            "incident:inc_1:open"
+        );
+        assert_eq!(
+            logical_notification_key(&format!(
+                "incident:inc_1:open:nostr:{}",
+                recipient.to_ascii_uppercase()
+            )),
+            format!(
+                "incident:inc_1:open:nostr:{}",
+                recipient.to_ascii_uppercase()
+            )
+        );
         assert_eq!(
             config_alias("STATUS_READER_TOKEN"),
             Some("STATUS_READ_TOKEN")
