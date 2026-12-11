@@ -32,7 +32,7 @@ mod status;
 mod transport;
 mod vendor;
 
-pub use catalog::published_catalog;
+pub use catalog::{publish_self_hosted, published_catalog, rollback_self_hosted};
 pub use probe::probe_completion_fence;
 pub use schema::schema_ready;
 

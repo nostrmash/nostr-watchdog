@@ -9,9 +9,11 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use watchdog_core::catalog::{CatalogTrust, Runtime};
+use watchdog_core::catalog::Runtime;
 use watchdog_core::catalog_book::AuditRow;
-use watchdog_core::catalog_book::{CatalogBook, CatalogSnapshot, CredentialRecord, StoredRevision};
+use watchdog_core::catalog_book::{
+    CatalogBook, CatalogSnapshot, CredentialRecord, DocumentChange, StoredRevision,
+};
 
 use super::SqliteStore;
 use crate::model::StoreError;
@@ -352,38 +354,20 @@ impl SqliteStore {
                 });
             }
         }
-        let mut book = CatalogBook::restore(CatalogSnapshot {
+        let change = match change {
+            SelfHostedChange::Publish { document } => DocumentChange::Publish { document },
+            SelfHostedChange::Rollback { revision_id } => DocumentChange::Rollback { revision_id },
+        };
+        let row = CatalogBook::plan_self_hosted(
             revisions,
             active,
-            credentials: Vec::new(),
-            audits: Vec::new(),
-        })
+            change,
+            expected_active,
+            at,
+            Runtime::Native,
+        )
         .map_err(StoreError::Database)?;
-        let id = match change {
-            SelfHostedChange::Publish { document } => book.publish(
-                document,
-                expected_active,
-                "operator",
-                at,
-                Runtime::Native,
-                CatalogTrust::SelfHosted,
-            ),
-            SelfHostedChange::Rollback { revision_id } => book.rollback(
-                revision_id,
-                expected_active,
-                "operator",
-                at,
-                Runtime::Native,
-                CatalogTrust::SelfHosted,
-            ),
-        }
-        .map_err(StoreError::Database)?;
-        let snapshot = book.snapshot();
-        let row = snapshot
-            .revisions
-            .iter()
-            .find(|row| row.id == id)
-            .ok_or(StoreError::Invalid)?;
+        let id = row.id;
         tx.execute(
             "INSERT INTO catalog_revisions (id, document, hash, author, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -395,7 +379,6 @@ impl SqliteStore {
                 row.at
             ],
         )?;
-        let audit = snapshot.audits.last().ok_or(StoreError::Invalid)?;
         let seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM catalog_audits",
             [],
@@ -405,7 +388,7 @@ impl SqliteStore {
             "INSERT INTO catalog_audits
              (seq, operation, credential_id, previous_credential_id, revision_id, at)
              VALUES (?1, ?2, NULL, NULL, ?3, ?4)",
-            params![seq, audit.operation, i64_from_u64(id)?, audit.at],
+            params![seq, row.operation, i64_from_u64(id)?, row.at],
         )?;
         let next = generation.checked_add(1).ok_or(StoreError::Invalid)?;
         let updated = tx.execute(
