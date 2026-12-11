@@ -584,32 +584,77 @@ where
     let Some(project) = project_by_id(project_id) else {
         return json_response(400, json!({"error": "bad_request"}));
     };
-    let id = format!("alt_{}", Uuid::new_v4());
-    let alert = AlertDraft {
-        id: id.clone(),
-        alert_class: AlertClass::Test,
-        incident_id: None,
-        monitor_id: format!("test-{project_id}"),
-        project_id: project_id.to_string(),
-        dedupe_key: format!("test:{project_id}:{}", Uuid::new_v4()),
-        destination,
-        severity: Severity::Info,
-        text: format_test_message(&project.display_name, now, &id),
+    let recipients = if destination == Destination::Nostr {
+        match crate::nip17::authorized_recipients(get, project_id) {
+            Ok(recipients) => recipients,
+            Err(error) => {
+                return json_response(409, json!({"error": error}));
+            }
+        }
+    } else {
+        Vec::new()
     };
-    let allowed = store
-        .insert_alert_if_allowed(
-            &alert,
-            now,
-            &format!("test:{project_id}:"),
-            now - 3_600_000,
-            3,
-        )
-        .await;
-    match allowed {
-        Ok(false) => return json_response(429, json!({"error": "rate_limited"})),
+    let fanout = if destination == Destination::Nostr {
+        recipients.len()
+    } else {
+        1
+    };
+    let prefix = format!("test:{project_id}:");
+    let since = now - 3_600_000;
+    let recent = match store.count_recent(&prefix, since).await {
+        Ok(count) => count,
         Err(_) => return json_response(500, json!({"error": "internal_error"})),
-        Ok(true) => {}
+    };
+    let budget: i64 = if fanout == 1 {
+        3
+    } else {
+        3 * i64::try_from(fanout).unwrap_or(3)
+    };
+    if recent.saturating_add(i64::try_from(fanout).unwrap_or(i64::MAX)) > budget {
+        return json_response(429, json!({"error": "rate_limited"}));
     }
+    let batch = Uuid::new_v4();
+    let mut alerts = Vec::with_capacity(fanout);
+    if destination == Destination::Nostr && recipients.len() > 1 {
+        for recipient in &recipients {
+            let id = format!("alt_{}", Uuid::new_v4());
+            alerts.push(AlertDraft {
+                id: id.clone(),
+                alert_class: AlertClass::Test,
+                incident_id: None,
+                monitor_id: format!("test-{project_id}"),
+                project_id: project_id.to_string(),
+                dedupe_key: format!("test:{project_id}:{batch}:nostr:{recipient}"),
+                destination,
+                severity: Severity::Info,
+                text: format_test_message(&project.display_name, now, &id),
+            });
+        }
+    } else {
+        let id = format!("alt_{}", Uuid::new_v4());
+        alerts.push(AlertDraft {
+            id: id.clone(),
+            alert_class: AlertClass::Test,
+            incident_id: None,
+            monitor_id: format!("test-{project_id}"),
+            project_id: project_id.to_string(),
+            dedupe_key: format!("test:{project_id}:{batch}"),
+            destination,
+            severity: Severity::Info,
+            text: format_test_message(&project.display_name, now, &id),
+        });
+    }
+    for alert in &alerts {
+        match store
+            .insert_alert_if_allowed(alert, now, &prefix, since, budget)
+            .await
+        {
+            Ok(false) => return json_response(429, json!({"error": "rate_limited"})),
+            Err(_) => return json_response(500, json!({"error": "internal_error"})),
+            Ok(true) => {}
+        }
+    }
+    let alert = alerts[0].clone();
     // Scheduled mode qualifies the ordinary outbox dispatcher without an
     // inline send hiding scheduler or claim failures.
     let scheduled = alert.destination == Destination::Marmot
@@ -646,6 +691,7 @@ where
             "queueStatus": delivery,
             "delivery": delivery,
             "deliveryState": delivery,
+            "recipientCount": if destination == Destination::Nostr { fanout } else { 1 },
             "note": if state.is_none() {
                 "The test alert was accepted. Its current outbox state could not be verified."
             } else if scheduled {
@@ -761,7 +807,7 @@ async fn ready<S: OperationalStore>(
             "disabled"
         } else if !marmot_supported {
             "unavailable"
-        } else if !marmot_projects.all(|project| valid_project_identity(project, get)) {
+        } else if !marmot_projects.all(|project| marmot_identity_ready(project, get)) {
             "unconfigured"
         } else {
             "unknown"
@@ -1164,13 +1210,24 @@ async fn incident<S: OperationalStore>(
     }
 }
 
-fn valid_project_identity(
+fn sender_ready(project: &watchdog_core::ProjectDefinition, get: &impl Fn(&str) -> String) -> bool {
+    watchdog_notify::public_key_hex(&get(&project.sender_secret)).is_ok()
+}
+
+fn nip17_identity_ready(
     project: &watchdog_core::ProjectDefinition,
     get: &impl Fn(&str) -> String,
 ) -> bool {
-    project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), &project.id)
-        .is_some_and(|recipient| watchdog_notify::recipient_pubkey(&recipient).is_ok())
-        && watchdog_notify::public_key_hex(&get(&project.sender_secret)).is_ok()
+    sender_ready(project, get) && crate::nip17::authorized_recipients(get, &project.id).is_ok()
+}
+
+fn marmot_identity_ready(
+    project: &watchdog_core::ProjectDefinition,
+    get: &impl Fn(&str) -> String,
+) -> bool {
+    sender_ready(project, get)
+        && project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), &project.id)
+            .is_some_and(|recipient| watchdog_notify::recipient_pubkey(&recipient).is_ok())
 }
 
 fn destination_flags(
@@ -1196,9 +1253,12 @@ fn destination_flags(
         {
             continue;
         }
-        let identity_ready = valid_project_identity(project, get);
-        let nip17 = !settings.emergency_disable_nip17 && bootstrap_ready && identity_ready;
-        let marmot = !settings.emergency_disable_marmot && marmot_supported && identity_ready;
+        let nip17 = !settings.emergency_disable_nip17
+            && bootstrap_ready
+            && nip17_identity_ready(project, get);
+        let marmot = !settings.emergency_disable_marmot
+            && marmot_supported
+            && marmot_identity_ready(project, get);
         let telegram = telegram_enabled
             && watchdog_core::catalog::telegram_chat(&chat_ids, &project.id).is_some();
         let routes = [Severity::Info, Severity::Warning, Severity::Critical]
@@ -1302,19 +1362,17 @@ async fn relays<S: OperationalStore>(
     if !known_project(project) {
         return json_response(400, json!({"error": "bad_request"}));
     }
-    let Some(raw) = project_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project)
-    else {
-        return json_response(
-            409,
-            json!({"error": "recipient_missing", "inboxRelays": [], "cached": false}),
-        );
+    let recipients = match crate::nip17::authorized_recipients(get, project) {
+        Ok(recipients) => recipients,
+        Err(error) => {
+            return json_response(
+                409,
+                json!({"error": error, "inboxRelays": [], "cached": false, "recipientCount": 0}),
+            );
+        }
     };
-    let Ok(author) = watchdog_notify::recipient_pubkey(&raw) else {
-        return json_response(
-            409,
-            json!({"error": "recipient_invalid", "inboxRelays": [], "cached": false}),
-        );
-    };
+    let author = recipients[0].clone();
+    let recipient_count = recipients.len();
     let cached = store.relay_cache(&author, now).await.ok().flatten();
     let remembered = store.remembered_inbox(&author).await.unwrap_or_default();
     match watchdog_notify::interpret_cache(cached) {
@@ -1327,6 +1385,7 @@ async fn relays<S: OperationalStore>(
                 "fresh": true,
                 "negative": false,
                 "rememberedRelays": remembered,
+                "recipientCount": recipient_count,
                 "error": null,
             }),
         ),
@@ -1339,6 +1398,7 @@ async fn relays<S: OperationalStore>(
                 "fresh": true,
                 "negative": true,
                 "rememberedRelays": remembered,
+                "recipientCount": recipient_count,
                 "error": "recipient_inbox_missing",
             }),
         ),
@@ -1351,6 +1411,7 @@ async fn relays<S: OperationalStore>(
                 "fresh": false,
                 "negative": false,
                 "rememberedRelays": remembered,
+                "recipientCount": recipient_count,
                 "error": "discovery_required",
             }),
         ),

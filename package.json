@@ -1,6 +1,6 @@
 {
   "name": "nostr-watchdog",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Local development and deployment tools for Watchdog.",
   "license": "Unlicense",

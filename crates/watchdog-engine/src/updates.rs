@@ -1091,6 +1091,22 @@ fn routed_drafts(
 ) -> Vec<AlertDraft> {
     let route = route_for(settings, get, &monitor.project_id, severity);
     let mut drafts = Vec::new();
+    if route.nip17 {
+        crate::nip17::append_nostr_alerts(get, &monitor.project_id, |tail| {
+            let id = format!("alt_{}", Uuid::new_v4());
+            drafts.push(AlertDraft {
+                id: id.clone(),
+                alert_class: class,
+                incident_id: None,
+                monitor_id: monitor.id.to_string(),
+                project_id: monitor.project_id.to_string(),
+                dedupe_key: format!("{logical_key}:{tail}"),
+                destination: Destination::Nostr,
+                severity,
+                text: text_for(Destination::Nostr, &id),
+            });
+        });
+    }
     let mut push = |destination: Destination| {
         let id = format!("alt_{}", Uuid::new_v4());
         drafts.push(AlertDraft {
@@ -1105,9 +1121,6 @@ fn routed_drafts(
             text: text_for(destination, &id),
         });
     };
-    if route.nip17 {
-        push(Destination::Nostr);
-    }
     if route.marmot {
         push(Destination::Marmot);
     }
@@ -1151,6 +1164,33 @@ fn security_alerts(
     let label = security_label(status, reminder);
     let route = route_for(settings, get, &monitor.project_id, severity);
     let mut drafts = Vec::new();
+    if route.nip17 {
+        crate::nip17::append_nostr_alerts(get, &monitor.project_id, |tail| {
+            let id = format!("alt_{}", Uuid::new_v4());
+            let text = format_security_message(&SecurityMessage {
+                project_name: &project,
+                display_name: &monitor.display_name,
+                status,
+                installed,
+                summary,
+                url,
+                occurred_at: now,
+                reminder,
+                alert_id: &id,
+            });
+            drafts.push(AlertDraft {
+                id,
+                alert_class: class,
+                incident_id: None,
+                monitor_id: monitor.id.to_string(),
+                project_id: monitor.project_id.to_string(),
+                dedupe_key: format!("security:{}:{fingerprint}:{suffix}{tail}", monitor.id),
+                destination: Destination::Nostr,
+                severity,
+                text,
+            });
+        });
+    }
     let mut push = |destination: Destination| {
         let id = format!("alt_{}", Uuid::new_v4());
         let text = if destination == Destination::Telegram {
@@ -1184,9 +1224,6 @@ fn security_alerts(
             text,
         });
     };
-    if route.nip17 {
-        push(Destination::Nostr);
-    }
     if route.marmot {
         push(Destination::Marmot);
     }

@@ -127,7 +127,7 @@ A self-hosted catalog names environment variables, such as `ORDERS_BOT_NSEC`. A 
 
 A project is an id, a display name, a contact name, and the name of the secret that holds its sender `nsec`. Define it in your service catalog. Alerts from different projects use different keys, so a messenger shows them as different chats.
 
-An empty `PROJECT_RECIPIENTS` map uses `ADMIN_NPUB`. With a nonempty map, configure each project’s recipient explicitly. Values are `npub` or 64-character hex. Invalid JSON in `PROJECT_RECIPIENTS` disables delivery for every project, even when `ADMIN_NPUB` is set.
+An empty `PROJECT_RECIPIENTS` map uses `ADMIN_NPUB`. With a nonempty map, configure each project’s recipient explicitly. A value is one `npub` or 64-character hex, or a JSON array of up to eight of those. NIP-17 sends one gift wrap to each distinct key, with its own outbox row, retry, and inbox lookup. A single string keeps the previous one-recipient behavior. Marmot still accepts one recipient: an array is `multiple_recipient_accounts_unsupported` for that transport and does not start a group. Invalid JSON in `PROJECT_RECIPIENTS` disables delivery for every project, even when `ADMIN_NPUB` is set.
 
 On Cloudflare, `MARMOT_BOOTSTRAP_RELAYS` supplies Marmot discovery relays. The native process passes `BOOTSTRAP_RELAYS` to the helper it starts. For optional NIP-17 delivery, both runtimes use `BOOTSTRAP_RELAYS` (comma-separated `wss://` URLs) to discover the recipient's kind `10050` inbox list. After an inbox list has been stored, the next lookup also reads that list's relays and keeps the newest valid event. Gift wraps go only to the `relay` tags in the chosen event. This Worker does not fall back to kind `10002` relays.
 

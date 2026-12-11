@@ -475,6 +475,72 @@ pub fn enabled_monitors(get: impl Fn(&str) -> String) -> Vec<MonitorDefinition> 
         .collect()
 }
 
+/// How many NIP-17 recipients one project may name. Marmot stays one account.
+pub const NIP17_RECIPIENT_LIMIT: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecipientListError {
+    Missing,
+    Invalid,
+    Limit,
+}
+
+/// Raw recipient strings for one project, in listed order.
+///
+/// A string value is one recipient. An array is a NIP-17 list. Callers
+/// normalize `npub` and hex and drop duplicates. An empty map still uses
+/// `admin`. Invalid JSON does not fall through to `admin`.
+pub fn project_recipient_values(
+    raw_map: &str,
+    admin: &str,
+    project_id: &str,
+) -> Result<Vec<String>, RecipientListError> {
+    let raw = raw_map.trim();
+    if raw.is_empty() || raw == "{}" {
+        let admin = admin.trim();
+        return if admin.is_empty() {
+            Err(RecipientListError::Missing)
+        } else {
+            Ok(vec![admin.to_string()])
+        };
+    }
+    let parsed: Value = serde_json::from_str(raw).map_err(|_| RecipientListError::Invalid)?;
+    let Some(value) = parsed.get(project_id) else {
+        return Err(RecipientListError::Missing);
+    };
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                Err(RecipientListError::Missing)
+            } else {
+                Ok(vec![text.to_string()])
+            }
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(RecipientListError::Missing);
+            }
+            if items.len() > NIP17_RECIPIENT_LIMIT {
+                return Err(RecipientListError::Limit);
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(RecipientListError::Invalid);
+                };
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err(RecipientListError::Invalid);
+                }
+                values.push(text.to_string());
+            }
+            Ok(values)
+        }
+        _ => Err(RecipientListError::Invalid),
+    }
+}
+
 pub fn project_recipient(raw_map: &str, admin: &str, project_id: &str) -> Option<String> {
     let raw = raw_map.trim();
     if !raw.is_empty() && raw != "{}" {

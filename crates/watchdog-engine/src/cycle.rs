@@ -567,13 +567,15 @@ fn incident_alerts(
         drafts.push(secondary());
     }
     if route.nip17 {
-        drafts.push(draft(
-            monitor,
-            notice,
-            Destination::Nostr,
-            &format!("{suffix}:nostr"),
-            &text,
-        ));
+        crate::nip17::append_nostr_alerts(get, &monitor.project_id, |tail| {
+            drafts.push(draft(
+                monitor,
+                notice,
+                Destination::Nostr,
+                &format!("{suffix}:{tail}"),
+                &text,
+            ));
+        });
     }
     if route.marmot {
         drafts.push(draft(

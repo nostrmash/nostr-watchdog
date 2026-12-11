@@ -2509,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "futures-util",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "chrono",
@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-notify"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nostr",
  "serde_json",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chacha20poly1305",
  "rusqlite",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "watchdog-worker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",

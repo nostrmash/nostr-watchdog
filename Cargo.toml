@@ -13,7 +13,7 @@ exclude = ["probes/mdk-engine", "crates/watchdog-marmot"]
 # does not download OpenMLS. See probes/mdk-engine.
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Unlicense"
 publish = false
