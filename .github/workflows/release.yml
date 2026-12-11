@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.qualify.outputs.sha }}
     steps:
       - name: Validate release tag
         id: tag
@@ -31,20 +32,33 @@ jobs:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
           fetch-depth: 0
       - name: Refuse a tag that is not a CI-qualified commit on main
+        id: qualify
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          TRUSTED_REPOSITORY: ${{ github.repository }}
         run: |
           set -eu
           git fetch origin main
-          git merge-base --is-ancestor HEAD origin/main
-          sha=$(git rev-parse HEAD)
-          runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${sha}&per_page=100")
-          jobs=$(printf '%s' "$runs" | python3 scripts/select-qualified-runs.py)
-          decision=$(
-            REQUIRED_CHECKS="$(cat .github/required-checks.txt)" JOBS="$jobs" sh scripts/qualify-jobs.sh
-          )
-          test "$decision" = "accept"
+          sha=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
+          git merge-base --is-ancestor "$sha" origin/main
+          test "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "$sha"
+          ci=$RUNNER_TEMP/ci-runs.json
+          scan=$RUNNER_TEMP/scan-runs.json
+          jobs=$RUNNER_TEMP/qual-jobs
+          mkdir -p "$jobs"
+          gh run list --commit "$sha" --workflow CI --branch main --event push --limit 20 \
+            --json databaseId,headSha,event,conclusion,status,name >"$ci"
+          gh run list --commit "$sha" --workflow "Secret scan" --branch main --event push --limit 20 \
+            --json databaseId,headSha,event,conclusion,status,name >"$scan"
+          ids=$({ cat "$ci"; echo; cat "$scan"; } | python3 scripts/select-qualified-runs.py "$sha")
+          for id in $ids; do
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs" >"$jobs/$id.json"
+          done
+          decision=$(python3 scripts/qualify-commit.py "$sha" .github/required-checks.txt \
+            --ci "$ci" --scan "$scan" --jobs-dir "$jobs")
+          test "$decision" = "accept $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "qualified $RELEASE_TAG at $sha"
 
   image:
@@ -67,7 +81,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ needs.qualify.outputs.tag }}
+          ref: ${{ needs.qualify.outputs.sha }}
+      - name: Refuse a checkout that is not the qualified commit
+        run: test "$(git rev-parse HEAD)" = "${{ needs.qualify.outputs.sha }}"
       - name: Build and smoke-test this architecture
         env:
           ARCH: ${{ matrix.arch }}
@@ -137,6 +153,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.qualify.outputs.tag }}
+          RELEASE_SHA: ${{ needs.qualify.outputs.sha }}
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
@@ -154,6 +171,7 @@ jobs:
           {
             echo "Watchdog ${RELEASE_TAG}"
             echo
+            echo "Commit: ${RELEASE_SHA}"
             echo "Image: ${repo}:${version}"
             echo "Architectures: linux/amd64 and linux/arm64, one manifest."
             echo "v0.3.0 keeps its historical nostr-watchdog artifact names and is not republished."
