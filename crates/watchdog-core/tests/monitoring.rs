@@ -1,5 +1,8 @@
 use serde_json::json;
-use watchdog_core::catalog::{monitor_by_id, project_recipient, telegram_chat};
+use watchdog_core::catalog::{
+    monitor_by_id, project_recipient, project_recipient_values, telegram_chat, RecipientListError,
+    NIP17_RECIPIENT_LIMIT,
+};
 use watchdog_core::heartbeat::{evaluate_heartbeat, HeartbeatRow};
 use watchdog_core::json_pointer::read_pointer;
 use watchdog_core::redact::{safe_version, sanitize_text};
@@ -26,6 +29,33 @@ fn configured_destinations_and_runbooks_fail_closed() {
     );
     assert_eq!(project_recipient(map, "fallback", "smartflowsocial"), None);
     assert_eq!(project_recipient("{", "fallback", "nostrmash"), None);
+    assert_eq!(
+        project_recipient_values("{}", "fallback", "nostrmash").unwrap(),
+        vec!["fallback".to_string()]
+    );
+    assert_eq!(
+        project_recipient_values(r#"{"nostrmash":["one","two"]}"#, "fallback", "nostrmash")
+            .unwrap(),
+        vec!["one".to_string(), "two".to_string()]
+    );
+    assert_eq!(
+        project_recipient_values(
+            &format!(
+                r#"{{"nostrmash":[{}]}}"#,
+                (0..=NIP17_RECIPIENT_LIMIT)
+                    .map(|index| format!("\"r{index}\""))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            "fallback",
+            "nostrmash"
+        ),
+        Err(RecipientListError::Limit)
+    );
+    assert_eq!(
+        project_recipient(r#"{"nostrmash":["one"]}"#, "fallback", "nostrmash"),
+        None
+    );
     assert_eq!(
         telegram_chat(r#"{"nostrmash":"123"}"#, "nostrmash").as_deref(),
         Some("123")
