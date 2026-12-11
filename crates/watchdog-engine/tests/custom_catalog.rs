@@ -1,5 +1,3 @@
-use std::sync::{Mutex, MutexGuard};
-
 use serde_json::{json, Value};
 use watchdog_core::catalog::Runtime;
 use watchdog_core::domain::{AlertClass, Destination};
@@ -40,14 +38,8 @@ impl Notifier for Fixture {
     }
 }
 
-fn catalog_lock() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|error| error.into_inner())
-}
-
 #[tokio::test]
 async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
-    let _lock = catalog_lock();
     // Invalid catalogs fail closed and never replace the active catalog.
     for bad in [
         "",
@@ -184,6 +176,8 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
     catalog::reload(None, Runtime::Native).unwrap();
     assert!(catalog::active_source().is_none());
     assert!(catalog::project_by_id("smartflowsocial").is_some());
+    // The catalog is process-global, so this stays in the same test task.
+    a_probe_is_discarded_when_the_catalog_target_changes().await;
 }
 
 struct ReplaceOnProbe;
@@ -218,9 +212,7 @@ impl Notifier for ReplaceOnProbe {
     }
 }
 
-#[tokio::test]
 async fn a_probe_is_discarded_when_the_catalog_target_changes() {
-    let _lock = catalog_lock();
     catalog::reload(Some(EXAMPLE), Runtime::Native).unwrap();
     let store = SqliteStore::memory().unwrap();
     let get = |key: &str| {
