@@ -15,7 +15,7 @@ mod ui;
 mod updates;
 mod webhook;
 
-pub use cycle::{run_check_cycle, run_check_cycle_with, Engine};
+pub use cycle::{run_check_cycle, run_check_cycle_fenced, run_check_cycle_with, Engine};
 pub use delivery::{
     dispatch_due, dispatch_transport, settle_due, DeliveryOutcome, Dispatch, DispatchKind, Notifier,
 };

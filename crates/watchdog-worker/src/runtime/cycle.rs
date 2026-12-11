@@ -4,7 +4,8 @@ use serde_json::Value;
 use watchdog_core::clock::SystemClock;
 use watchdog_core::domain::Destination;
 use watchdog_core::settings::{marmot_enabled_for, Settings};
-use watchdog_engine::{dispatch_transport, run_check_cycle_with, Dispatch, DispatchKind, Engine};
+use watchdog_engine::{dispatch_transport, run_check_cycle_fenced, Dispatch, DispatchKind, Engine};
+use watchdog_store::CatalogFence;
 use worker::console_log;
 
 use crate::d1_store::D1Store;
@@ -53,6 +54,7 @@ pub(super) async fn run_operational_cycle(
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     started: i64,
+    catalog: CatalogFence,
 ) {
     let http = WorkerHttp;
     // A check with its own readiness timeout or a liveness fallback gets room
@@ -70,7 +72,7 @@ pub(super) async fn run_operational_cycle(
         clock: &SystemClock,
     };
     if let Err(error) =
-        run_check_cycle_with(&engine, &http, locations, started, health_deadline).await
+        run_check_cycle_fenced(&engine, &http, locations, started, health_deadline, catalog).await
     {
         console_log!("monitoring cycle failed: {error}");
     }
