@@ -72,11 +72,15 @@ pub(crate) fn append_nostr_alerts(
     project_id: &str,
     mut push: impl FnMut(&str),
 ) {
-    let Ok(recipients) = authorized_recipients(get, project_id) else {
-        return;
-    };
-    for suffix in nostr_dedupe_suffixes(&recipients) {
-        push(&suffix);
+    match authorized_recipients(get, project_id) {
+        Ok(recipients) => {
+            for suffix in nostr_dedupe_suffixes(&recipients) {
+                push(&suffix);
+            }
+        }
+        // A missing or rejected list still queues one row. Delivery records
+        // the configuration error instead of dropping the alert.
+        Err(_) => push("nostr"),
     }
 }
 
@@ -670,6 +674,11 @@ mod tests {
             recipient_for_row("incident:inc_1:open:nostr", &recipients),
             Err("recipient_unattributed")
         );
+        let mut suffixes = Vec::new();
+        append_nostr_alerts(&|_| String::new(), "smartflowsocial", |tail| {
+            suffixes.push(tail.to_string());
+        });
+        assert_eq!(suffixes, ["nostr"]);
     }
 
     #[tokio::test]
