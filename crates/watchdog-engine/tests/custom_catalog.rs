@@ -176,4 +176,69 @@ async fn external_catalog_drives_readiness_heartbeat_and_project_pages() {
     catalog::reload(None, Runtime::Native).unwrap();
     assert!(catalog::active_source().is_none());
     assert!(catalog::project_by_id("smartflowsocial").is_some());
+    // The catalog is process-global, so this stays in the same test task.
+    a_probe_is_discarded_when_the_catalog_target_changes().await;
+}
+
+struct ReplaceOnProbe;
+
+impl HttpClient for ReplaceOnProbe {
+    async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+        assert_eq!(request.url, "https://orders.example/ready");
+        let current = catalog::active_source().expect("example catalog");
+        catalog::reload(
+            Some(&current.replace("\"path\": \"/ready\"", "\"path\": \"/live\"")),
+            Runtime::Native,
+        )
+        .unwrap();
+        Ok(ProbeResponse {
+            status: 500,
+            headers: Default::default(),
+            body: Vec::new(),
+            too_large: false,
+        })
+    }
+}
+
+impl Notifier for ReplaceOnProbe {
+    async fn deliver_nostr(&self, _: &OutboxRow, _: &str) -> DeliveryOutcome {
+        unreachable!()
+    }
+    async fn deliver_marmot(&self, _: &OutboxRow, _: &str) -> DeliveryOutcome {
+        unreachable!()
+    }
+    async fn deliver_telegram(&self, _: &OutboxRow) -> DeliveryOutcome {
+        unreachable!()
+    }
+}
+
+async fn a_probe_is_discarded_when_the_catalog_target_changes() {
+    catalog::reload(Some(EXAMPLE), Runtime::Native).unwrap();
+    let store = SqliteStore::memory().unwrap();
+    let get = |key: &str| {
+        match key {
+            "ENABLE_ORDERS_API" => "true",
+            "ORDERS_READY_URL" => "https://orders.example/ready",
+            _ => "",
+        }
+        .to_owned()
+    };
+    let settings = load_settings(get);
+    let now = 1_780_000_000_000;
+    run_check_cycle(
+        &Engine {
+            store: &store,
+            settings: &settings,
+            get: &get,
+            notifier: &ReplaceOnProbe,
+            clock: &watchdog_core::clock::ManualClock::new(now),
+        },
+        &ReplaceOnProbe,
+        now,
+        now + 30_000,
+    )
+    .await
+    .unwrap();
+    assert!(store.last_checks().unwrap().is_empty());
+    catalog::reload(None, Runtime::Native).unwrap();
 }
