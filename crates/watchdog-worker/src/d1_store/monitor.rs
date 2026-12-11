@@ -75,6 +75,7 @@ impl D1Store<'_> {
             notices,
             alerts,
             record_history,
+            catalog,
         } = *commit;
         let next_generation = previous_generation + 1;
         let commit_token = uuid::Uuid::new_v4().to_string();
@@ -107,6 +108,8 @@ impl D1Store<'_> {
                 optional_text(memory.last_unknown_reason.as_deref()),
                 text(&commit_token),
                 number(previous_generation),
+                number(catalog.generation),
+                number(catalog.revision_id),
             ],
         )?;
         let mut statements = vec![state];
@@ -134,6 +137,7 @@ impl D1Store<'_> {
                     optional_text(check.error_class.as_deref()),
                     number(next_generation),
                     text(&commit_token),
+                    number(catalog.revision_id),
                 ],
             )?);
         }
@@ -152,6 +156,7 @@ impl D1Store<'_> {
                         number(now),
                         number(next_generation),
                         text(&commit_token),
+                        number(catalog.revision_id),
                     ],
                 )?,
                 NoticeEvent::Escalate => self.prepare(

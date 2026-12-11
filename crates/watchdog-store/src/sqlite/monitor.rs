@@ -107,6 +107,7 @@ impl SqliteStore {
             notices,
             alerts,
             record_history,
+            catalog,
         } = *commit;
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
@@ -141,6 +142,8 @@ impl SqliteStore {
                 memory.last_unknown_reason,
                 commit_token,
                 previous_generation,
+                catalog.generation,
+                catalog.revision_id,
             ],
         )?;
         if changed == 0 {
@@ -171,6 +174,7 @@ impl SqliteStore {
                     check.error_class,
                     next_generation,
                     commit_token,
+                    catalog.revision_id,
                 ],
             )?;
         }
@@ -190,6 +194,7 @@ impl SqliteStore {
                             now,
                             next_generation,
                             commit_token,
+                            catalog.revision_id,
                         ],
                     )?;
                 }

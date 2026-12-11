@@ -4,8 +4,12 @@
 statements! {
     /// Opens an incident when the monitor row still carries this cycle's commit token and no
     /// incident of the same kind is open. An incident that opens critical is critical from then.
-    OPEN = "INSERT INTO incidents (id, monitor_id, project_id, status, kind, severity, opened_at, open_reason, reminder_count, updated_at, critical_at)
-SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, 0, ?8, CASE WHEN ?5 = 'critical' THEN ?6 END FROM monitor_state
+    OPEN = "INSERT INTO incidents (
+    id, monitor_id, project_id, status, kind, severity, opened_at, open_reason,
+    reminder_count, updated_at, critical_at, catalog_revision
+)
+SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?6, ?7, 0, ?8, CASE WHEN ?5 = 'critical' THEN ?6 END, NULLIF(?11, 0)
+FROM monitor_state
 WHERE monitor_id = ?2 AND generation = ?9 AND commit_token = ?10 AND NOT EXISTS (
    SELECT 1 FROM incidents WHERE monitor_id = ?2 AND status = 'open' AND kind = ?4
 )";
