@@ -24,6 +24,7 @@ Production is `974d7f7d870c33dbe9df5cdcbc0eda4d2f092f0d`, uploaded by deploy run
 | 8.3 Dashboard | partial | existing pages | | No catalog editor. The page lists the current catalog, so a removed id is not offered there. The history and uptime routes still return its retained rows. |
 | 9.1 Nostr relay monitor | not started | | | Read-only relay checks are not implemented. |
 | 9.2 Blossom integrity | not started | | | Digest checks are not implemented. |
+| 9.3 Bitcoin diagnostics | read-only | `crates/watchdog-core/src/classify.rs` | Alby Hub reports Electrum, Esplora, or bitcoind without the endpoint. BTCPay separates Lightning from the on-chain processor. | No payment, invoice, or spending call. A chain source address is not stored. |
 | 10 Hosted beta | not started | | | No separate customer Worker. Invitations stay with the owner. |
 | 11 Commercial hosting | intentionally deferred | | | Billing waits for real beta evidence. |
 | Force-push protection on `main` | owner acceptance pending | GitHub branch protection | HTTP 403 reading branch protection | An administrator must block force-pushes. |
