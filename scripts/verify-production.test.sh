@@ -94,21 +94,17 @@ if sh scripts/verify-production.sh --fixture "$root/unknown" >/tmp/verify-unknow
   exit 1
 fi
 
-# The runner saw a challenge on the public names and on workers.dev. That is
-# not the Worker reporting itself down. A checks success after upload still
-# has to be present, and it is, so the deploy can pass.
+# A challenge on every hostname is not a successful HTTP verification, even
+# when D1 and the checks row are readable.
 write_base "$root/challenge" abc abc
 printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/challenge/healthz.json"
 printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/challenge/readyz.json"
 printf '%s\n' 'challenge' >"$root/challenge/workers_dev.txt"
-out=$(sh scripts/verify-production.sh --fixture "$root/challenge")
-printf '%s\n' "$out" | grep -q "correctness: pass"
-printf '%s\n' "$out" | grep -q "public health returned a challenge"
-printf '%s\n' "$out" | grep -q "workers.dev returned a challenge"
-if printf '%s\n' "$out" | grep -q "not live"; then
-  echo "a challenge was called not live" >&2
+if sh scripts/verify-production.sh --fixture "$root/challenge" >/tmp/verify-challenge.txt 2>&1; then
+  echo "an unread health document passed verification" >&2
   exit 1
 fi
+grep -q "health evidence is unavailable" /tmp/verify-challenge.txt
 
 # The same unread pages do not excuse a checks run that never succeeded.
 write_base "$root/challenge-scheduler" abc abc
@@ -122,8 +118,7 @@ if sh scripts/verify-production.sh --fixture "$root/challenge-scheduler" >/tmp/v
 fi
 grep -q "no checks scheduler success" /tmp/verify-challenge-scheduler.txt
 
-# workers.dev failed to connect, and the public pages were only a challenge.
-# That is a down origin, not a challenge.
+# Neither hostname returned a Worker document.
 write_base "$root/down" abc abc
 printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/down/healthz.json"
 printf '%s\n' '{"available":false,"observation":"challenge"}' >"$root/down/readyz.json"
@@ -132,7 +127,28 @@ if sh scripts/verify-production.sh --fixture "$root/down" >/tmp/verify-down.txt 
   echo "an unanswered workers.dev passed verification" >&2
   exit 1
 fi
-grep -q "workers.dev did not answer" /tmp/verify-down.txt
+grep -q "health evidence is unavailable" /tmp/verify-down.txt
+
+write_base "$root/gone" abc abc
+printf '%s\n' '{"monitorsAvailable":false,"monitors":[],"vendorFeedsAvailable":true,"vendorFeeds":[]}' >"$root/gone/after.json"
+printf '%s\n' '{"monitorsAvailable":true,"monitors":[{"id":"remote","status":"down"}]}' >"$root/gone/baseline.json"
+if sh scripts/verify-production.sh --fixture "$root/gone" >/tmp/verify-gone.txt 2>&1; then
+  echo "missing monitor evidence passed verification" >&2
+  exit 1
+fi
+grep -q "monitor evidence is unavailable" /tmp/verify-gone.txt
+
+write_base "$root/removed" abc abc
+printf '%s\n' '{"monitorsAvailable":true,"monitors":[],"vendorFeedsAvailable":true,"vendorFeeds":[]}' >"$root/removed/after.json"
+if sh scripts/verify-production.sh --fixture "$root/removed" >/tmp/verify-removed.txt 2>&1; then
+  echo "a disappeared monitor passed verification" >&2
+  exit 1
+fi
+grep -q "monitors disappeared" /tmp/verify-removed.txt
+printf '%s\n' '{"monitorsAvailable":true,"monitors":[],"vendorFeedsAvailable":true,"vendorFeeds":[],"catalogChange":"monitors-removed"}' >"$root/removed/after.json"
+out=$(sh scripts/verify-production.sh --fixture "$root/removed")
+printf '%s\n' "$out" | grep -q "correctness: pass"
+printf '%s\n' "$out" | grep -q "catalog removed remote"
 
 # The public health document was read. workers.dev being unreachable is a warning.
 write_base "$root/workers-warn" abc abc

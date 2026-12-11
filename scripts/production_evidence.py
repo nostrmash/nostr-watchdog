@@ -118,10 +118,24 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
                     "failed": bool(row.get("last_error")),
                 }
         checks = jobs.get("checks") or {}
-        success_at = int(checks.get("lastSuccessAt") or 0)
-        finished_at = int(checks.get("lastFinishedAt") or 0)
-        success = success_at >= started_ms and success_at >= finished_at and not checks.get("failed")
-        failed = finished_at >= started_ms and (checks.get("failed") or success_at < finished_at)
+        success_at = checks.get("lastSuccessAt")
+        finished_at = checks.get("lastFinishedAt")
+        try:
+            success_at = int(success_at)
+            finished_at = int(finished_at or 0)
+        except (TypeError, ValueError):
+            success_at = 0
+            finished_at = 0
+        now_ms = int(os.environ.get("NOW_MS", "0") or 0)
+        fresh_ms = int(os.environ.get("CHECKS_FRESH_MS", "180000") or 180000)
+        present = "checks" in jobs and success_at > 0 and success_at >= finished_at and not checks.get("failed")
+        if started_ms > 0:
+            success = present and success_at >= started_ms
+        else:
+            success = present and now_ms > 0 and now_ms - success_at <= fresh_ms
+        failed = "checks" in jobs and finished_at > 0 and (
+            started_ms <= 0 or finished_at >= started_ms
+        ) and (checks.get("failed") or success_at < finished_at)
         scheduler = {
             "available": True,
             "successAfterUpload": success,
@@ -152,8 +166,10 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
                     "failureKind": row.get("error_class") or "",
                 }
             )
+        monitors_available = True
     except Exception:
         monitors = []
+        monitors_available = False
     try:
         feeds = []
         for row in d1_rows(source.read("vendor.json")):
@@ -164,9 +180,17 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
                     "error": classify_error(row.get("error_code")),
                 }
             )
+        feeds_available = True
     except Exception:
         feeds = []
-    observation = {"monitors": monitors, "vendorFeeds": feeds, "available": bool(monitors) or bool(feeds)}
+        feeds_available = False
+    observation = {
+        "monitors": monitors,
+        "monitorsAvailable": monitors_available,
+        "vendorFeeds": feeds,
+        "vendorFeedsAvailable": feeds_available,
+        "available": monitors_available and feeds_available,
+    }
     write(out / "observation.json", observation)
     # The verifier compares two observations. A single collect does not copy
     # itself into both roles.
@@ -325,7 +349,7 @@ def looks_like_challenge(status, headers, body):
     sample = (body or b"")[:800].lower()
     if any(marker in sample for marker in CHALLENGE_MARKERS):
         return True
-    return status == 403
+    return False
 
 
 def classify_http(status, headers, body):
