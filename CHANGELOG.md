@@ -3,6 +3,7 @@
 ## Unreleased
 
 - A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. One string recipient is unchanged. Marmot still accepts one recipient.
+- Pass the release smoke-test operator token into the container. The published v0.4.0 tag stays on `974d7f7`.
 
 ## 0.4.0 - 2026-12-12
 
