@@ -41,7 +41,7 @@ after=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["monitor
 test "$before" = "healthy"
 test "$after" = "down"
 test "$before" != "$after"
-python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["vendorFeeds"][0]["coverage"]=="unavailable"' "$root/after/after.json"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); feed=body["vendorFeeds"][0]; assert feed["coverage"]=="unavailable" and feed["reason"]=="feeds_not_fresh"' "$root/after/after.json"
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["newDeployFaults"]==0 and body["available"] is True' "$root/after/dead_letters.json"
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is True' "$root/after/scheduler.json"
 

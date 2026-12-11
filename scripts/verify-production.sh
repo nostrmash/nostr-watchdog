@@ -166,7 +166,9 @@ for item in after.get("monitors", []):
         print(f"operational warning: {item['id']} is {now} and was healthy; remote failure is not a rollback")
 for feed in after.get("vendorFeeds", []):
     if feed.get("coverage") != "complete":
-        print(f"operational warning: {feed['id']} coverage {feed.get('coverage')}")
+        reason = str(feed.get("reason") or "")
+        suffix = f" ({reason})" if reason.isidentifier() else ""
+        print(f"operational warning: {feed['id']} coverage {feed.get('coverage')}{suffix}")
 PY
 
 if [ "$fail" -ne 0 ]; then

@@ -178,6 +178,7 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
                     "id": row.get("monitor_id"),
                     "coverage": row.get("coverage"),
                     "error": classify_error(row.get("error_code")),
+                    "reason": row.get("error_code") or "",
                 }
             )
         feeds_available = True
