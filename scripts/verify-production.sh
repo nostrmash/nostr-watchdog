@@ -128,6 +128,8 @@ public_challenge = (
 )
 if public_challenge and workers == "ok":
     raise SystemExit("healthz is not live")
+if not public_ok:
+    raise SystemExit("health evidence is unavailable")
 if workers == "challenge":
     print("operational: workers.dev returned a challenge; origin was not observed")
 elif workers != "ok":
@@ -140,7 +142,17 @@ if canonical == "challenge":
 elif canonical != "ok":
     raise SystemExit("canonical hostname failed")
 
+if after.get("monitorsAvailable") is False or baseline.get("monitorsAvailable") is False:
+    raise SystemExit("monitor evidence is unavailable")
+if after.get("vendorFeedsAvailable") is False or baseline.get("vendorFeedsAvailable") is False:
+    raise SystemExit("vendor evidence is unavailable")
 base = {item["id"]: item for item in baseline.get("monitors", [])}
+seen = {item["id"] for item in after.get("monitors", [])}
+removed = sorted(set(base) - seen)
+if removed and after.get("catalogChange") != "monitors-removed":
+    raise SystemExit("monitors disappeared: " + ", ".join(removed))
+if removed:
+    print("operational: catalog removed " + ", ".join(removed))
 for item in after.get("monitors", []):
     previous = base.get(item["id"], {})
     was = previous.get("status")

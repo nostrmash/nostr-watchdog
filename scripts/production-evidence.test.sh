@@ -45,6 +45,33 @@ python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["ven
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["newDeployFaults"]==0 and body["available"] is True' "$root/after/dead_letters.json"
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is True' "$root/after/scheduler.json"
 
+# No checks row must not satisfy a zero threshold. A success from before the
+# upload must not satisfy the post-upload fence. A same-SHA success older than
+# the freshness window must not pass a repeat verification.
+printf '%s\n' '{"results":[{"job_name":"updates","last_success_at":5000,"last_finished_at":5000,"last_error":null}]}' >"$root/after-api/scheduler.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=0 NOW_MS=6000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/no-checks"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is False and body["available"] is True' "$root/no-checks/scheduler.json"
+printf '%s\n' '{"results":[{"job_name":"checks","last_success_at":1000,"last_finished_at":1000,"last_error":null,"run_owner":"worker"}]}' >"$root/after-api/scheduler.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/pre-upload"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is False' "$root/pre-upload/scheduler.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=0 NOW_MS=400000 CHECKS_FRESH_MS=180000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/stale"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is False' "$root/stale/scheduler.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=0 NOW_MS=2000 CHECKS_FRESH_MS=180000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/repeat"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is True' "$root/repeat/scheduler.json"
+rm "$root/after-api/monitors.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/no-monitors"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["monitorsAvailable"] is False and body["vendorFeedsAvailable"] is True' "$root/no-monitors/after.json"
+printf '%s\n' '{"results":[]}' >"$root/after-api/monitors.json"
+printf '%s\n' '{"results":[]}' >"$root/after-api/vendor.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/empty-optional"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["monitorsAvailable"] is True and body["vendorFeedsAvailable"] is True and body["vendorFeeds"]==[]' "$root/empty-optional/after.json"
+
 # A checks run that finished after the upload without a success does not pass.
 printf '%s\n' '{"results":[{"job_name":"checks","last_success_at":1000,"last_finished_at":5000,"last_error":"check_cycle_failed","run_owner":"worker"}]}' >"$root/after-api/scheduler.json"
 EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
@@ -90,7 +117,9 @@ spec = importlib.util.spec_from_file_location("production_evidence", "scripts/pr
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-assert mod.looks_like_challenge(403, {}, b"")
+assert not mod.looks_like_challenge(403, {}, b"")
+assert not mod.looks_like_challenge(403, {}, b'{"error":"access_denied"}')
+assert mod.classify_http(403, {}, b'{"error":"access_denied"}') == "fail"
 assert mod.looks_like_challenge(503, {"cf-mitigated": "challenge"}, b"")
 assert mod.looks_like_challenge(200, {}, b"<!DOCTYPE html>Just a moment")
 assert not mod.looks_like_challenge(503, {}, b'{"ready":false,"database":"unavailable"}')
