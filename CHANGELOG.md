@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Name an Alby Hub Lightning backend and whether its chain source is Electrum, Esplora, or bitcoind. The chain source address is not recorded. A Cashu or Bark backend is not reported as a ready Lightning node.
+- Distinguish a BTCPay Lightning outage from an on-chain processor outage. The check still does not create an invoice.
+
 ## 0.4.0 - 2026-12-12
 
 A catalog publish no longer deletes a revision that lost the race, and a check cycle keeps the catalog snapshot it started with. The published v0.3.0 image is unchanged.
