@@ -4,7 +4,8 @@ use serde_json::json;
 use watchdog_core::catalog::Runtime;
 use watchdog_core::{catalog, clock::ManualClock, settings::load_settings};
 use watchdog_engine::{
-    run_check_cycle, DeliveryOutcome, Engine, HttpClient, Notifier, ProbeRequest, ProbeResponse,
+    handle, run_check_cycle, ApiRequest, DeliveryOutcome, Engine, HttpClient, Notifier,
+    ProbeRequest, ProbeResponse,
 };
 use watchdog_store::{OutboxRow, SqliteStore};
 
@@ -52,6 +53,7 @@ async fn history_for_a_monitor_id_survives_a_catalog_edit_and_removal() {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone(),
+        "OPERATOR_TOKEN" => "operator-token-for-removed-history".to_owned(),
         _ => String::new(),
     };
     let settings = load_settings(&get);
@@ -120,5 +122,55 @@ async fn history_for_a_monitor_id_survives_a_catalog_edit_and_removal() {
         kept.iter().any(|check| check.checked_at == checked_at),
         "{kept:?}"
     );
+
+    let authorization = Some("Bearer operator-token-for-removed-history".to_string());
+    let history = handle(
+        &Engine {
+            clock: &gone_clock,
+            ..engine
+        },
+        ApiRequest::MonitorHistory {
+            authorization: authorization.clone(),
+            monitor_id: "orders-api".into(),
+            query: String::new(),
+        },
+        gone,
+    )
+    .await;
+    assert_eq!(history.status, 200, "{:?}", history.body);
+    assert!(history.body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["at"] == checked_at));
+    let uptime = handle(
+        &Engine {
+            clock: &gone_clock,
+            ..engine
+        },
+        ApiRequest::MonitorUptime {
+            authorization,
+            monitor_id: "orders-api".into(),
+        },
+        gone,
+    )
+    .await;
+    assert_eq!(uptime.status, 200, "{:?}", uptime.body);
+    assert!(uptime.body["windows"]["24h"]["checks"].as_i64().unwrap() >= 1);
+    let missing = handle(
+        &Engine {
+            clock: &gone_clock,
+            ..engine
+        },
+        ApiRequest::MonitorHistory {
+            authorization: Some("Bearer operator-token-for-removed-history".to_string()),
+            monitor_id: "never-stored".into(),
+            query: String::new(),
+        },
+        gone,
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.body["error"], "unknown_monitor");
     catalog::reload(None, Runtime::Native).unwrap();
 }
