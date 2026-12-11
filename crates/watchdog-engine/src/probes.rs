@@ -8,8 +8,8 @@ use watchdog_core::classify::{
 };
 use watchdog_core::clock::system_unix_ms;
 use watchdog_core::domain::{
-    check_result, misconfigured, network_failure, unknown_result, CheckResult, HttpCheckSpec,
-    MonitorDefinition, MonitorStatus, NetCheckSpec,
+    check_result, misconfigured, network_failure, unknown_result, BlossomSpec, CheckResult,
+    HttpCheckSpec, MonitorDefinition, MonitorStatus, NetCheckSpec, NostrRelaySpec,
 };
 use watchdog_core::heartbeat::{evaluate_heartbeat, HeartbeatRow};
 use watchdog_core::http_judge::{judge_http, HttpObservation};
@@ -238,6 +238,26 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
         }
         watchdog_core::CheckKind::PrimalWs => {
             crate::primal::probe_primal(get, private_network, budget, http).await
+        }
+        watchdog_core::CheckKind::NostrRelay => {
+            let Some(spec) = &monitor.nostr else {
+                return unknown_result("This monitor kind is not implemented.", "schema", None);
+            };
+            run_nostr_relay(spec, &get(&spec.url_var), private_network, timeout_ms, http).await
+        }
+        watchdog_core::CheckKind::Blossom => {
+            let Some(spec) = &monitor.blossom else {
+                return unknown_result("This monitor kind is not implemented.", "schema", None);
+            };
+            run_blossom(
+                spec,
+                &get(&spec.url_var),
+                &get(&spec.sha256_var),
+                private_network,
+                timeout_ms,
+                http,
+            )
+            .await
         }
     }
 }
@@ -958,6 +978,139 @@ async fn vendor_get<H: HttpClient>(
     Ok(response)
 }
 
+async fn run_nostr_relay<H: HttpClient>(
+    spec: &NostrRelaySpec,
+    url: &str,
+    private_network: bool,
+    timeout_ms: i64,
+    http: &H,
+) -> CheckResult {
+    let info = match relay_info_url(url) {
+        Ok(info) => info,
+        Err("empty") => return misconfigured("The relay URL is not configured.", None),
+        Err(_) => return misconfigured("The relay URL must use wss or https.", None),
+    };
+    let Ok(target) = probe_target(&info, private_network) else {
+        return misconfigured("The relay URL failed the outbound policy.", None);
+    };
+    let started = system_unix_ms();
+    let response = http
+        .send(ProbeRequest {
+            method: "GET",
+            url: target.to_string(),
+            headers: HashMap::from([("accept".into(), "application/nostr+json".into())]),
+            timeout: Duration::from_millis(timeout_ms.max(1) as u64),
+            max_bytes: 65_536,
+            allow_private: private_network,
+        })
+        .await;
+    let latency = system_unix_ms().saturating_sub(started);
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return network_failure(&error, "", latency),
+    };
+    if response.too_large {
+        return check_result(
+            MonitorStatus::Down,
+            Some("response_limit"),
+            "The relay information document is larger than the check allows.",
+            Some(latency),
+            None,
+        );
+    }
+    if response.status != 200 {
+        return check_result(
+            MonitorStatus::Down,
+            Some("http"),
+            "The relay information request did not succeed.",
+            Some(latency),
+            None,
+        );
+    }
+    watchdog_core::protocol::judge_nip11(
+        &response.body,
+        &spec.require_nips,
+        latency,
+        spec.max_latency_ms,
+    )
+}
+
+async fn run_blossom<H: HttpClient>(
+    spec: &BlossomSpec,
+    url: &str,
+    expected_sha256: &str,
+    private_network: bool,
+    timeout_ms: i64,
+    http: &H,
+) -> CheckResult {
+    if url.is_empty() {
+        return misconfigured("The blob URL is not configured.", None);
+    }
+    if !is_sha256(expected_sha256) {
+        return misconfigured("The expected blob SHA-256 is not configured.", None);
+    }
+    let Ok(target) = probe_target(url, private_network) else {
+        return misconfigured("The blob URL failed the outbound policy.", None);
+    };
+    let started = system_unix_ms();
+    let response = http
+        .send(ProbeRequest {
+            method: "GET",
+            url: target.to_string(),
+            headers: HashMap::new(),
+            timeout: Duration::from_millis(timeout_ms.max(1) as u64),
+            max_bytes: spec.max_bytes,
+            allow_private: private_network,
+        })
+        .await;
+    let latency = system_unix_ms().saturating_sub(started);
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => return network_failure(&error, "", latency),
+    };
+    watchdog_core::protocol::judge_blossom(
+        response.status,
+        &response.body,
+        response.too_large,
+        expected_sha256,
+        latency,
+    )
+}
+
+/// `wss` becomes the HTTPS URL of the NIP-11 document. `ws` and `http` are rejected.
+fn relay_info_url(raw: &str) -> Result<String, &'static str> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("empty");
+    }
+    if let Some(rest) = url.strip_prefix("wss://") {
+        return Ok(format!("https://{rest}"));
+    }
+    if url.starts_with("https://") {
+        return Ok(url.to_string());
+    }
+    Err("scheme")
+}
+
+fn probe_target(url: &str, private_network: bool) -> Result<url::Url, ()> {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|item| item.host_str().map(str::to_string))
+        .ok_or(())?;
+    assert_probe_url(
+        url,
+        UrlPolicy {
+            allow_hosts: &[host.as_str()],
+            private_network,
+        },
+    )
+    .map_err(|_| ())
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn parse_body(response: &ProbeResponse) -> Result<Value, ()> {
     if response.too_large || response.body.is_empty() {
         return Err(());
@@ -1384,5 +1537,158 @@ mod tests {
         let (result, requests) = blossom([response(200, r#"{"status":"ready"}"#)], 11_000).await;
         assert_eq!(result.status, MonitorStatus::Healthy);
         assert_eq!(requests.len(), 1);
+    }
+
+    fn protocol_monitor(
+        kind: watchdog_core::CheckKind,
+        nostr: Option<NostrRelaySpec>,
+        blossom: Option<BlossomSpec>,
+    ) -> MonitorDefinition {
+        MonitorDefinition {
+            id: "shop-check".into(),
+            project_id: "shop".into(),
+            kind,
+            display_name: "Shop check".into(),
+            enable_var: "ENABLE_SHOP_CHECK".into(),
+            interval_seconds: 60,
+            failure_threshold: 2,
+            recovery_threshold: 2,
+            unknown_threshold: 2,
+            severity: watchdog_core::Severity::Warning,
+            incident_on_degraded: false,
+            runbook_path: "/shop".into(),
+            http: None,
+            net: None,
+            nostr,
+            blossom,
+            version_vendor: None,
+            public: false,
+        }
+    }
+
+    async fn probe_protocol(
+        monitor: MonitorDefinition,
+        get: impl Fn(&str) -> String,
+        responses: impl IntoIterator<Item = Result<ProbeResponse, String>>,
+    ) -> (CheckResult, Vec<ProbeRequest>) {
+        let http = scripted(responses);
+        let result = probe_monitor(
+            &monitor,
+            &get,
+            &ProbeContext {
+                private_network: false,
+                budget: ProbeBudget {
+                    default_timeout_ms: 5_000,
+                    cycle_remaining_ms: 20_000,
+                },
+                now: 0,
+                stale_seconds: 0,
+                progress_seconds: 0,
+                heartbeat: None,
+                dns_resolver: "",
+            },
+            &http,
+        )
+        .await;
+        (result, http.requests.into_inner())
+    }
+
+    #[tokio::test]
+    async fn a_relay_check_reads_nip11_over_https_and_rejects_ws() {
+        let monitor = protocol_monitor(
+            watchdog_core::CheckKind::NostrRelay,
+            Some(NostrRelaySpec {
+                url_var: "RELAY_URL".into(),
+                require_nips: vec![11],
+                max_latency_ms: None,
+            }),
+            None,
+        );
+        let (result, requests) = probe_protocol(
+            monitor.clone(),
+            |key| {
+                if key == "RELAY_URL" {
+                    "wss://relay.example".into()
+                } else {
+                    String::new()
+                }
+            },
+            [response(200, r#"{"supported_nips":[1,11]}"#)],
+        )
+        .await;
+        assert_eq!(result.status, MonitorStatus::Healthy);
+        assert_eq!(requests[0].url, "https://relay.example/");
+        assert_eq!(
+            requests[0].headers.get("accept").map(String::as_str),
+            Some("application/nostr+json")
+        );
+        let (insecure, requests) = probe_protocol(
+            monitor,
+            |_| "ws://relay.example".into(),
+            [response(200, "{}")],
+        )
+        .await;
+        assert_eq!(insecure.status, MonitorStatus::Misconfigured);
+        assert!(requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_relay_http_failure_is_not_a_protocol_failure() {
+        let monitor = protocol_monitor(
+            watchdog_core::CheckKind::NostrRelay,
+            Some(NostrRelaySpec {
+                url_var: "RELAY_URL".into(),
+                require_nips: vec![1],
+                max_latency_ms: None,
+            }),
+            None,
+        );
+        let (transport, _) = probe_protocol(
+            monitor.clone(),
+            |_| "https://relay.example".into(),
+            [response(500, "upstream")],
+        )
+        .await;
+        assert_eq!(transport.error_class.as_deref(), Some("http"));
+        let (protocol, _) = probe_protocol(
+            monitor,
+            |_| "https://relay.example".into(),
+            [response(200, "<html></html>")],
+        )
+        .await;
+        assert_eq!(protocol.error_class.as_deref(), Some("protocol"));
+    }
+
+    #[tokio::test]
+    async fn a_blossom_check_compares_the_body_to_the_expected_digest() {
+        let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let monitor = protocol_monitor(
+            watchdog_core::CheckKind::Blossom,
+            None,
+            Some(BlossomSpec {
+                url_var: "BLOB_URL".into(),
+                sha256_var: "BLOB_SHA256".into(),
+                max_bytes: 1024,
+            }),
+        );
+        let get = |key: &str| match key {
+            "BLOB_URL" => "https://cdn.example/blob".into(),
+            "BLOB_SHA256" => digest.into(),
+            _ => String::new(),
+        };
+        let (result, requests) =
+            probe_protocol(monitor.clone(), get, [response(200, "hello")]).await;
+        assert_eq!(result.status, MonitorStatus::Healthy);
+        assert_eq!(requests[0].url, "https://cdn.example/blob");
+        let (wrong, _) = probe_protocol(
+            monitor,
+            |key| match key {
+                "BLOB_URL" => "https://cdn.example/blob".into(),
+                _ => "ab".repeat(32),
+            },
+            [response(200, "hello")],
+        )
+        .await;
+        assert_eq!(wrong.error_class.as_deref(), Some("content_integrity"));
     }
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a `nostr_relay` check that reads the relay's NIP-11 document over HTTPS. `wss` is accepted and `ws` is rejected. A failed connection is not reported as a bad document. The check does not subscribe or publish.
+- Add a `blossom` check that fetches one blob and compares its SHA-256. A missing blob and a digest mismatch are different results. The check does not upload or delete a blob.
 - A D1 catalog publish stores its revision only while the catalog head is still the one the caller read. A publisher that loses that race writes nothing and does not delete or replace another revision.
 - A check cycle commits under the catalog generation and revision captured with the configuration it is evaluating. A publication after that read does not make the stale result count.
 - Rename the public product to Watchdog by NostrMash. The native binary remains `nostr-watchdog`, and the published v0.3.0 image remains `ghcr.io/nostrmash/nostr-watchdog:0.3.0`.
