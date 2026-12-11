@@ -1273,6 +1273,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn alby_names_the_chain_source_without_its_address() {
+        let secret = "ssl://secret.example:50002";
+        let cases = [
+            (
+                format!(
+                    r#"{{"version":"1.2.3","running":true,"unlocked":true,"backendType":"LDK","chainDataSourceType":"esplora","chainDataSourceAddress":"{secret}"}}"#
+                ),
+                MonitorStatus::Healthy,
+                None,
+                Some("Esplora"),
+            ),
+            (
+                r#"{"version":"1.2.3","running":true,"unlocked":true,"backendType":"LDK","chainDataSourceType":"electrum"}"#
+                    .into(),
+                MonitorStatus::Healthy,
+                None,
+                Some("Electrum"),
+            ),
+            (
+                r#"{"version":"1.2.3","running":true,"unlocked":true,"backendType":"LDK"}"#.into(),
+                MonitorStatus::Degraded,
+                Some("chain_source"),
+                None,
+            ),
+            (
+                r#"{"version":"1.2.3","running":true,"unlocked":true,"backendType":"CASHU","chainDataSourceType":"esplora"}"#
+                    .into(),
+                MonitorStatus::Degraded,
+                Some("lightning_backend"),
+                None,
+            ),
+            (
+                r#"{"version":"1.2.3","running":true,"unlocked":true,"backendType":"wallet"}"#
+                    .into(),
+                MonitorStatus::Unknown,
+                Some("schema"),
+                None,
+            ),
+        ];
+        for (info, status, error, source) in cases {
+            let http = scripted([
+                response(200, &info),
+                response(200, r#"{"alarms":[]}"#),
+                response(200, r#"{"isReady":true}"#),
+            ]);
+            let check = run_alby(
+                &AlbyHub {
+                    base_url: "https://hub.example",
+                    routing_profile: "self_hosted",
+                    hub_name: "",
+                    hub_region: "",
+                    token: "fixture",
+                },
+                false,
+                1000,
+                &http,
+            )
+            .await;
+            assert_eq!(
+                (check.status, check.error_class.as_deref()),
+                (status, error)
+            );
+            if let Some(source) = source {
+                assert!(check.summary.contains(source));
+            }
+            assert!(!check.summary.contains(secret));
+            assert!(!check.summary.contains("secret.example"));
+        }
+    }
+
+    #[tokio::test]
+    async fn btcpay_distinguishes_lightning_from_the_on_chain_processor() {
+        let health = r#"{"synchronized":true}"#;
+        for (info, error) in [
+            (
+                r#"{"version":"2.4.2","fullySynched":true,"syncStatus":[{"paymentMethodId":"BTC-LN","available":false}]}"#,
+                Some("lightning_unavailable"),
+            ),
+            (
+                r#"{"version":"2.4.2","fullySynched":true,"syncStatus":[{"paymentMethodId":"BTC-CHAIN","available":false}]}"#,
+                Some("chain_unavailable"),
+            ),
+            (
+                r#"{"version":"2.4.2","fullySynched":true,"syncStatus":[{"paymentMethodId":"BTC-LN","available":false},{"paymentMethodId":"BTC-CHAIN","available":false}]}"#,
+                Some("processor_unavailable"),
+            ),
+            (
+                r#"{"version":"2.4.2","fullySynched":true,"syncStatus":[{"paymentMethodId":"BTC-LN","available":true},{"paymentMethodId":"BTC-CHAIN","available":true}]}"#,
+                None,
+            ),
+        ] {
+            let http = scripted([response(200, health), response(200, info)]);
+            let check = run_btcpay("https://pay.example", "fixture", false, 1000, &http).await;
+            assert_eq!(check.error_class.as_deref(), error);
+            assert!(!check.summary.contains("BTC-"));
+            assert_eq!(http.requests.borrow()[1].method, "GET");
+        }
+    }
+
+    #[tokio::test]
     async fn btcpay_requires_processor_coverage_for_a_healthy_result() {
         let health = r#"{"synchronized":true}"#;
         let http = scripted([response(200, health)]);

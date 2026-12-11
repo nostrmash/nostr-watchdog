@@ -24,6 +24,7 @@ Production is `dc87516781a79650df001979e8d655c70b0501c1`, uploaded by deploy run
 | 8.3 Dashboard | partial | existing pages | | No catalog editor. The page lists the current catalog, so a removed id is not offered there. The history and uptime routes still return its retained rows. |
 | 9.1 Nostr relay monitor | NIP-11 document only | `crates/watchdog-core/src/protocol.rs` | A `nostr_relay` check fetches the information document over HTTPS. `ws` is rejected. Transport and protocol failures are different results. | A subscription, EOSE, and event retrieval are not implemented. No event is published. |
 | 9.2 Blossom integrity | known-blob fetch | `crates/watchdog-core/src/protocol.rs` | A `blossom` check compares one fetched body with the expected SHA-256. A non-200 answer is not an integrity failure. | Upload, deletion, and shared-blob cleanup are not implemented. |
+| 9.3 Bitcoin diagnostics | read-only | `crates/watchdog-core/src/classify.rs` | Alby Hub reports Electrum, Esplora, or bitcoind without the endpoint. BTCPay separates Lightning from the on-chain processor. | No payment, invoice, or spending call. A chain source address is not stored. |
 | 10 Hosted beta | not started | | | No separate customer Worker. Invitations stay with the owner. |
 | 11 Commercial hosting | intentionally deferred | | | Billing waits for real beta evidence. |
 | Force-push protection on `main` | owner acceptance pending | GitHub branch protection | HTTP 403 reading branch protection | An administrator must block force-pushes. |
