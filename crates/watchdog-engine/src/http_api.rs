@@ -577,6 +577,7 @@ where
         "marmot" => Destination::Marmot,
         "telegram" => Destination::Telegram,
         "webhook" => Destination::Webhook,
+        "email" => Destination::Email,
         "secondary_webhook" => Destination::SecondaryWebhook,
         "nip17" | "nostr" => Destination::Nostr,
         _ => return json_response(400, json!({"error": "transport_invalid"})),
@@ -1271,6 +1272,9 @@ fn destination_flags(
         let webhook = !settings.emergency_disable_webhook
             && watchdog_core::webhook::webhook_configured(get, &project.id);
         flags.webhook_configured |= webhook && routes.iter().any(|route| route.webhook);
+        let email = !settings.emergency_disable_email
+            && watchdog_core::email::email_configured(get, &project.id);
+        flags.email_configured |= email && routes.iter().any(|route| route.email);
         flags.marmot_configured |= marmot && routes.iter().any(|route| route.marmot);
         let [_, _, critical] = &routes;
         // In fallback mode an incident must enqueue a primary row to trigger Telegram.
@@ -1282,7 +1286,8 @@ fn destination_flags(
         }) && !(critical.nip17 && nip17
             || critical.marmot && marmot
             || telegram_reachable
-            || critical.webhook && webhook)
+            || critical.webhook && webhook
+            || critical.email && email)
         {
             flags.missing_critical_routes.push(project.id.to_string());
         }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Send an optional email copy of an alert. A project opts in with `NOTIFY_<PROJECT>_EMAIL`. The message is submitted to `EMAIL_SUBMIT_URL`, retried from the outbox, and a failure is recorded without the mailbox or the submission token.
 - Name an Alby Hub Lightning backend and whether its chain source is Electrum, Esplora, or bitcoind. The chain source address is not recorded. A Cashu or Bark backend is not reported as a ready Lightning node.
 - Distinguish a BTCPay Lightning outage from an on-chain processor outage. The check still does not create an invoice.
 - A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. One string recipient is unchanged. Marmot still accepts one recipient.

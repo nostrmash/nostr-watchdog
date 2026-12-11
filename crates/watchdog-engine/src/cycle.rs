@@ -608,6 +608,15 @@ fn incident_alerts(
             &compact,
         ));
     }
+    if crate::email::email_wanted(settings, get, &monitor.project_id, notice.severity) {
+        drafts.push(draft(
+            monitor,
+            notice,
+            Destination::Email,
+            &format!("{suffix}:email"),
+            &text,
+        ));
+    }
     if crate::webhook::webhook_wanted(settings, get, &monitor.project_id, notice.severity) {
         drafts.push(draft(
             monitor,

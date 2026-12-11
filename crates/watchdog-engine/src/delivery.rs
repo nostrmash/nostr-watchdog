@@ -137,7 +137,7 @@ pub async fn settle_due<S: OperationalStore, C: Clock>(
 }
 
 /// One pass over every transport, in the order a runtime without separate
-/// loops needs: settle, Telegram, webhook, NIP-17, Marmot messages, Marmot push.
+/// loops needs: settle, Telegram, webhook, email, NIP-17, Marmot messages, Marmot push.
 pub async fn dispatch_due<S, N, C, G>(
     engine: &Engine<'_, S, N, C, G>,
     runtime_id: &str,
@@ -154,6 +154,7 @@ where
         (Destination::Telegram, 2, 1, DispatchKind::Delivery),
         (Destination::Webhook, 2, 1, DispatchKind::Delivery),
         (Destination::SecondaryWebhook, 2, 1, DispatchKind::Delivery),
+        (Destination::Email, 2, 1, DispatchKind::Delivery),
         (Destination::Nostr, 2, 1, DispatchKind::Delivery),
         (Destination::Marmot, 1, 1, DispatchKind::Delivery),
         (Destination::Marmot, 1, 0, DispatchKind::Push),
@@ -440,6 +441,7 @@ where
     let notifier = engine.notifier;
     let mut outcome = match row.destination {
         Destination::Telegram => notifier.deliver_telegram(row).await,
+        Destination::Email => crate::email::deliver_email(notifier, engine.get, row).await,
         Destination::Webhook | Destination::SecondaryWebhook => {
             crate::webhook::deliver_webhook(
                 notifier,
@@ -699,6 +701,7 @@ fn availability_for(
         Destination::Webhook | Destination::SecondaryWebhook => {
             webhook_configured_for(get, destination, project_id)
         }
+        Destination::Email => watchdog_core::email::email_configured(get, project_id),
         Destination::Nostr | Destination::Marmot => true,
     };
     if configured {

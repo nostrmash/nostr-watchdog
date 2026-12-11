@@ -87,6 +87,7 @@ fn allows(
         Destination::Marmot => route.marmot && !settings.emergency_disable_marmot,
         Destination::Telegram => route.telegram && !settings.emergency_disable_telegram,
         Destination::Webhook => route.webhook && !settings.emergency_disable_webhook,
+        Destination::Email => route.email && !settings.emergency_disable_email,
         Destination::SecondaryWebhook => !settings.emergency_disable_webhook,
     }
 }
@@ -207,6 +208,7 @@ fn display(destination: Destination) -> &'static str {
         Destination::Marmot => "Marmot",
         Destination::Telegram => "Telegram",
         Destination::Webhook => "Webhook",
+        Destination::Email => "Email",
         Destination::SecondaryWebhook => "Secondary webhook",
     }
 }

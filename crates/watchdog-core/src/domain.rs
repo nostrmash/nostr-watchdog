@@ -211,6 +211,8 @@ pub enum Destination {
     /// The project's secondary webhook, paged when a critical incident stays
     /// unacknowledged.
     SecondaryWebhook,
+    /// Mail submitted to the operator's endpoint. Off until a project opts in.
+    Email,
 }
 
 impl Destination {
@@ -221,6 +223,7 @@ impl Destination {
             Self::Marmot => "marmot",
             Self::Webhook => "webhook",
             Self::SecondaryWebhook => "secondary_webhook",
+            Self::Email => "email",
         }
     }
 
@@ -231,6 +234,7 @@ impl Destination {
             "marmot" => Self::Marmot,
             "webhook" => Self::Webhook,
             "secondary_webhook" => Self::SecondaryWebhook,
+            "email" => Self::Email,
             _ => return None,
         })
     }
