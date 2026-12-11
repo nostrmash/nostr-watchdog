@@ -603,13 +603,13 @@ pub struct AlertDraft {
     pub text: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JsonPredicate {
     pub pointer: Label,
     pub equals: serde_json::Value,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpStatusMap {
     pub pointer: Label,
     pub healthy: Label,
@@ -618,7 +618,7 @@ pub struct HttpStatusMap {
     pub misconfigured: Option<Label>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HttpCheckSpec {
     pub url_var: Label,
     pub expected_path: Label,
@@ -719,7 +719,7 @@ impl DnsRecordType {
 }
 
 /// A cheap endpoint that tells a slow or failing service from one that is gone.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LivenessFallback {
     pub path: Label,
     /// The trimmed response body that means the service is alive.
@@ -730,7 +730,7 @@ pub struct LivenessFallback {
 /// One dependency of a readiness endpoint. It has failed when the body lists
 /// `name` in `failedChecks`, or reports `checks.<name>` as `false` or
 /// `"unavailable"`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DependencyCheck {
     pub name: Label,
     pub label: Label,
@@ -750,7 +750,7 @@ impl HttpCheckSpec {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MonitorDefinition {
     pub id: Label,
     pub project_id: Label,

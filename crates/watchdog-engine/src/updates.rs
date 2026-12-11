@@ -1322,7 +1322,7 @@ mod tests {
     }
 
     use watchdog_core::settings::load_settings;
-    use watchdog_store::{CheckCommit, OutboxRow, SqliteStore};
+    use watchdog_store::{CatalogFence, CheckCommit, OutboxRow, SqliteStore};
 
     use super::*;
     use crate::delivery::DeliveryOutcome;
@@ -1436,6 +1436,7 @@ mod tests {
                 notices: &[],
                 alerts: &[],
                 record_history: false,
+                catalog: CatalogFence::NONE,
             })
             .unwrap();
         let get = |key: &str| {

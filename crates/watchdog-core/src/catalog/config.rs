@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::Deserialize;
@@ -22,6 +23,13 @@ pub enum Runtime {
 // validated reload. Readers clone the `Arc` and keep that generation for the
 // check they are already running. An empty source is the built-in catalog.
 static ACTIVE: RwLock<Option<Arc<Snapshot>>> = RwLock::new(None);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Changes whenever this process installs a catalog. A check captures it with
+/// the definitions it probes and discards the result if a reload moved it.
+pub fn epoch() -> u64 {
+    EPOCH.load(Ordering::SeqCst)
+}
 
 struct Snapshot {
     source: String,
@@ -644,6 +652,7 @@ fn install(snapshot: Option<Snapshot>) {
     *ACTIVE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.map(Arc::new);
+    EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Installs the catalog for this process. A second call with the same text

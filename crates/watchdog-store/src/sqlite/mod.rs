@@ -17,8 +17,8 @@ use crate::model::{
     StoreError, UpstreamRow, VersionRow,
 };
 use crate::request::{
-    CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
-    VendorCommit,
+    CatalogFence, CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter,
+    OutboxClaim, VendorCommit,
 };
 use crate::{sql, OperationalStore};
 
@@ -87,6 +87,21 @@ impl SqliteStore {
         Ok(store)
     }
 
+    /// The catalog head this connection would accept a check against.
+    pub fn catalog_fence(&self) -> Result<CatalogFence, StoreError> {
+        let conn = self.lock()?;
+        let (generation, revision_id) = conn.query_row(
+            "SELECT COALESCE((SELECT generation FROM catalog_head WHERE singleton = 1), 0),
+                    COALESCE((SELECT revision_id FROM catalog_head WHERE singleton = 1), 0)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(CatalogFence {
+            generation,
+            revision_id,
+        })
+    }
+
     pub fn memory() -> Result<Self, StoreError> {
         let store = Self {
             conn: Arc::new(Mutex::new(Connection::open_in_memory()?)),
@@ -142,6 +157,9 @@ impl OperationalStore for SqliteStore {
     }
     async fn commit_check(&self, commit: &CheckCommit<'_>) -> Result<CommitOutcome, StoreError> {
         SqliteStore::commit_check(self, commit)
+    }
+    async fn catalog_fence(&self) -> Result<CatalogFence, StoreError> {
+        SqliteStore::catalog_fence(self)
     }
     async fn acquire_lease(
         &self,

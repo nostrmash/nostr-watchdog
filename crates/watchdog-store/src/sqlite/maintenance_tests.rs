@@ -9,7 +9,7 @@ use watchdog_core::transition::{transition, TransitionInput};
 
 use super::SqliteStore;
 use crate::model::{LoadedMemory, MaintenanceWindow};
-use crate::request::CheckCommit;
+use crate::request::{CatalogFence, CheckCommit};
 use crate::sql;
 
 const DAY: i64 = 86_400_000;
@@ -56,6 +56,7 @@ fn critical_incident() -> (SqliteStore, LoadedMemory) {
                     notices: &next.notices,
                     alerts: &[],
                     record_history: false,
+                    catalog: CatalogFence::NONE,
                 })
                 .unwrap()
                 .committed
@@ -105,6 +106,7 @@ fn page(store: &SqliteStore, loaded: &LoadedMemory, alert_id: &str, now: i64) ->
                 notices: &[notice],
                 alerts: &[alert],
                 record_history: false,
+                catalog: CatalogFence::NONE,
             })
             .unwrap()
             .committed

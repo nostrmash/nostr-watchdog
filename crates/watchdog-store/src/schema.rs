@@ -65,9 +65,13 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0015_catalog_revisions",
         include_str!("../../../migrations/0015_catalog_revisions.sql"),
     ),
+    (
+        "0016_catalog_revision",
+        include_str!("../../../migrations/0016_catalog_revision.sql"),
+    ),
 ];
 
-pub const SCHEMA_VERSION: &str = "0015_catalog_revisions";
+pub const SCHEMA_VERSION: &str = "0016_catalog_revision";
 
 /// Migration ids this binary recognizes and does not require or apply.
 ///
@@ -233,6 +237,8 @@ pub const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("marmot_projects", "onboard_idempotency_key"),
     ("marmot_push_records", "group_id_hex"),
     ("check_history", "error_class"),
+    ("check_history", "catalog_revision"),
+    ("incidents", "catalog_revision"),
     ("check_rollups", "inconclusive"),
     ("incidents", "critical_at"),
     ("incidents", "secondary_paged_at"),
@@ -322,12 +328,8 @@ mod tests {
         for id in forward_compatible_ids() {
             assert!(!MIGRATIONS.iter().any(|(known, _)| *known == id));
         }
-        assert_eq!(forward_compatible_ids(), ["0016_catalog_revision"]);
-        let mut declared = all();
-        declared.push("0016_catalog_revision".to_string());
-        assert_eq!(schema_status(&declared, &[]), Ok(()));
-        assert_eq!(startup_plan(&declared), Ok(()));
-        assert_eq!(SCHEMA_VERSION, "0015_catalog_revisions");
+        assert!(forward_compatible_ids().is_empty());
+        assert_eq!(SCHEMA_VERSION, "0016_catalog_revision");
         assert_eq!(startup_plan(&all()), Ok(()));
         let mut unknown = all();
         unknown.push("0099_unknown".to_string());

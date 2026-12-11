@@ -15,7 +15,7 @@ use watchdog_core::format::{format_incident_message, format_telegram_incident, I
 use watchdog_core::settings::{route_for, Settings, TelegramMode};
 use watchdog_core::transition::{transition, TransitionInput};
 use watchdog_notify::marmot_blocker;
-use watchdog_store::{CheckCommit, LoadedMemory, OperationalStore};
+use watchdog_store::{CatalogFence, CheckCommit, LoadedMemory, OperationalStore};
 
 use crate::delivery::Notifier;
 use crate::locations::{confirmed, NoLocations, ProbeLocations};
@@ -112,6 +112,10 @@ where
         store
             .mark_run("checks", &owner, Some(started), None, None, None)
             .await?;
+        // One catalog for every probe in this cycle. A publish or reload
+        // after this point cannot mix a newer definition into these commits.
+        let catalog = store.catalog_fence().await?;
+        let catalog_epoch = watchdog_core::catalog::epoch();
         let due = due_monitors(store, get, started).await?;
         let width = settings.concurrency.max(1) as usize;
         // The Primal socket needs several seconds. Run it beside the short
@@ -127,6 +131,8 @@ where
             locations,
             started,
             deadline_ms,
+            catalog,
+            catalog_epoch,
         };
         let primal_work = async {
             let mut error = None;
@@ -225,6 +231,8 @@ struct Observation<'a, S, H, L, G> {
     locations: &'a L,
     started: i64,
     deadline_ms: i64,
+    catalog: CatalogFence,
+    catalog_epoch: u64,
 }
 
 async fn observe<S, H, L, G>(
@@ -285,18 +293,10 @@ where
         prior,
     )
     .await;
-    apply_probe(
-        observation.store,
-        observation.settings,
-        observation.get,
-        monitor,
-        &before,
-        &result,
-        observation.started,
-    )
-    .await
-    .map(|_| ())
-    .map_err(|_| "monitor_commit_failed")
+    apply_probe(observation, monitor, &before, &result)
+        .await
+        .map(|_| ())
+        .map_err(|_| "monitor_commit_failed")
 }
 
 /// An idle cycle still counts when every enabled monitor was checked inside
@@ -359,15 +359,20 @@ fn due_after_ms(interval_seconds: i64) -> i64 {
     interval_ms - (interval_ms / 10).clamp(500, 5_000)
 }
 
-async fn apply_probe<S: OperationalStore>(
-    store: &S,
-    settings: &Settings,
-    get: &impl Fn(&str) -> String,
+async fn apply_probe<S, H, L, G>(
+    observation: &Observation<'_, S, H, L, G>,
     monitor: &MonitorDefinition,
     before: &LoadedMemory,
     check: &CheckResult,
-    now: i64,
-) -> Result<watchdog_store::CommitOutcome, watchdog_store::StoreError> {
+) -> Result<watchdog_store::CommitOutcome, watchdog_store::StoreError>
+where
+    S: OperationalStore,
+    G: Fn(&str) -> String,
+{
+    let store = observation.store;
+    let settings = observation.settings;
+    let get = observation.get;
+    let now = observation.started;
     let loaded = before;
     let incident_id = format!("inc_{}", Uuid::new_v4());
     let integrity_id = format!("inc_{}", Uuid::new_v4());
@@ -412,10 +417,12 @@ async fn apply_probe<S: OperationalStore>(
             )
         })
         .collect::<Vec<_>>();
-    // A publish can land while this probe is in flight. The result belongs to
-    // the monitor that started it. A removed monitor, or one whose target,
-    // interval, or threshold changed, is not written.
-    if !catalog_still_matches(get, monitor) {
+    // A file or built-in reload in this process, or a removed monitor, is
+    // dropped before the write. A stored publish from another isolate is
+    // dropped by the catalog generation inside the commit statement.
+    if watchdog_core::catalog::epoch() != observation.catalog_epoch
+        || !catalog_still_matches(get, monitor)
+    {
         return Ok(watchdog_store::CommitOutcome { committed: false });
     }
     let outcome = store
@@ -429,6 +436,7 @@ async fn apply_probe<S: OperationalStore>(
             notices: &next.notices,
             alerts: &alerts,
             record_history: settings.check_history,
+            catalog: observation.catalog,
         })
         .await?;
     Ok(outcome)
@@ -438,34 +446,7 @@ fn catalog_still_matches(get: &impl Fn(&str) -> String, started: &MonitorDefinit
     watchdog_core::catalog::enabled_monitors(get)
         .into_iter()
         .find(|monitor| monitor.id == started.id)
-        .is_some_and(|current| {
-            current.kind == started.kind
-                && current.interval_seconds == started.interval_seconds
-                && current.failure_threshold == started.failure_threshold
-                && current.recovery_threshold == started.recovery_threshold
-                && http_target(&current) == http_target(started)
-                && net_target(&current) == net_target(started)
-        })
-}
-
-fn http_target(monitor: &MonitorDefinition) -> Option<(&str, &str)> {
-    monitor
-        .http
-        .as_ref()
-        .map(|http| (http.url_var.as_ref(), http.expected_path.as_ref()))
-}
-
-fn net_target(monitor: &MonitorDefinition) -> Option<String> {
-    match &monitor.net {
-        Some(watchdog_core::domain::NetCheckSpec::Tcp(tcp)) => Some(tcp.address_var.to_string()),
-        Some(watchdog_core::domain::NetCheckSpec::Dns(dns)) => {
-            Some(format!("{} {}", dns.name_var, dns.record_type.as_str()))
-        }
-        Some(watchdog_core::domain::NetCheckSpec::TlsExpiry(tls)) => {
-            Some(tls.address_var.to_string())
-        }
-        None => None,
-    }
+        .is_some_and(|current| current == *started)
 }
 
 fn incident_alerts(

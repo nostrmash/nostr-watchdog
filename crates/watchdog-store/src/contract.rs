@@ -24,6 +24,8 @@ use crate::request::{
 pub trait OperationalStore {
     async fn load_memory(&self, monitor_id: &str) -> Result<LoadedMemory, StoreError>;
     async fn commit_check(&self, commit: &CheckCommit<'_>) -> Result<CommitOutcome, StoreError>;
+    /// The stored catalog head. Generation and revision are 0 when unpublished.
+    async fn catalog_fence(&self) -> Result<crate::request::CatalogFence, StoreError>;
     async fn acquire_lease(
         &self,
         name: &str,
