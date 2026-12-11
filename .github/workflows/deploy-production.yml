@@ -312,11 +312,13 @@ jobs:
             *) git merge-base --is-ancestor "$SHA" origin/main ;;
           esac
           pnpm install --frozen-lockfile
-          started=$(date +%s%3N)
-          echo "$started" >"$RUNNER_TEMP/deploy-started"
-          EXPECTED_SHA="$SHA" DEPLOY_STARTED_MS="$started" \
+          EXPECTED_SHA="$SHA" DEPLOY_STARTED_MS=0 \
             sh scripts/collect-production-evidence.sh "$RUNNER_TEMP/baseline"
           DEPLOY_MARKER="$RUNNER_TEMP/deploy-mode" sh scripts/production-deploy.sh
+          # The fence is the moment the upload returned, so a cron from the
+          # revision being replaced cannot satisfy the post-upload check.
+          started=$(date +%s%3N)
+          echo "$started" >"$RUNNER_TEMP/deploy-started"
 
       - name: Verify the live revision before calling the deploy successful
         if: steps.mode.outputs.upload == 'true'
@@ -337,7 +339,7 @@ jobs:
           # the first two minutes. The loop stops at the first pass.
           ok=0
           for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            EXPECTED_SHA="$EXPECTED_SHA" DEPLOY_STARTED_MS="$started" \
+            EXPECTED_SHA="$EXPECTED_SHA" DEPLOY_STARTED_MS="$started" NOW_MS="$(date +%s%3N)" \
               sh scripts/collect-production-evidence.sh "$RUNNER_TEMP/after" || true
             rm -rf "$RUNNER_TEMP/evidence"
             mkdir -p "$RUNNER_TEMP/evidence"
