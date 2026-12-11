@@ -2,3 +2,8 @@
 # here and does not add its SQL under migrations/. The following revision
 # adds the file and removes the id from this list. Lines starting with #
 # are ignored.
+#
+# 0016_catalog_revision will add a nullable catalog_revision column to
+# check_history and to incidents. Null means the row was written before
+# the column. This revision does not add that SQL.
+0016_catalog_revision

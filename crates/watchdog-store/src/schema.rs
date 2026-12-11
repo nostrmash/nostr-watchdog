@@ -322,7 +322,11 @@ mod tests {
         for id in forward_compatible_ids() {
             assert!(!MIGRATIONS.iter().any(|(known, _)| *known == id));
         }
-        assert!(forward_compatible_ids().is_empty());
+        assert_eq!(forward_compatible_ids(), ["0016_catalog_revision"]);
+        let mut declared = all();
+        declared.push("0016_catalog_revision".to_string());
+        assert_eq!(schema_status(&declared, &[]), Ok(()));
+        assert_eq!(startup_plan(&declared), Ok(()));
         assert_eq!(SCHEMA_VERSION, "0015_catalog_revisions");
         assert_eq!(startup_plan(&all()), Ok(()));
         let mut unknown = all();
