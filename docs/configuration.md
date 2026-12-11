@@ -235,6 +235,8 @@ Rotation: copy the current JSON to `HEARTBEAT_KEYS_PREVIOUS`, put the new JSON i
 - The node is not running or not ready: `degraded`, not a host-down outage.
 - Known channel, relay, subscription, or service alarms: `degraded`.
 - An unrecognized alarm or a body that does not match the schema: `unknown`.
+- `backendType` of `CASHU` or `BARK`: `degraded`. Those are not Lightning nodes. `LDK`, `LND`, `PHOENIX`, and `CLN` are.
+- `backendType` `LDK` with no `chainDataSourceType`: `degraded`. `electrum`, `esplora`, and `bitcoind` are the accepted chain sources. The chain source address is not stored in the result.
 
 The adapter does not log node internals.
 
@@ -246,5 +248,7 @@ With `BTCPAY_API_KEY`, the Worker also calls `GET /api/v1/server/info`. Create t
 
 - 401 or 403 on server info: `misconfigured`. The instance may still be up.
 - `fullySynched: false`: degraded.
-- A payment processor reported unavailable: degraded.
+- A `BTC-LN` processor reported unavailable: degraded, `lightning_unavailable`.
+- A `BTC-CHAIN` processor reported unavailable: degraded, `chain_unavailable`.
+- An unlabeled processor, or more than one processor, reported unavailable: degraded, `processor_unavailable`.
 - Redirects are not followed. The check never creates an invoice.
