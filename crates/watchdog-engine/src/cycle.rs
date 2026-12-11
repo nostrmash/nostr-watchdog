@@ -412,6 +412,12 @@ async fn apply_probe<S: OperationalStore>(
             )
         })
         .collect::<Vec<_>>();
+    // A publish can land while this probe is in flight. The result belongs to
+    // the monitor that started it. A removed monitor, or one whose target,
+    // interval, or threshold changed, is not written.
+    if !catalog_still_matches(get, monitor) {
+        return Ok(watchdog_store::CommitOutcome { committed: false });
+    }
     let outcome = store
         .commit_check(&CheckCommit {
             monitor_id: &monitor.id,
@@ -426,6 +432,40 @@ async fn apply_probe<S: OperationalStore>(
         })
         .await?;
     Ok(outcome)
+}
+
+fn catalog_still_matches(get: &impl Fn(&str) -> String, started: &MonitorDefinition) -> bool {
+    watchdog_core::catalog::enabled_monitors(get)
+        .into_iter()
+        .find(|monitor| monitor.id == started.id)
+        .is_some_and(|current| {
+            current.kind == started.kind
+                && current.interval_seconds == started.interval_seconds
+                && current.failure_threshold == started.failure_threshold
+                && current.recovery_threshold == started.recovery_threshold
+                && http_target(&current) == http_target(started)
+                && net_target(&current) == net_target(started)
+        })
+}
+
+fn http_target(monitor: &MonitorDefinition) -> Option<(&str, &str)> {
+    monitor
+        .http
+        .as_ref()
+        .map(|http| (http.url_var.as_ref(), http.expected_path.as_ref()))
+}
+
+fn net_target(monitor: &MonitorDefinition) -> Option<String> {
+    match &monitor.net {
+        Some(watchdog_core::domain::NetCheckSpec::Tcp(tcp)) => Some(tcp.address_var.to_string()),
+        Some(watchdog_core::domain::NetCheckSpec::Dns(dns)) => {
+            Some(format!("{} {}", dns.name_var, dns.record_type.as_str()))
+        }
+        Some(watchdog_core::domain::NetCheckSpec::TlsExpiry(tls)) => {
+            Some(tls.address_var.to_string())
+        }
+        None => None,
+    }
 }
 
 fn incident_alerts(
