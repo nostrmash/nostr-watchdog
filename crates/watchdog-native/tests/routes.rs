@@ -723,6 +723,7 @@ async fn the_dashboard_accepts_its_two_tokens_and_rejects_any_other() {
         "/v1/incidents?status=open&limit=100",
         "/v1/incidents?status=closed&limit=20",
         "/v1/outbox/failed",
+        "/v1/outbox/evidence",
     ];
     for path in operator_only {
         assert_eq!(

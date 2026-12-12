@@ -95,7 +95,12 @@ WHERE id = ?3 AND status = 'open' AND (silenced_until IS NULL OR silenced_until 
     /// Incidents, newest first. An empty `?1` matches every status and an empty `?2` every
     /// monitor.
     LIST = "SELECT id, monitor_id, project_id, status, kind, severity, opened_at, closed_at,
-       open_reason, close_reason, reminder_count, acked_at, silenced_until, secondary_paged_at
+       open_reason, close_reason, reminder_count, acked_at, silenced_until, secondary_paged_at,
+       catalog_revision,
+       (SELECT error_class FROM check_history
+        WHERE check_history.monitor_id = incidents.monitor_id
+          AND check_history.checked_at <= incidents.opened_at
+        ORDER BY checked_at DESC LIMIT 1) AS error_class
 FROM incidents
 WHERE (?1 = '' OR status = ?1) AND (?2 = '' OR monitor_id = ?2)
 ORDER BY opened_at DESC, id LIMIT ?3";

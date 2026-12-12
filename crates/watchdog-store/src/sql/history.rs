@@ -46,6 +46,10 @@ WHERE monitor_id = ?1 AND generation = ?6 AND commit_token = ?7";
     RECENT_CHECKS = "SELECT checked_at, status, latency_ms, error_class FROM check_history
 WHERE monitor_id = ?1 AND checked_at < ?2 ORDER BY checked_at DESC LIMIT ?3";
 
+    /// The catalog revision recorded on the newest check that has one.
+    LATEST_REVISION = "SELECT catalog_revision FROM check_history
+WHERE catalog_revision IS NOT NULL ORDER BY checked_at DESC LIMIT 1";
+
     /// Totals over the individual checks of one monitor since `?2`.
     RECENT_TOTALS = "SELECT COUNT(*) AS checks,
        COALESCE(SUM(status = 'healthy'), 0) AS healthy,

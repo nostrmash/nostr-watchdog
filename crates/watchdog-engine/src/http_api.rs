@@ -52,6 +52,10 @@ pub enum ApiRequest {
     FailedOutbox {
         authorization: Option<String>,
     },
+    /// Recent outbox rows and the transport-state words already stored on them.
+    DeliveryEvidence {
+        authorization: Option<String>,
+    },
     ExportDeadLetters {
         authorization: Option<String>,
     },
@@ -254,6 +258,9 @@ where
         } => marmot_diagnostic(store, get, authorization.as_deref(), &project, now).await,
         ApiRequest::FailedOutbox { authorization } => {
             failed(store, get, authorization.as_deref()).await
+        }
+        ApiRequest::DeliveryEvidence { authorization } => {
+            delivery_evidence(store, get, authorization.as_deref()).await
         }
         ApiRequest::ExportDeadLetters { authorization } => {
             export_dead_letters(store, get, authorization.as_deref()).await
@@ -1143,6 +1150,70 @@ async fn export_dead_letters<S: OperationalStore>(
         }
         Err(_) => json_response(503, json!({"error":"outbox_unavailable"})),
     }
+}
+
+/// Words already used for a stored transport result. A published message and an
+/// accepted push trigger stay separate from a failed row, which is a dead letter.
+pub(crate) fn delivery_words(
+    state: &str,
+    message: Option<&str>,
+    push: Option<&str>,
+) -> Vec<&'static str> {
+    use watchdog_core::delivery::{MessageState, PushState};
+    let mut words = Vec::new();
+    match message.and_then(MessageState::parse) {
+        Some(MessageState::RelayAccepted) => words.push("published"),
+        Some(MessageState::Rejected) => words.push("failed"),
+        _ => {}
+    }
+    if push.and_then(PushState::parse) == Some(PushState::RelayAccepted) {
+        words.push("push_trigger_accepted");
+    }
+    if state == DeliveryState::Failed.as_str() {
+        if !words.contains(&"failed") {
+            words.push("failed");
+        }
+        words.push("dead_letter");
+    }
+    if words.is_empty() {
+        if let Some(stored) = DeliveryState::parse(state) {
+            words.push(stored.as_str());
+        }
+    }
+    words
+}
+
+async fn delivery_evidence<S: OperationalStore>(
+    store: &S,
+    get: &impl Fn(&str) -> String,
+    authorization: Option<&str>,
+) -> ApiResponse {
+    if let Some(response) = authorize(get, authorization, false) {
+        return response;
+    }
+    let Ok(rows) = store.list_delivery_evidence().await else {
+        return json_response(503, json!({"error": "outbox_unavailable"}));
+    };
+    json_response(
+        200,
+        json!({
+            "deliveries": rows.iter().map(|row| json!({
+                "id": row.id,
+                "incidentId": row.incident_id,
+                "monitorId": row.monitor_id,
+                "destination": row.destination,
+                "state": row.state,
+                "messageState": row.message_state,
+                "pushState": row.push_state,
+                "updatedAt": row.updated_at,
+                "words": delivery_words(
+                    &row.state,
+                    row.message_state.as_deref(),
+                    row.push_state.as_deref(),
+                ),
+            })).collect::<Vec<_>>(),
+        }),
+    )
 }
 
 async fn failed<S: OperationalStore>(

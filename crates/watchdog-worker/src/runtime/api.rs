@@ -82,6 +82,9 @@ pub(super) async fn api_request(
         (Method::Get, ["v1", "outbox", "failed"]) => {
             Some(ApiRequest::FailedOutbox { authorization })
         }
+        (Method::Get, ["v1", "outbox", "evidence"]) => {
+            Some(ApiRequest::DeliveryEvidence { authorization })
+        }
         (Method::Get, ["v1", "outbox", "dead-letters"]) => {
             Some(ApiRequest::ExportDeadLetters { authorization })
         }
@@ -138,10 +141,14 @@ pub(super) async fn api_request(
                 project,
             })
         }
-        (Method::Get, ["v1", "outbox", id]) if *id != "failed" => Some(ApiRequest::Alert {
-            authorization,
-            id: (*id).to_string(),
-        }),
+        (Method::Get, ["v1", "outbox", id])
+            if !matches!(*id, "failed" | "evidence" | "dead-letters") =>
+        {
+            Some(ApiRequest::Alert {
+                authorization,
+                id: (*id).to_string(),
+            })
+        }
         (Method::Get, ["a", token]) => Some(ApiRequest::AckLink {
             token: (*token).to_string(),
             post: false,

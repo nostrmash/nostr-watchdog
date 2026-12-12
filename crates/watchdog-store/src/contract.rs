@@ -8,10 +8,10 @@ use watchdog_core::domain::{AlertDraft, Destination};
 use watchdog_core::status::{StatusSnapshot, VendorView};
 
 use crate::model::{
-    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, FailedAlert,
-    HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
+    CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, DeliveryEvidence,
+    FailedAlert, HeartbeatStored, HeartbeatWrite, IncidentRecord, LoadedMemory, MaintenanceWindow,
     MarmotProjectRow, MetricsSnapshot, MonitorGauge, OnboardReceipt, OutboxRow, RetryMode,
-    StoreError, UpstreamRow, VersionRow,
+    SchedulerReport, StoreError, UpstreamRow, VersionRow,
 };
 use crate::request::{
     CheckCommit, Completion, DeliveryFinish, HeartbeatReport, IncidentFilter, OutboxClaim,
@@ -106,6 +106,10 @@ pub trait OperationalStore {
         silence_until: Option<i64>,
     ) -> Result<Option<(String, bool)>, StoreError>;
     async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError>;
+    /// Recent outbox rows, newest first, without payload text.
+    async fn list_delivery_evidence(&self) -> Result<Vec<DeliveryEvidence>, StoreError>;
+    /// The check scheduler's last success and the catalog revision on the newest check.
+    async fn scheduler_report(&self) -> Result<SchedulerReport, StoreError>;
     async fn latest_outbox_state(
         &self,
         destination: &str,

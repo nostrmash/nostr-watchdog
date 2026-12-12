@@ -347,6 +347,26 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    pub fn list_delivery_evidence(&self) -> Result<Vec<crate::DeliveryEvidence>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(sql::outbox::LIST_EVIDENCE)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::DeliveryEvidence {
+                    id: row.get(0)?,
+                    incident_id: row.get(1)?,
+                    monitor_id: row.get(2)?,
+                    destination: row.get(3)?,
+                    state: row.get(4)?,
+                    message_state: row.get(5)?,
+                    push_state: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(sql::outbox::LIST_FAILED)?;
