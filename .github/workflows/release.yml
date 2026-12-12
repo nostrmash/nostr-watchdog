@@ -150,6 +150,10 @@ jobs:
       contents: write
       packages: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -184,6 +188,5 @@ jobs:
             dist/watchdog-linux-arm64/watchdog-linux-arm64.sha256 > SHA256SUMS
           cp dist/watchdog-linux-amd64/watchdog-linux-amd64.tar.gz \
             dist/watchdog-linux-arm64/watchdog-linux-arm64.tar.gz .
-          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --notes-file "$RUNNER_TEMP/notes.md" \
+          sh scripts/publish-github-release.sh "$RELEASE_TAG" "$RUNNER_TEMP/notes.md" \
             watchdog-linux-amd64.tar.gz watchdog-linux-arm64.tar.gz SHA256SUMS IMAGE-INSPECT

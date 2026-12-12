@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Update an existing GitHub release for a tag, including a draft, by uploading the archives and replacing the notes. `gh release create --verify-tag` runs only when that tag has no release. The command does not publish a draft. The image jobs still check out the tagged commit.
 - Add Discord and ntfy webhook presets. Discord receives `{"content": ...}`. ntfy receives the message as plain text with a priority. Neither preset creates a payment or sends a production test by itself.
 - Add a `nostr_relay` check that reads the relay's NIP-11 document over HTTPS. `wss` is accepted and `ws` is rejected. A failed connection is not reported as a bad document. The check does not subscribe or publish.
 - Add a `blossom` check that fetches one blob and compares its SHA-256. A missing blob and a digest mismatch are different results. The check does not upload or delete a blob.
