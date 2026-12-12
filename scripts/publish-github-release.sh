@@ -1,7 +1,10 @@
 #!/bin/sh
-# Attach archives to a GitHub release for this tag, including a draft.
-# Create the release only when the tag has none.
-# A draft stays a draft: this script never passes a flag that publishes one.
+# Attach archives to the GitHub release for this tag.
+# A draft may be replaced, because a retry of an unpublished release is the
+# same release. A published release is not passed --clobber: an asset that is
+# already there is left alone, and a missing one is uploaded only as a new
+# name. This script never publishes a draft. The caller does that after the
+# image and checksum checks, with publish-draft-release.sh.
 set -eu
 
 tag=${1:?tag}
@@ -13,7 +16,7 @@ if [ "$#" -eq 0 ]; then
 fi
 for arg in "$@"; do
   case "$arg" in
-    --draft|--draft=*|--latest|--latest=*|--prerelease|--prerelease=*)
+    --draft|--draft=*|--latest|--latest=*|--prerelease|--prerelease=*|--clobber)
       echo "refusing a flag that changes whether a release is a draft" >&2
       exit 1
       ;;
@@ -24,37 +27,42 @@ if [ ! -f "$notes" ]; then
   echo "notes file is missing" >&2
   exit 1
 fi
-
+root=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 payload=$(gh api --paginate "repos/${repo}/releases?per_page=100")
 if [ -z "$payload" ]; then
   echo "the release list was empty" >&2
   exit 1
 fi
-found=$(printf '%s' "$payload" | python3 -c '
-import json, sys
-tag = sys.argv[1]
-raw = sys.stdin.read()
-dec = json.JSONDecoder()
-index = 0
-count = 0
-while index < len(raw):
-    while index < len(raw) and raw[index].isspace():
-        index += 1
-    if index >= len(raw):
-        break
-    value, end = dec.raw_decode(raw, index)
-    index = end
-    rows = value if isinstance(value, list) else [value]
-    for row in rows:
-        if isinstance(row, dict) and row.get("tag_name") == tag:
-            count += 1
-print(count)
-' "$tag")
-
-if [ "$found" != "0" ]; then
-  gh release upload "$tag" --repo "$repo" --clobber "$@"
-  gh release edit "$tag" --repo "$repo" --title "$tag" --notes-file "$notes"
-else
-  gh release create "$tag" --verify-tag --title "$tag" --repo "$repo" \
-    --notes-file "$notes" "$@"
-fi
+plan=$(printf '%s' "$payload" | python3 "$root/classify-release.py" "$tag" "$@")
+action=$(printf '%s\n' "$plan" | awk 'NR == 1 { print; exit }')
+case "$action" in
+  missing)
+    # Stay a draft until publish-draft-release.sh runs after the last check.
+    gh release create "$tag" --draft --verify-tag --title "$tag" --repo "$repo" \
+      --notes-file "$notes" "$@"
+    ;;
+  draft)
+    gh release upload "$tag" --repo "$repo" --clobber "$@"
+    gh release edit "$tag" --repo "$repo" --title "$tag" --notes-file "$notes"
+    ;;
+  published)
+    for path in "$@"; do
+      name=$(basename "$path")
+      kind=$(printf '%s\n' "$plan" | awk -v name="$name" '$2 == name { print $1; exit }')
+      case "$kind" in
+        skip) ;;
+        upload)
+          gh release upload "$tag" --repo "$repo" "$path"
+          ;;
+        *)
+          echo "no plan for $name" >&2
+          exit 1
+          ;;
+      esac
+    done
+    ;;
+  *)
+    echo "unexpected release state" >&2
+    exit 1
+    ;;
+esac

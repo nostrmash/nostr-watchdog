@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
   actions: read
+# One publication at a time. A second run waits, then sees the published
+# release and does not replace its manifest or its assets.
+concurrency:
+  group: release-image
+  cancel-in-progress: false
 jobs:
   qualify:
     runs-on: ubuntu-latest
@@ -60,6 +65,11 @@ jobs:
           test "$decision" = "accept $sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "qualified $RELEASE_TAG at $sha"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tagged-changelog
+          path: CHANGELOG.md
+          if-no-files-found: error
 
   image:
     needs: qualify
@@ -84,6 +94,11 @@ jobs:
           ref: ${{ needs.qualify.outputs.sha }}
       - name: Refuse a checkout that is not the qualified commit
         run: test "$(git rev-parse HEAD)" = "${{ needs.qualify.outputs.sha }}"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          sparse-checkout: scripts
       - name: Build and smoke-test this architecture
         env:
           ARCH: ${{ matrix.arch }}
@@ -133,13 +148,18 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE"
+          push_log=$(mktemp)
+          docker push "$IMAGE" | tee "$push_log"
+          inspect_log=$(mktemp)
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" >"$inspect_log"
+          sh trusted/scripts/record-image-digest.sh "$IMAGE" "$push_log" "$inspect_log" "watchdog-linux-${ARCH}.digest"
       - uses: actions/upload-artifact@v4
         with:
           name: watchdog-linux-${{ matrix.arch }}
           path: |
             watchdog-linux-${{ matrix.arch }}.tar.gz
             watchdog-linux-${{ matrix.arch }}.sha256
+            watchdog-linux-${{ matrix.arch }}.digest
           if-no-files-found: error
 
   publish:
@@ -167,26 +187,29 @@ jobs:
           version="${RELEASE_TAG#v}"
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker manifest create "${repo}:${version}" \
-            "${repo}:${version}-amd64" \
-            "${repo}:${version}-arm64"
-          docker manifest push "${repo}:${version}"
-          docker manifest create "${repo}:${RELEASE_TAG}" \
-            "${repo}:${version}-amd64" \
-            "${repo}:${version}-arm64"
-          docker manifest push "${repo}:${RELEASE_TAG}"
-          docker buildx imagetools inspect "${repo}:${version}" | tee IMAGE-INSPECT
-          {
-            echo "Watchdog ${RELEASE_TAG}"
-            echo
-            echo "Commit: ${RELEASE_SHA}"
-            echo "Image: ${repo}:${version}"
-            echo "Architectures: linux/amd64 and linux/arm64, one manifest."
-            echo "v0.3.0 keeps its historical nostr-watchdog artifact names and is not republished."
-          } >"$RUNNER_TEMP/notes.md"
+          # The changelog was uploaded from the tag checkout. This job's
+          # checkout is the workflow commit and does not supply the notes.
+          test -f dist/tagged-changelog/CHANGELOG.md
           cat dist/watchdog-linux-amd64/watchdog-linux-amd64.sha256 \
             dist/watchdog-linux-arm64/watchdog-linux-arm64.sha256 > SHA256SUMS
           cp dist/watchdog-linux-amd64/watchdog-linux-amd64.tar.gz \
             dist/watchdog-linux-arm64/watchdog-linux-arm64.tar.gz .
+          sha256sum -c SHA256SUMS
+          amd=dist/watchdog-linux-amd64/watchdog-linux-amd64.digest
+          arm=dist/watchdog-linux-arm64/watchdog-linux-arm64.digest
+          target=$(sh scripts/release-target.sh "$RELEASE_TAG")
+          if [ "$target" = "published" ]; then
+            sh scripts/assemble-release-manifest.sh --check-only \
+              "$repo" "$version" "$RELEASE_TAG" "$RELEASE_SHA" "$amd" "$arm" IMAGE-INSPECT
+          else
+            sh scripts/assemble-release-manifest.sh \
+              "$repo" "$version" "$RELEASE_TAG" "$RELEASE_SHA" "$amd" "$arm" IMAGE-INSPECT
+          fi
+          sh scripts/release-notes.sh dist/tagged-changelog/CHANGELOG.md \
+            "$RELEASE_TAG" "$RELEASE_SHA" "${repo}:${version}" "$amd" "$arm" \
+            >"$RUNNER_TEMP/notes.md"
           sh scripts/publish-github-release.sh "$RELEASE_TAG" "$RUNNER_TEMP/notes.md" \
             watchdog-linux-amd64.tar.gz watchdog-linux-arm64.tar.gz SHA256SUMS IMAGE-INSPECT
+          sh scripts/assemble-release-manifest.sh --check-only \
+            "$repo" "$version" "$RELEASE_TAG" "$RELEASE_SHA" "$amd" "$arm" IMAGE-INSPECT
+          sh scripts/publish-draft-release.sh "$RELEASE_TAG"

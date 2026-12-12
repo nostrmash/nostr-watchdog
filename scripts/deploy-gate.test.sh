@@ -159,5 +159,8 @@ fi
 grep -q 'OPERATOR_TOKEN=${OPERATOR_TOKEN}' .github/workflows/release.yml
 
 sh scripts/publish-github-release.test.sh
+sh scripts/release-notes.test.sh
+sh scripts/assemble-release-manifest.test.sh
+sh scripts/record-image-digest.test.sh
 
 echo "deploy gate ok"
