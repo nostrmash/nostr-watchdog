@@ -376,6 +376,10 @@ pub enum CheckKind {
     Btcpay,
     /// Public NostrMash readiness, then the iOS Primal cache socket.
     PrimalWs,
+    /// The relay's NIP-11 information document. This is not a subscription.
+    NostrRelay,
+    /// A known Blossom blob, checked by SHA-256.
+    Blossom,
 }
 
 impl CheckKind {
@@ -391,6 +395,8 @@ impl CheckKind {
             Self::AlbyHub => "alby_hub",
             Self::Btcpay => "btcpay",
             Self::PrimalWs => "primal_ws",
+            Self::NostrRelay => "nostr_relay",
+            Self::Blossom => "blossom",
         }
     }
 }
@@ -647,6 +653,24 @@ pub struct HttpCheckSpec {
     pub max_latency_ms: Option<i64>,
 }
 
+/// A NIP-11 check. The URL comes from `url_var` and must be `wss` or `https`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NostrRelaySpec {
+    pub url_var: Label,
+    /// NIP numbers the information document must advertise.
+    pub require_nips: Vec<u64>,
+    /// A passing document slower than this is degraded.
+    pub max_latency_ms: Option<i64>,
+}
+
+/// A Blossom blob check. `sha256_var` names the expected digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlossomSpec {
+    pub url_var: Label,
+    pub sha256_var: Label,
+    pub max_bytes: usize,
+}
+
 /// What a `tcp`, `dns` or `tls_expiry` check looks at. The address or name
 /// itself comes from the deployment's configuration, as a probe URL does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,6 +795,10 @@ pub struct MonitorDefinition {
     pub http: Option<HttpCheckSpec>,
     /// Set for the `tcp`, `dns` and `tls_expiry` kinds.
     pub net: Option<NetCheckSpec>,
+    /// Set for `nostr_relay`.
+    pub nostr: Option<NostrRelaySpec>,
+    /// Set for `blossom`.
+    pub blossom: Option<BlossomSpec>,
     pub version_vendor: Option<VendorId>,
     /// Whether the public status page may show this monitor.
     pub public: bool,
