@@ -158,4 +158,6 @@ if grep -Eq -- '-e OPERATOR_TOKEN( |\\|$)' .github/workflows/release.yml; then
 fi
 grep -q 'OPERATOR_TOKEN=${OPERATOR_TOKEN}' .github/workflows/release.yml
 
+sh scripts/publish-github-release.test.sh
+
 echo "deploy gate ok"
