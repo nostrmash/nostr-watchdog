@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Update an existing GitHub release for a tag, including a draft, by uploading the archives and replacing the notes. `gh release create --verify-tag` runs only when that tag has no release. The command does not publish a draft. The image jobs still check out the tagged commit.
 - Send an optional email copy of an alert. A project opts in with `NOTIFY_<PROJECT>_EMAIL`. The message is submitted to `EMAIL_SUBMIT_URL`, retried from the outbox, and a failure is recorded without the mailbox or the submission token.
 - Keep a GitHub token, an `nsec`, and an authorization header out of vendor state. A failed feed stores a status class. A credential-shaped etag or feed document is not written.
 - Add Discord and ntfy webhook presets. Discord receives `{"content": ...}`. ntfy receives the message as plain text with a priority. Neither preset creates a payment or sends a production test by itself.
