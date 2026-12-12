@@ -133,6 +133,10 @@ WHERE id = ?2 AND state = 'failed'";
     /// The most recent failed rows.
     LIST_FAILED = "SELECT id, monitor_id, destination, last_error FROM alert_outbox WHERE state = 'failed' ORDER BY updated_at DESC LIMIT 50";
 
+    /// Recent delivery rows without payload text, newest first.
+    LIST_EVIDENCE = "SELECT id, incident_id, monitor_id, destination, state, message_state, push_state, updated_at
+FROM alert_outbox ORDER BY updated_at DESC LIMIT 40";
+
     /// The newest row for one destination. The error text is classified by the
     /// caller and is not returned to an operator export.
     LATEST_DESTINATION = "SELECT state, last_error FROM alert_outbox WHERE destination = ?1 ORDER BY updated_at DESC LIMIT 1";

@@ -401,6 +401,9 @@ async fn the_overview_lists_every_monitor_with_its_state() {
     assert_eq!(body["monitoringEnabled"], true);
     assert_eq!(body["alertsEnabled"], false);
     assert_eq!(body["recording"], true);
+    assert_eq!(body["scheduler"]["state"], "fresh");
+    assert!(body["scheduler"]["catalogRevision"].is_null());
+    assert!(body["scheduler"]["headRevision"].is_null());
     assert_eq!(
         body["projects"],
         json!([{"id": "shop", "name": "Shop"}, {"id": "billing", "name": "Billing"}])

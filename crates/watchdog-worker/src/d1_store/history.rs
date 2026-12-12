@@ -5,7 +5,7 @@ use watchdog_core::status::RunView;
 use watchdog_store::sql;
 use watchdog_store::{
     CheckSample, CheckTotals, DayTotals, IncidentFilter, IncidentRecord, LabelledCount,
-    MetricsSnapshot, MonitorGauge, StoreError,
+    MetricsSnapshot, MonitorGauge, SchedulerReport, StoreError,
 };
 
 use super::{as_i64, as_opt_i64, as_text, number, text, D1Store};
@@ -163,8 +163,26 @@ impl D1Store<'_> {
                 acked_at: as_opt_i64(&row["acked_at"]),
                 silenced_until: as_opt_i64(&row["silenced_until"]),
                 secondary_paged_at: as_opt_i64(&row["secondary_paged_at"]),
+                catalog_revision: as_opt_i64(&row["catalog_revision"]),
+                error_class: optional_string(&row["error_class"]),
             })
             .collect())
+    }
+
+    pub(crate) async fn scheduler_report(&self) -> Result<SchedulerReport, StoreError> {
+        let run = self.first(sql::status::CHECK_SCHEDULER, &[]).await?;
+        let revision = self.first(sql::history::LATEST_REVISION, &[]).await?;
+        Ok(SchedulerReport {
+            success_at: run
+                .as_ref()
+                .and_then(|row| as_opt_i64(&row["last_success_at"])),
+            error: run
+                .as_ref()
+                .and_then(|row| row["last_error"].as_str().map(str::to_string)),
+            ran_revision: revision
+                .as_ref()
+                .and_then(|row| as_opt_i64(&row["catalog_revision"])),
+        })
     }
 
     pub(crate) async fn metrics(&self) -> Result<MetricsSnapshot, StoreError> {

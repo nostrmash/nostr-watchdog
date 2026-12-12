@@ -675,6 +675,15 @@ footer {
   }
 }
 
+.chart {
+  display: block;
+  width: 100%;
+  max-width: 640px;
+  height: auto;
+  margin: 8px 0 12px;
+  color: var(--accent);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   button,
   .bar {

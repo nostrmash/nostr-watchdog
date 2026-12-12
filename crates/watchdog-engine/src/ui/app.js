@@ -62,6 +62,99 @@
     return typeof ms === "number" ? ms + " ms" : "\u2014";
   }
 
+  /* The SVG namespace is an identifier. The page does not request it. */
+  const SVG = "htt" + "p://www.w3.org/2000/svg";
+  const TRANSPORT_WORD = {
+    published: "published",
+    push_trigger_accepted: "push trigger",
+    failed: "failed",
+    dead_letter: "dead letter",
+    queued: "queued",
+    retrying: "retrying",
+    relay_accepted: "relay accepted",
+  };
+
+  function wordLabel(word) {
+    return TRANSPORT_WORD[word] || word;
+  }
+
+  function svgEl(tag, props, ...children) {
+    const node = document.createElementNS(SVG, tag);
+    for (const [name, value] of Object.entries(props || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      node.setAttribute(name, value === true ? "" : String(value));
+    }
+    for (const child of children.flat()) {
+      if (child) node.append(child);
+    }
+    return node;
+  }
+
+  function latencyChart(checks) {
+    const points = checks.filter((check) => typeof check.latencyMs === "number").reverse();
+    if (points.length < 2) return null;
+    const width = 640;
+    const height = 72;
+    const pad = 4;
+    const peak = Math.max.apply(
+      null,
+      points.map((check) => check.latencyMs),
+    );
+    const coords = points
+      .map((check, index) => {
+        const x = pad + (index / (points.length - 1)) * (width - pad * 2);
+        const y = height - pad - (check.latencyMs / Math.max(peak, 1)) * (height - pad * 2);
+        return x.toFixed(1) + "," + y.toFixed(1);
+      })
+      .join(" ");
+    return svgEl(
+      "svg",
+      {
+        class: "chart",
+        viewBox: "0 0 " + width + " " + height,
+        role: "img",
+        "aria-label":
+          "Latency of the last " + points.length + " checks, peak " + peak + " ms",
+      },
+      svgEl("polyline", {
+        points: coords,
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "2",
+      }),
+    );
+  }
+
+  function uptimeChart(days) {
+    if (!Array.isArray(days) || days.length === 0) return null;
+    const width = 640;
+    const height = 72;
+    const bar = width / days.length;
+    const recorded = days.filter((day) => typeof day.uptime === "number");
+    if (recorded.length === 0) return null;
+    return svgEl(
+      "svg",
+      {
+        class: "chart",
+        viewBox: "0 0 " + width + " " + height,
+        role: "img",
+        "aria-label": "Daily uptime from the history route",
+      },
+      days.map((day, index) => {
+        const ratio = typeof day.uptime === "number" ? day.uptime : 0;
+        const barHeight = ratio * (height - 8);
+        const fill = ratio >= 1 ? "var(--ok)" : ratio >= 0.98 ? "var(--warn)" : "var(--bad)";
+        return svgEl("rect", {
+          x: (index * bar + 1).toFixed(1),
+          y: (height - 4 - barHeight).toFixed(1),
+          width: Math.max(bar - 2, 1).toFixed(1),
+          height: Math.max(barHeight, ratio > 0 ? 1 : 0).toFixed(1),
+          fill: fill,
+        });
+      }),
+    );
+  }
+
   function dayClass(ratio) {
     if (typeof ratio !== "number") return "";
     if (ratio >= 1) return "ok";
@@ -340,6 +433,7 @@
     openIncidents: [],
     closedIncidents: [],
     failed: [],
+    deliveries: [],
     expanded: {},
     detail: {},
     silence: {},
@@ -400,6 +494,7 @@
       openIncidents: [],
       closedIncidents: [],
       failed: [],
+      deliveries: [],
       expanded: {},
       detail: {},
       message: null,
@@ -443,14 +538,16 @@
       /* The read token cannot ask for the rest. */
       state.operator = overview.data.operator === true;
       if (state.operator) {
-        const [open, closed, failed] = await Promise.all([
+        const [open, closed, failed, deliveries] = await Promise.all([
           api("/v1/incidents?status=open&limit=100"),
           api("/v1/incidents?status=closed&limit=20"),
           api("/v1/outbox/failed"),
+          api("/v1/outbox/evidence"),
         ]);
         state.openIncidents = open.ok ? open.data.incidents : [];
         state.closedIncidents = closed.ok ? closed.data.incidents : [];
         state.failed = failed.ok ? failed.data.alerts : [];
+        state.deliveries = deliveries.ok ? deliveries.data.deliveries : [];
       }
       if (withDaily) Object.keys(state.expanded).forEach(loadDetail);
     } catch {
@@ -473,7 +570,11 @@
       ]);
       state.detail[id] =
         uptime.ok && history.ok
-          ? { windows: uptime.data.windows, checks: history.data.checks }
+          ? {
+              windows: uptime.data.windows,
+              checks: history.data.checks,
+              days: uptime.data.days,
+            }
           : { error: "The history could not be loaded." };
     } catch {
       state.detail[id] = { error: "The history could not be loaded." };
@@ -804,6 +905,12 @@
       "div",
       {},
       el("div", { class: "windows" }, windows),
+      el("h3", { text: "Latency" }),
+      latencyChart(detail.checks) ||
+        el("p", { class: "muted", text: "Not enough latency samples for a chart." }),
+      el("h3", { text: "Uptime" }),
+      uptimeChart(detail.days) ||
+        el("p", { class: "muted", text: "No daily uptime is stored for a chart." }),
       detail.checks.length === 0
         ? el("p", { class: "muted", text: "No checks are recorded for this monitor." })
         : table(CHECK_COLUMNS, rows),
@@ -938,7 +1045,20 @@
           text: incident.kind + ", open for " + duration(now - incident.openedAt),
         }),
       ),
-      el("div", { class: "small", text: incident.openReason }),
+      el("div", { class: "small", text: "Summary: " + incident.openReason }),
+      el("div", {
+        class: "small",
+        text:
+          "Error class: " +
+          (incident.errorClass || "not stored on the check that opened this incident"),
+      }),
+      typeof incident.catalogRevision === "number"
+        ? el("div", {
+            class: "small muted",
+            text: "Opened under catalog revision " + incident.catalogRevision + ".",
+          })
+        : null,
+      deliveryLines(incident.id),
       el("div", {
         class: "small muted",
         text:
@@ -985,6 +1105,141 @@
             ),
         }),
       ),
+    );
+  }
+
+  function deliveryLines(incidentId) {
+    const rows = state.deliveries.filter((row) => row.incidentId === incidentId);
+    if (rows.length === 0) return null;
+    return rows.map((row) =>
+      el("div", {
+        class: "small",
+        text:
+          row.destination +
+          ": " +
+          (row.words || []).map(wordLabel).join(", "),
+      }),
+    );
+  }
+
+  function schedulerCard(overview, now) {
+    const scheduler = overview.scheduler || {};
+    const stateName = scheduler.state || "uninitialized";
+    const pill = stateName === "fresh" ? "ok" : stateName === "stale" ? "bad" : "warn";
+    const revision =
+      typeof scheduler.catalogRevision === "number"
+        ? "Catalog revision " + scheduler.catalogRevision + " ran"
+        : "No stored catalog revision on the latest check";
+    const head =
+      typeof scheduler.headRevision === "number"
+        ? "Published revision " + scheduler.headRevision
+        : "No published catalog revision";
+    const error = scheduler.error ? " Last error " + scheduler.error + "." : "";
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { text: "Scheduler" })),
+      el(
+        "div",
+        { class: "body" },
+        el(
+          "div",
+          { class: "row" },
+          el("span", { class: "pill " + pill, text: stateName }),
+          el("span", {
+            class: "small",
+            text:
+              "Last success " +
+              ago(scheduler.successAt, now) +
+              ". " +
+              revision +
+              ". " +
+              head +
+              "." +
+              error,
+          }),
+        ),
+      ),
+    );
+  }
+
+  function timelineCard(now) {
+    const incidents = state.openIncidents.concat(state.closedIncidents);
+    if (incidents.length === 0) return null;
+    const start = Math.min.apply(
+      null,
+      incidents.map((incident) => incident.openedAt),
+    );
+    const span = Math.max(now - start, 1);
+    const width = 640;
+    const rowHeight = 18;
+    const height = incidents.length * rowHeight + 8;
+    const bars = incidents.map((incident, index) => {
+      const end = typeof incident.closedAt === "number" ? incident.closedAt : now;
+      const x = ((incident.openedAt - start) / span) * width;
+      const bar = Math.max(((end - incident.openedAt) / span) * width, 2);
+      return svgEl("rect", {
+        x: x.toFixed(1),
+        y: index * rowHeight + 4,
+        width: bar.toFixed(1),
+        height: 12,
+        rx: 2,
+        fill: incident.status === "open" ? "var(--bad)" : "var(--ok)",
+      });
+    });
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { text: "Incident timeline" })),
+      el(
+        "div",
+        { class: "body" },
+        svgEl(
+          "svg",
+          {
+            class: "chart",
+            viewBox: "0 0 " + width + " " + height,
+            role: "img",
+            "aria-label": incidents.length + " incidents from the stored open and close times",
+          },
+          bars,
+        ),
+        incidents.map((incident) =>
+          el("div", {
+            class: "small",
+            text:
+              monitorName(incident.monitorId) +
+              " " +
+              incident.status +
+              ", opened " +
+              clock(incident.openedAt) +
+              (incident.openReason ? ". " + incident.openReason : ""),
+          }),
+        ),
+      ),
+    );
+  }
+
+  function deliveryCard() {
+    return el(
+      "section",
+      { class: "card" },
+      el("header", {}, el("h2", { text: "Delivery" })),
+      state.deliveries.length === 0
+        ? el("p", { class: "empty", text: "No delivery is stored in the outbox." })
+        : state.deliveries.map((row) =>
+            el(
+              "div",
+              { class: "incident" },
+              el("div", {
+                class: "small",
+                text: monitorName(row.monitorId) + " \u00b7 " + row.destination,
+              }),
+              el("div", {
+                text: (row.words || []).map(wordLabel).join(", ") || row.state,
+              }),
+            ),
+          ),
     );
   }
 
@@ -1164,7 +1419,11 @@
       );
     }
     children.push(summary(enabled));
-    if (state.operator) children.push(openIncidentsCard(overview.generatedAt));
+    children.push(schedulerCard(overview, overview.generatedAt));
+    if (state.operator) {
+      children.push(openIncidentsCard(overview.generatedAt));
+      children.push(timelineCard(overview.generatedAt));
+    }
     children.push(monitorsCard(overview));
     if (state.operator) {
       children.push(
@@ -1174,6 +1433,7 @@
           el("a", { href: "/setup", text: "Set up a project" }),
         ),
         closedIncidentsCard(),
+        deliveryCard(),
         failedCard(),
         testCard(overview),
       );

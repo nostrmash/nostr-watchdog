@@ -265,6 +265,8 @@ pub(crate) async fn incidents<S: OperationalStore>(
                 "ackedAt": incident.acked_at,
                 "silencedUntil": incident.silenced_until,
                 "secondaryPagedAt": incident.secondary_paged_at,
+                "catalogRevision": incident.catalog_revision,
+                "errorClass": incident.error_class,
             })
         })
         .collect();

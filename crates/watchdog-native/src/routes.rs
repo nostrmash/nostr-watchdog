@@ -32,6 +32,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/diagnostics/marmot", get(marmot))
         .route("/v1/diagnostics/relays", get(relays))
         .route("/v1/outbox/failed", get(failed))
+        .route("/v1/outbox/evidence", get(delivery_evidence))
         .route("/v1/outbox/dead-letters", get(dead_letters))
         .route("/v1/outbox/{id}", get(alert_status))
         .route("/v1/outbox/{id}/ack", post(ack_alert))
@@ -736,6 +737,24 @@ async fn dead_letters(
     let response = dispatch(
         &state,
         ApiRequest::ExportDeadLetters {
+            authorization: header(&headers, "authorization"),
+        },
+        None,
+    )
+    .await;
+    (
+        StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(response.body),
+    )
+}
+
+async fn delivery_evidence(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let response = dispatch(
+        &state,
+        ApiRequest::DeliveryEvidence {
             authorization: header(&headers, "authorization"),
         },
         None,

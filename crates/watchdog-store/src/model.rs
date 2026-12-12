@@ -84,6 +84,28 @@ pub struct FailedAlert {
     pub last_error: Option<String>,
 }
 
+/// One outbox row the dashboard can show. The payload is not included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryEvidence {
+    pub id: String,
+    pub incident_id: Option<String>,
+    pub monitor_id: String,
+    pub destination: String,
+    pub state: String,
+    pub message_state: Option<String>,
+    pub push_state: Option<String>,
+    pub updated_at: i64,
+}
+
+/// The check scheduler's last success and the catalog revision recorded on
+/// the newest check. `ran_revision` is absent when no check stored one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerReport {
+    pub success_at: Option<i64>,
+    pub error: Option<String>,
+    pub ran_revision: Option<i64>,
+}
+
 /// A failed outbox row reduced to operational counters. No payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeadLetterExport {
@@ -334,6 +356,10 @@ pub struct IncidentRecord {
     pub silenced_until: Option<i64>,
     /// When the project's secondary route was paged for this incident.
     pub secondary_paged_at: Option<i64>,
+    /// The catalog revision stored when the incident opened. Absent on older rows.
+    pub catalog_revision: Option<i64>,
+    /// The error class of the check at or before `opened_at`. Absent when no check was stored.
+    pub error_class: Option<String>,
 }
 
 /// A time during which one monitor is not checked.

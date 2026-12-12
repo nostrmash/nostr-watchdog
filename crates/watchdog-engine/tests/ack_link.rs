@@ -4,7 +4,9 @@ use rusqlite::Connection;
 use watchdog_core::ack_link::{self, issue};
 use watchdog_core::clock::ManualClock;
 use watchdog_core::settings::load_settings;
-use watchdog_engine::{handle, ApiRequest, Engine, Notifier};
+use watchdog_engine::{
+    handle, run_check_cycle, ApiRequest, Engine, HttpClient, Notifier, ProbeRequest, ProbeResponse,
+};
 use watchdog_store::SqliteStore;
 
 const SECRET: &str = "ack-link-test-secret";
@@ -120,7 +122,21 @@ async fn get_does_not_acknowledge_and_a_post_works_once_for_one_incident() {
 
     let posted = call(&store, &token_a, true, NOW).await;
     assert_eq!(posted.status, 200);
-    assert!(!html(&posted).contains("<form"));
+    let confirmation = html(&posted);
+    assert!(!confirmation.contains("<form"));
+    assert!(!confirmation.contains("src="));
+    assert!(!confirmation.contains("http"));
+    assert!(!confirmation.contains("<script"));
+    assert!(!confirmation.contains("url("));
+    assert!(!confirmation.contains(SECRET));
+    assert_eq!(
+        posted
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "referrer-policy")
+            .map(|(_, value)| value.as_str()),
+        Some("no-referrer")
+    );
     assert_eq!(acked_at(&sql, "inc_a"), Some(NOW));
     assert!(acked_at(&sql, "inc_b").is_none());
 
@@ -132,6 +148,9 @@ async fn get_does_not_acknowledge_and_a_post_works_once_for_one_incident() {
     assert_eq!(other.status, 200);
     assert_eq!(acked_at(&sql, "inc_b"), Some(NOW));
 
+    let closed_get = call(&store, &token_closed, false, NOW).await;
+    assert_eq!(closed_get.status, 410);
+    assert!(acked_at(&sql, "inc_closed").is_none());
     let closed = call(&store, &token_closed, true, NOW).await;
     assert_eq!(closed.status, 409);
     assert!(acked_at(&sql, "inc_closed").is_none());
@@ -166,4 +185,88 @@ async fn the_link_is_absent_until_a_base_and_a_secret_are_configured() {
         NOW,
     )
     .is_none());
+}
+
+fn route_get(key: &str) -> String {
+    match key {
+        "ENABLE_SFS_WEB" => "true".into(),
+        "SFS_WEB_READY_URL" => "https://sfs.example/healthcheck".into(),
+        "ENABLE_MARMOT" => "true".into(),
+        "ENABLE_NIP17" => "true".into(),
+        "ACK_LINK_BASE" => "https://watchdog.example".into(),
+        "ACK_LINK_SECRET" => SECRET.into(),
+        "TELEGRAM_CHAT_IDS" => r#"{"smartflowsocial":"4242"}"#.into(),
+        "WEBHOOKS" => {
+            r#"{"smartflowsocial":{"url":"https://hooks.slack.com/services/T/B/first","format":"slack"}}"#
+                .into()
+        }
+        _ => String::new(),
+    }
+}
+
+struct Down;
+
+impl HttpClient for Down {
+    async fn send(&self, _: ProbeRequest) -> Result<ProbeResponse, String> {
+        Ok(ProbeResponse {
+            status: 500,
+            headers: Default::default(),
+            body: b"{}".to_vec(),
+            too_large: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn marmot_nip17_telegram_and_webhook_include_the_link_when_it_is_configured() {
+    let dir = std::env::temp_dir().join(format!("watchdog-ack-routes-{}", uuid::Uuid::new_v4()));
+    let file = dir.join("test.sqlite");
+    let store = SqliteStore::open(&file).unwrap();
+    let sql = Connection::open(&file).unwrap();
+    let settings = load_settings(route_get);
+    for step in 0..2 {
+        let now = NOW + step * 61_000;
+        run_check_cycle(
+            &Engine {
+                store: &store,
+                settings: &settings,
+                get: &route_get,
+                notifier: &Quiet,
+                clock: &ManualClock::new(now),
+            },
+            &Down,
+            now,
+            now + 30_000,
+        )
+        .await
+        .unwrap();
+    }
+    let mut rows = Vec::new();
+    let mut stmt = sql
+        .prepare("SELECT destination, payload_text FROM alert_outbox")
+        .unwrap();
+    for row in stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+    {
+        rows.push(row.unwrap());
+    }
+    for destination in ["marmot", "nostr", "telegram", "webhook"] {
+        let text = rows
+            .iter()
+            .find(|(name, _)| name == destination)
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_else(|| panic!("{destination} was not queued: {rows:?}"));
+        assert!(
+            text.contains("Acknowledge · https://watchdog.example/a/"),
+            "{destination}: {text}"
+        );
+        assert!(!text.contains(SECRET), "{destination}");
+    }
+    drop(stmt);
+    drop(sql);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }

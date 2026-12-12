@@ -17,10 +17,10 @@ mod sqlite;
 pub use contract::OperationalStore;
 pub use model::{
     CheckSample, CheckTotals, ClaimOwnership, CommitOutcome, DayTotals, DeadLetterExport,
-    FailedAlert, HeartbeatStored, HeartbeatWrite, IncidentRecord, LabelledCount, LoadedMemory,
-    MaintenanceWindow, MarmotDiagnostics, MarmotProjectRow, MetricsSnapshot, MonitorGauge,
-    OnboardReceipt, OutboxLabels, OutboxRow, RetryMode, StoreError, UpstreamRow, VersionRow,
-    INVALID_ROW_ERROR,
+    DeliveryEvidence, FailedAlert, HeartbeatStored, HeartbeatWrite, IncidentRecord, LabelledCount,
+    LoadedMemory, MaintenanceWindow, MarmotDiagnostics, MarmotProjectRow, MetricsSnapshot,
+    MonitorGauge, OnboardReceipt, OutboxLabels, OutboxRow, RetryMode, SchedulerReport, StoreError,
+    UpstreamRow, VersionRow, INVALID_ROW_ERROR,
 };
 pub use request::{
     CatalogFence, CheckCommit, ClaimKind, Completion, DeliveryFinish, EnqueueGuard,

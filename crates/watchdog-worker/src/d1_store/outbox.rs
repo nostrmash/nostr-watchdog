@@ -335,6 +335,25 @@ impl D1Store<'_> {
             .collect())
     }
 
+    pub(crate) async fn list_delivery_evidence(
+        &self,
+    ) -> Result<Vec<watchdog_store::DeliveryEvidence>, StoreError> {
+        let rows = self.all(sql::outbox::LIST_EVIDENCE, &[]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| watchdog_store::DeliveryEvidence {
+                id: as_text(&row["id"]),
+                incident_id: row["incident_id"].as_str().map(str::to_string),
+                monitor_id: as_text(&row["monitor_id"]),
+                destination: as_text(&row["destination"]),
+                state: as_text(&row["state"]),
+                message_state: row["message_state"].as_str().map(str::to_string),
+                push_state: row["push_state"].as_str().map(str::to_string),
+                updated_at: as_i64(&row["updated_at"]),
+            })
+            .collect())
+    }
+
     pub(crate) async fn list_failed(&self) -> Result<Vec<FailedAlert>, StoreError> {
         let rows = self.all(sql::outbox::LIST_FAILED, &[]).await?;
         Ok(rows

@@ -28,6 +28,9 @@ GROUP BY destination, state";
     /// When the check cycle last finished without an error.
     CHECK_SUCCESS = "SELECT last_success_at FROM scheduler_runs WHERE job_name = 'checks'";
 
+    /// The check scheduler's last success and its error, when a row exists.
+    CHECK_SCHEDULER = "SELECT last_success_at, last_error FROM scheduler_runs WHERE job_name = 'checks'";
+
     /// Delivery errors on rows that are retrying or failed, counted per monitor.
     DELIVERY_ERRORS = "SELECT monitor_id, last_error, COUNT(*) AS count
     FROM alert_outbox WHERE state IN ('retrying', 'failed') AND last_error IS NOT NULL

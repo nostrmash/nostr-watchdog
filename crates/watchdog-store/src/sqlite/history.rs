@@ -1,11 +1,11 @@
 //! Check history, daily totals, the incident list and the metrics snapshot.
 
-use rusqlite::{params, Row};
+use rusqlite::{params, OptionalExtension, Row};
 use watchdog_core::status::RunView;
 
 use crate::model::{
     CheckSample, CheckTotals, DayTotals, IncidentRecord, LabelledCount, MetricsSnapshot,
-    MonitorGauge, StoreError,
+    MonitorGauge, SchedulerReport, StoreError,
 };
 use crate::request::IncidentFilter;
 use crate::sql;
@@ -120,6 +120,24 @@ impl SqliteStore {
         gauges(&*self.lock()?)
     }
 
+    pub fn scheduler_report(&self) -> Result<SchedulerReport, StoreError> {
+        let conn = self.lock()?;
+        let run = conn
+            .query_row(sql::status::CHECK_SCHEDULER, [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let (success_at, error) = run.unwrap_or((None, None));
+        let ran_revision = conn
+            .query_row(sql::history::LATEST_REVISION, [], |row| row.get(0))
+            .optional()?;
+        Ok(SchedulerReport {
+            success_at,
+            error,
+            ran_revision,
+        })
+    }
+
     pub fn list_incidents(
         &self,
         filter: &IncidentFilter<'_>,
@@ -148,6 +166,8 @@ impl SqliteStore {
                     acked_at: row.get(11)?,
                     silenced_until: row.get(12)?,
                     secondary_paged_at: row.get(13)?,
+                    catalog_revision: row.get(14)?,
+                    error_class: row.get(15)?,
                 })
             },
         )?;

@@ -195,6 +195,33 @@ fn stale(
         .is_none_or(|at| now - at > limit * 1000)
 }
 
+/// The same scheduler words `/readyz` uses, plus the catalog revision a check recorded.
+fn scheduler_json(
+    settings: &Settings,
+    report: &watchdog_store::SchedulerReport,
+    head_revision: i64,
+    now: i64,
+) -> Value {
+    let state = if !settings.enabled {
+        "idle"
+    } else if let Some(at) = report.success_at {
+        if now.saturating_sub(at) <= settings.scheduler_stale_seconds.saturating_mul(1000) {
+            "fresh"
+        } else {
+            "stale"
+        }
+    } else {
+        "uninitialized"
+    };
+    json!({
+        "state": state,
+        "successAt": report.success_at,
+        "error": report.error,
+        "catalogRevision": report.ran_revision,
+        "headRevision": (head_revision > 0).then_some(head_revision),
+    })
+}
+
 /// Every monitor of the catalog with its stored state. `?days=90` adds the
 /// daily uptime, which costs one more read of up to ninety rows a monitor.
 pub(crate) async fn overview<S: OperationalStore>(
@@ -213,9 +240,11 @@ pub(crate) async fn overview<S: OperationalStore>(
         Ok(Some(DAILY_DAYS)) => true,
         _ => return json_response(400, json!({"error": "invalid_query"})),
     };
-    let (Ok(gauges), Ok(windows)) = (
+    let (Ok(gauges), Ok(windows), Ok(scheduler), Ok(fence)) = (
         store.monitor_gauges().await,
         store.list_maintenance(now, MAX_LIVE_WINDOWS).await,
+        store.scheduler_report().await,
+        store.catalog_fence().await,
     ) else {
         return json_response(503, json!({"error": "monitors_unavailable"}));
     };
@@ -305,6 +334,7 @@ pub(crate) async fn overview<S: OperationalStore>(
         "monitoringEnabled": settings.enabled,
         "alertsEnabled": settings.alerts_enabled,
         "recording": settings.check_history,
+        "scheduler": scheduler_json(settings, &scheduler, fence.revision_id, now),
         "projects": projects,
         "monitors": monitors,
         "maintenanceWindows": windows

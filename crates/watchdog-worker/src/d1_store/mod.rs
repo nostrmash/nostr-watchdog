@@ -310,6 +310,16 @@ impl OperationalStore for D1Store<'_> {
         D1Store::list_failed(self).await
     }
 
+    async fn list_delivery_evidence(
+        &self,
+    ) -> Result<Vec<watchdog_store::DeliveryEvidence>, StoreError> {
+        D1Store::list_delivery_evidence(self).await
+    }
+
+    async fn scheduler_report(&self) -> Result<watchdog_store::SchedulerReport, StoreError> {
+        D1Store::scheduler_report(self).await
+    }
+
     async fn latest_outbox_state(
         &self,
         destination: &str,
