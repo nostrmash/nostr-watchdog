@@ -149,4 +149,13 @@ sh scripts/restore-production-bundles.sh "$archive" "$restored"
 assert_eq "$(cat "$restored/crates/watchdog-worker/build/worker/shim.mjs")" "worker"
 assert_eq "$(cat "$restored/crates/watchdog-marmot-worker/worker/build/worker/shim.mjs")" "marmot"
 
+# The release smoke test must hand its shell token to the container. A bare
+# `-e OPERATOR_TOKEN` reads the process environment and leaves the container
+# with no token, so the diagnostics check is rejected.
+if grep -Eq -- '-e OPERATOR_TOKEN( |\\|$)' .github/workflows/release.yml; then
+  echo "release smoke passes an unexported OPERATOR_TOKEN" >&2
+  exit 1
+fi
+grep -q 'OPERATOR_TOKEN=${OPERATOR_TOKEN}' .github/workflows/release.yml
+
 echo "deploy gate ok"
