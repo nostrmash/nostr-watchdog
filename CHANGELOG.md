@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A vendor feed stores a different state for a fresh list, an unchanged list, a rejected token, a rate limit, a timeout, and a stale cached list. A 429 records `retry-after`. The dashboard does not count a stale advisory feed as healthy.
 - `/readyz` names each Telegram state. An empty optional transport stays ready. A chat map or a project route without a token is `requested_but_unconfigured`. A token with a chat map that is not JSON, or a routed project without a numeric chat id, is `invalid_configuration` and is not ready. A parsed configuration with no accepted send is `configured_unverified`. A failed send is `degraded`. An emergency disable or a rejected credential is `unavailable`. The response does not include the token or a chat id. An invalid catalog file is not installed, and its error does not include a pasted key.
 - The dashboard's read token can read monitors, history, uptime, maintenance, and metrics. It cannot list incidents, read failed alerts, or change an incident, an alert, or a maintenance window. A wrong token is refused on each of those routes. The overview says `operator` only for the operator token.
 - Update an existing GitHub release for a tag, including a draft, by uploading the archives and replacing the notes. `gh release create --verify-tag` runs only when that tag has no release. The command does not publish a draft. The image jobs still check out the tagged commit.

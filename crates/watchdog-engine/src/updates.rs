@@ -703,7 +703,11 @@ where
                 fetched_at: Some(now),
             })
         }
-        Github::RateLimited(retry_at) => {
+        Github::RateLimited(hold) => {
+            let retry_at = match hold {
+                RateHold::Absolute(at) => at,
+                RateHold::After(seconds) => Some(now.saturating_add(seconds.saturating_mul(1_000))),
+            };
             store
                 .write_upstream(
                     key,
@@ -784,7 +788,7 @@ fn kept_cache<T: serde::de::DeserializeOwned>(
 enum Github {
     Ok { etag: Option<String>, body: Value },
     NotModified,
-    RateLimited(Option<i64>),
+    RateLimited(RateHold),
     PermissionDenied,
     TooLarge,
     Timeout,
@@ -888,6 +892,34 @@ fn transport_class(error: &str) -> Github {
     }
 }
 
+/// When a rate-limit reply says the caller may try again.
+///
+/// `x-ratelimit-reset` is a Unix second and wins when both headers are
+/// present. `retry-after` is a number of seconds from the check.
+enum RateHold {
+    Absolute(Option<i64>),
+    After(i64),
+}
+
+fn rate_hold(response: &ProbeResponse) -> RateHold {
+    if let Some(reset) = response
+        .headers
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.parse::<i64>().ok())
+    {
+        return RateHold::Absolute(Some(reset.saturating_mul(1_000)));
+    }
+    if let Some(after) = response
+        .headers
+        .get("retry-after")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|seconds| *seconds >= 0)
+    {
+        return RateHold::After(after);
+    }
+    RateHold::Absolute(None)
+}
+
 fn github_limited(response: &ProbeResponse) -> bool {
     response.status == 429
         || (response.status == 403
@@ -909,12 +941,7 @@ fn classify_github(response: ProbeResponse) -> Github {
         return Github::Unavailable;
     }
     if github_limited(&response) {
-        let retry_at = response
-            .headers
-            .get("x-ratelimit-reset")
-            .and_then(|value| value.parse::<i64>().ok())
-            .map(|seconds| seconds * 1000);
-        return Github::RateLimited(retry_at);
+        return Github::RateLimited(rate_hold(&response));
     }
     if response.status == 401 || response.status == 403 {
         return Github::PermissionDenied;
@@ -1281,8 +1308,12 @@ mod tests {
             Github::PermissionDenied
         ));
         assert!(matches!(
-            classify_github(reply(403, &[("x-ratelimit-remaining", "0")], "slow")),
-            Github::RateLimited(_)
+            classify_github(reply(
+                403,
+                &[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "100"),],
+                "slow",
+            )),
+            Github::RateLimited(RateHold::Absolute(Some(100_000)))
         ));
         assert!(matches!(
             classify_github(reply(403, &[], "forbidden")),
@@ -1290,7 +1321,7 @@ mod tests {
         ));
         assert!(matches!(
             classify_github(reply(429, &[("retry-after", "30")], "")),
-            Github::RateLimited(_)
+            Github::RateLimited(RateHold::After(30))
         ));
         assert!(matches!(
             transport_class("deadline exceeded"),
@@ -1374,7 +1405,7 @@ mod tests {
 
     use watchdog_core::settings::load_settings;
     use watchdog_store::{
-        CatalogFence, CheckCommit, ClaimKind, OutboxClaim, OutboxRow, SqliteStore,
+        CatalogFence, CheckCommit, ClaimKind, OutboxClaim, OutboxRow, SqliteStore, UpstreamRow,
     };
 
     use super::*;
@@ -1932,5 +1963,336 @@ mod tests {
                 .get("if-none-match")
                 .is_some_and(|etag| etag.contains(VENDOR_TOKEN) || etag.contains("nsec1"))
         }));
+    }
+
+    const CACHED_RELEASE: &str = r#"[{"tag":"v1.0.0","url":"https://github.com/getAlby/hub/releases/tag/v1.0.0","prerelease":false,"draft":false,"security_related":false}]"#;
+    const STATUS_LEAK: &str = "ghp_StatusClassMustNotLeak";
+
+    struct FixedReply {
+        status: u16,
+        headers: HashMap<String, String>,
+        body: &'static [u8],
+        fail: Option<&'static str>,
+        calls: std::cell::Cell<u32>,
+    }
+
+    impl HttpClient for FixedReply {
+        async fn send(&self, _request: ProbeRequest) -> Result<ProbeResponse, String> {
+            self.calls.set(self.calls.get() + 1);
+            if let Some(fail) = self.fail {
+                return Err(fail.to_string());
+            }
+            Ok(ProbeResponse {
+                status: self.status,
+                headers: self.headers.clone(),
+                body: self.body.to_vec(),
+                too_large: false,
+            })
+        }
+    }
+
+    struct VendorStored {
+        error: Option<String>,
+        coverage: String,
+        security: String,
+        fetched_at: i64,
+        until: Option<i64>,
+        payload: String,
+        calls: u32,
+    }
+
+    async fn store_vendor_class(
+        reply: FixedReply,
+        now: i64,
+        hold_until: Option<i64>,
+    ) -> VendorStored {
+        use watchdog_core::{check_result, MonitorMemory, MonitorStatus};
+
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        let installed = check_result(
+            MonitorStatus::Healthy,
+            None,
+            "ready",
+            None,
+            Some("1.2.0".into()),
+        );
+        store
+            .commit_check(&CheckCommit {
+                monitor_id: &monitor.id,
+                project_id: &monitor.project_id,
+                previous_generation: 0,
+                memory: &MonitorMemory {
+                    status: MonitorStatus::Healthy,
+                    observed_version: installed.observed_version.clone(),
+                    ..MonitorMemory::empty()
+                },
+                check: &installed,
+                now,
+                notices: &[],
+                alerts: &[],
+                record_history: false,
+                catalog: CatalogFence::NONE,
+            })
+            .unwrap();
+        for (key, payload) in [
+            ("releases:getAlby/hub", CACHED_RELEASE),
+            ("advisories:getAlby/hub", "[]"),
+        ] {
+            store
+                .write_upstream(
+                    key,
+                    &UpstreamRow {
+                        etag: Some("old-etag".into()),
+                        payload_json: Some(payload.into()),
+                        fetched_at: 1_000,
+                        rate_limited_until: hold_until,
+                    },
+                )
+                .unwrap();
+        }
+        let get = |key: &str| match key {
+            "OPERATOR_TOKEN" => "operator-token".to_string(),
+            "ENABLE_SFS_ALBY" => "true".to_string(),
+            "WATCHDOG_ENABLED" => "true".to_string(),
+            _ => String::new(),
+        };
+        let settings = load_settings(get);
+        let calls = reply.calls.get();
+        let outcome = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &reply,
+            &monitor,
+            VendorId::AlbyHub,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(record_vendor(
+            &store,
+            &settings,
+            &get,
+            &monitor,
+            store.read_vendor(&monitor.id).unwrap(),
+            &outcome,
+        )
+        .await
+        .unwrap());
+        let vendor = store.read_vendor(&monitor.id).unwrap().unwrap();
+        let release = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        let text = format!("{:?} {:?}", release.payload_json, vendor.error_code);
+        assert!(!text.contains(STATUS_LEAK), "{text}");
+        if vendor.error_code.as_deref() == Some("feeds_not_fresh") {
+            let view = crate::ui::overview(
+                &store,
+                &settings,
+                &get,
+                Some("Bearer operator-token"),
+                "",
+                now,
+            )
+            .await;
+            assert_eq!(view.status, 200, "{}", view.body);
+            let row = view.body["monitors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == "sfs-alby-hub")
+                .unwrap();
+            // The service is up. The advisory feed is not, so the dashboard
+            // must not treat this row as a healthy shield.
+            assert_eq!(row["status"], "healthy");
+            assert_ne!(row["security"]["coverage"], "complete");
+            assert_eq!(row["security"]["errorCode"], "feeds_not_fresh");
+            assert_eq!(row["security"]["advisoriesStale"], true);
+        }
+        VendorStored {
+            error: vendor.error_code,
+            coverage: vendor.coverage,
+            security: store
+                .read_version(&monitor.id)
+                .unwrap()
+                .unwrap()
+                .security_status,
+            fetched_at: release.fetched_at,
+            until: release.rate_limited_until,
+            payload: release.payload_json.unwrap_or_default(),
+            calls: reply.calls.get() - calls,
+        }
+    }
+
+    #[tokio::test]
+    async fn vendor_status_classes_stay_distinct_in_the_store() {
+        let now = 5_000_000;
+        let leak: &[u8] = b"Bearer ghp_StatusClassMustNotLeak";
+        let fresh = store_vendor_class(
+            FixedReply {
+                status: 200,
+                headers: HashMap::new(),
+                body: b"[]",
+                fail: None,
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            None,
+        )
+        .await;
+        assert_eq!(fresh.error, None);
+        assert_eq!(fresh.coverage, "complete");
+        assert_eq!(fresh.security, "no_published_advisories");
+        assert_eq!(fresh.fetched_at, now);
+        assert_eq!(fresh.until, None);
+        assert_eq!(fresh.payload, "[]");
+
+        let unchanged = store_vendor_class(
+            FixedReply {
+                status: 304,
+                headers: HashMap::new(),
+                body: leak,
+                fail: None,
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            None,
+        )
+        .await;
+        assert_eq!(unchanged.error, None);
+        assert_eq!(unchanged.coverage, "complete");
+        assert_eq!(unchanged.payload, CACHED_RELEASE);
+        assert_eq!(unchanged.fetched_at, now);
+        assert_eq!(unchanged.until, None);
+
+        let denied = store_vendor_class(
+            FixedReply {
+                status: 401,
+                headers: HashMap::new(),
+                body: leak,
+                fail: None,
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            None,
+        )
+        .await;
+        assert_eq!(denied.error.as_deref(), Some("permission_denied"));
+        assert_eq!(denied.coverage, "unavailable");
+        assert_eq!(denied.security, "unknown");
+        assert_eq!(denied.fetched_at, 1_000);
+        assert_eq!(denied.until, None);
+        assert_eq!(denied.payload, CACHED_RELEASE);
+
+        let forbidden = store_vendor_class(
+            FixedReply {
+                status: 403,
+                headers: HashMap::new(),
+                body: leak,
+                fail: None,
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            None,
+        )
+        .await;
+        assert_eq!(forbidden.error.as_deref(), Some("permission_denied"));
+        assert_eq!(forbidden.until, None);
+        assert_eq!(forbidden.payload, CACHED_RELEASE);
+        assert_eq!(forbidden.security, "unknown");
+
+        let limited = store_vendor_class(
+            FixedReply {
+                status: 403,
+                headers: HashMap::from([
+                    ("x-ratelimit-remaining".into(), "0".into()),
+                    ("x-ratelimit-reset".into(), "2000000000".into()),
+                ]),
+                body: leak,
+                fail: None,
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            None,
+        )
+        .await;
+        assert_eq!(limited.error.as_deref(), Some("rate_limited"));
+        assert_eq!(limited.until, Some(2_000_000_000_000));
+        assert_eq!(limited.fetched_at, 1_000);
+        assert_eq!(limited.payload, CACHED_RELEASE);
+        assert_ne!(limited.coverage, "complete");
+
+        let retry = store_vendor_class(
+            FixedReply {
+                status: 429,
+                headers: HashMap::from([("retry-after".into(), "30".into())]),
+                body: leak,
+                fail: None,
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            None,
+        )
+        .await;
+        assert_eq!(retry.error.as_deref(), Some("rate_limited"));
+        assert_eq!(retry.until, Some(now + 30_000));
+        assert_ne!(retry.until, limited.until);
+        assert_eq!(retry.payload, CACHED_RELEASE);
+
+        let timed_out = store_vendor_class(
+            FixedReply {
+                status: 200,
+                headers: HashMap::new(),
+                body: leak,
+                fail: Some("timed out"),
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            None,
+        )
+        .await;
+        assert_eq!(timed_out.error.as_deref(), Some("timeout"));
+        assert_eq!(timed_out.fetched_at, 1_000);
+        assert_eq!(timed_out.until, None);
+        assert_eq!(timed_out.payload, CACHED_RELEASE);
+        assert_eq!(timed_out.security, "unknown");
+
+        let stale = store_vendor_class(
+            FixedReply {
+                status: 503,
+                headers: HashMap::new(),
+                body: leak,
+                fail: None,
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            None,
+        )
+        .await;
+        assert_eq!(stale.error.as_deref(), Some("feeds_not_fresh"));
+        assert_eq!(stale.coverage, "unavailable");
+        assert_eq!(stale.security, "unknown");
+        assert_eq!(stale.fetched_at, 1_000);
+        assert_eq!(stale.payload, CACHED_RELEASE);
+        assert_ne!(stale.security, "no_published_advisories");
+
+        let held = store_vendor_class(
+            FixedReply {
+                status: 200,
+                headers: HashMap::new(),
+                body: b"[]",
+                fail: Some("called during a rate-limit hold"),
+                calls: std::cell::Cell::new(0),
+            },
+            now,
+            Some(now + 60_000),
+        )
+        .await;
+        assert_eq!(held.calls, 0);
+        assert_eq!(held.error.as_deref(), Some("rate_limited"));
+        assert_eq!(held.fetched_at, 1_000);
+        assert_eq!(held.payload, CACHED_RELEASE);
     }
 }
