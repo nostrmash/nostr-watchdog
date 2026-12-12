@@ -647,14 +647,30 @@
     );
   }
 
+  /* A service can be up while its advisory feed is old. That is not a healthy shield. */
+  function advisoryGap(monitor) {
+    return (
+      !monitor.maintenance &&
+      monitor.status === "healthy" &&
+      Boolean(monitor.security) &&
+      monitor.security.coverage !== "complete"
+    );
+  }
+
+  function advisoryLabel(security) {
+    return security.errorCode || "advisories " + security.coverage;
+  }
+
   function summary(monitors) {
     /* A monitor in a window is counted once, under maintenance, whatever its last result was. */
     const running = monitors.filter((monitor) => !monitor.maintenance);
-    const count = (status) => running.filter((monitor) => monitor.status === status).length;
+    const count = (status) =>
+      running.filter((monitor) => monitor.status === status && !advisoryGap(monitor)).length;
     const paused = monitors.length - running.length;
     const tiles = [
       tile("ok", count("healthy"), "Healthy"),
       tile("warn", count("degraded") + count("misconfigured"), "Degraded or misconfigured"),
+      tile("warn", running.filter(advisoryGap).length, "Stale advisories"),
       tile("bad", count("down"), "Down"),
       tile("", count("unknown"), "Unknown"),
       tile("info", paused, "In maintenance"),
@@ -795,9 +811,12 @@
   }
 
   function monitorRows(monitor, now) {
+    const gap = advisoryGap(monitor);
     const [kind, label] = monitor.maintenance
       ? ["info", "Maintenance"]
-      : STATUS[monitor.status] || STATUS.unknown;
+      : gap
+        ? ["warn", advisoryLabel(monitor.security)]
+        : STATUS[monitor.status] || STATUS.unknown;
     const daily = state.daily[monitor.id] || {};
     const uptime = daily.uptime || {};
     const open = Boolean(state.expanded[monitor.id]);
@@ -805,12 +824,14 @@
       tableRow(MONITOR_COLUMNS, [
         [
           el("span", { class: "pill " + kind, text: label }),
-          monitor.security && monitor.security.coverage !== "complete"
-            ? el("div", {
-                class: "small muted",
-                text: "advisories " + monitor.security.coverage,
-              })
-            : null,
+          gap
+            ? el("div", { class: "small muted", text: "service is up" })
+            : monitor.security && monitor.security.coverage !== "complete"
+              ? el("div", {
+                  class: "small muted",
+                  text: "advisories " + monitor.security.coverage,
+                })
+              : null,
           monitor.stale ? el("div", { class: "small muted", text: "stale" }) : null,
           monitor.maintenance
             ? el("div", {
