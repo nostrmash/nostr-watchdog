@@ -11,10 +11,12 @@ use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use watchdog_core::crypto::{canonical_heartbeat, hmac_sha256_hex, verify_hmac_sha256};
-use watchdog_core::domain::{check_result, MonitorStatus};
+use watchdog_core::domain::{
+    check_result, AlertClass, AlertDraft, DeliveryState, Destination, MonitorStatus, Severity,
+};
 use watchdog_native::http_client::ReqwestClient;
 use watchdog_native::{routes, AppState};
-use watchdog_store::{CatalogFence, CheckCommit, SqliteStore};
+use watchdog_store::{CatalogFence, CheckCommit, DeliveryFinish, SqliteStore, TransportReport};
 
 const OPERATOR: &str = "operator-token-for-route-tests";
 const HEARTBEAT_KEY: &str = "heartbeat-key-for-route-tests-0001";
@@ -176,6 +178,232 @@ async fn readiness_is_unavailable_until_a_check_cycle_has_run() {
     assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
     let view = body(ready).await;
     assert_eq!(view["ready"], false, "{view}");
+}
+
+const TELEGRAM_TOKEN: &str = "telegram-bot-token-must-not-leak";
+const CHAT_SFS: &str = "-100424242";
+const CHAT_NM: &str = "-100434343";
+
+fn both_chats() -> String {
+    json!({ "smartflowsocial": CHAT_SFS, "nostrmash": CHAT_NM }).to_string()
+}
+
+async fn expect_telegram(extra: &[(&str, &str)], state: &str, blocks: bool) {
+    let mut vars = vec![("WATCHDOG_ENABLED", "false"), ("ALERTS_ENABLED", "false")];
+    vars.extend_from_slice(extra);
+    let server = Server::start(&vars).await;
+    let response = server.get("/readyz", None).await;
+    let status = response.status();
+    let view = body(response).await;
+    let text = view.to_string();
+    assert_eq!(view["transports"]["telegram"], state, "{view}");
+    assert_eq!(view["ready"], !blocks, "{view}");
+    assert_eq!(
+        status,
+        if blocks {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        },
+        "{view}"
+    );
+    for secret in [TELEGRAM_TOKEN, CHAT_SFS, CHAT_NM, "front-desk"] {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
+
+fn record_telegram(
+    store: &SqliteStore,
+    id: &str,
+    project: &str,
+    state: DeliveryState,
+    error: Option<&str>,
+    at: i64,
+) {
+    store
+        .insert_alert(
+            &AlertDraft {
+                id: id.to_string(),
+                alert_class: AlertClass::Outage,
+                incident_id: None,
+                monitor_id: "sfs-web".to_string(),
+                project_id: project.to_string(),
+                dedupe_key: id.to_string(),
+                destination: Destination::Telegram,
+                severity: Severity::Critical,
+                text: "down".to_string(),
+            },
+            1,
+        )
+        .unwrap();
+    let token = store.claim_row(id, 2, at).unwrap().expect("claim");
+    assert!(store
+        .finish_delivery(&DeliveryFinish {
+            id,
+            token: &token,
+            state,
+            attempt_count: 1,
+            next_attempt_at: at,
+            now: at,
+            report: TransportReport {
+                error,
+                ..TransportReport::default()
+            },
+        })
+        .unwrap());
+}
+
+#[tokio::test]
+async fn readyz_names_the_telegram_states_without_printing_a_secret() {
+    expect_telegram(
+        &[("TELEGRAM_CRITICAL_MODE", "dual")],
+        "intentionally_disabled",
+        false,
+    )
+    .await;
+    let chats = both_chats();
+    expect_telegram(
+        &[("TELEGRAM_CHAT_IDS", &chats)],
+        "requested_but_unconfigured",
+        true,
+    )
+    .await;
+    expect_telegram(
+        &[("NOTIFY_SMARTFLOWSOCIAL_TELEGRAM", "true")],
+        "requested_but_unconfigured",
+        true,
+    )
+    .await;
+    expect_telegram(
+        &[
+            ("NOTIFY_SMARTFLOWSOCIAL_TELEGRAM", "true"),
+            ("TELEGRAM_CHAT_IDS", "{"),
+        ],
+        "requested_but_unconfigured",
+        true,
+    )
+    .await;
+    expect_telegram(
+        &[
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_TOKEN),
+            ("TELEGRAM_CHAT_IDS", "{"),
+        ],
+        "invalid_configuration",
+        true,
+    )
+    .await;
+    expect_telegram(
+        &[
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_TOKEN),
+            ("TELEGRAM_CHAT_IDS", r#"{"smartflowsocial":"front-desk"}"#),
+        ],
+        "invalid_configuration",
+        true,
+    )
+    .await;
+    let missing_chat = chats.replace(CHAT_SFS, "");
+    expect_telegram(
+        &[
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_TOKEN),
+            ("NOTIFY_SMARTFLOWSOCIAL_TELEGRAM", "true"),
+            ("TELEGRAM_CHAT_IDS", &missing_chat),
+        ],
+        "invalid_configuration",
+        true,
+    )
+    .await;
+    expect_telegram(
+        &[
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_TOKEN),
+            ("TELEGRAM_CHAT_IDS", &chats),
+        ],
+        "configured_unverified",
+        false,
+    )
+    .await;
+    expect_telegram(
+        &[
+            ("EMERGENCY_DISABLE_TELEGRAM", "true"),
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_TOKEN),
+            ("TELEGRAM_CHAT_IDS", &chats),
+        ],
+        "unavailable",
+        true,
+    )
+    .await;
+
+    let server = Server::start(&[
+        ("WATCHDOG_ENABLED", "false"),
+        ("ALERTS_ENABLED", "false"),
+        ("TELEGRAM_BOT_TOKEN", TELEGRAM_TOKEN),
+        ("TELEGRAM_CHAT_IDS", &chats),
+    ])
+    .await;
+    let at = watchdog_native::now_ms() + 120_000;
+    record_telegram(
+        &server.store,
+        "tg-sfs-accepted",
+        "smartflowsocial",
+        DeliveryState::RelayAccepted,
+        None,
+        at,
+    );
+    let (status, view) = {
+        let response = server.get("/readyz", None).await;
+        (response.status(), body(response).await)
+    };
+    assert_eq!(
+        view["transports"]["telegram"], "configured_unverified",
+        "{view}"
+    );
+    assert_eq!(status, StatusCode::OK, "{view}");
+    record_telegram(
+        &server.store,
+        "tg-nm-accepted",
+        "nostrmash",
+        DeliveryState::RelayAccepted,
+        None,
+        at + 1,
+    );
+    let (status, view) = {
+        let response = server.get("/readyz", None).await;
+        (response.status(), body(response).await)
+    };
+    assert_eq!(view["transports"]["telegram"], "healthy", "{view}");
+    assert_eq!(status, StatusCode::OK, "{view}");
+    record_telegram(
+        &server.store,
+        "tg-sfs-failed",
+        "smartflowsocial",
+        DeliveryState::Failed,
+        Some("timeout"),
+        at + 2,
+    );
+    let (status, view) = {
+        let response = server.get("/readyz", None).await;
+        (response.status(), body(response).await)
+    };
+    assert_eq!(view["transports"]["telegram"], "degraded", "{view}");
+    assert_eq!(view["ready"], true, "{view}");
+    assert_eq!(status, StatusCode::OK, "{view}");
+    record_telegram(
+        &server.store,
+        "tg-nm-rejected",
+        "nostrmash",
+        DeliveryState::Failed,
+        Some("unauthorized"),
+        at + 3,
+    );
+    let response = server.get("/readyz", None).await;
+    let status = response.status();
+    let view = body(response).await;
+    let text = view.to_string();
+    assert_eq!(view["transports"]["telegram"], "unavailable", "{view}");
+    assert_eq!(view["ready"], false, "{view}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{view}");
+    for secret in [TELEGRAM_TOKEN, CHAT_SFS, CHAT_NM] {
+        assert!(!text.contains(secret), "{text}");
+    }
 }
 
 #[tokio::test]
