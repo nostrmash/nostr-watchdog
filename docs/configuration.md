@@ -19,8 +19,9 @@ Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient,
 - **Optional NIP-17 direct messages.** Set `ENABLE_NIP17 = "true"` and configure the recipient’s inbox relays to deliver a separate encrypted copy to a NIP-17 client. If the flags are omitted, the runtime enables NIP-17 and disables Marmot for compatibility. Set both explicitly when choosing Marmot.
 - **Optional Telegram pages.** Configure `TELEGRAM_BOT_TOKEN` and the project’s entry in `TELEGRAM_CHAT_IDS`. The default `TELEGRAM_CRITICAL_MODE = "dual"` sends a critical page alongside Marmot. Use `"nostr_fallback"` to send a critical page when an eligible Marmot or NIP-17 delivery fails or Marmot push delivery is uncertain. Diagnostic test alerts never trigger Telegram fallback.
 - **Optional webhook.** Add the project to `WEBHOOKS` to post each alert to an HTTPS endpoint. A webhook receives warnings and critical alerts unless `NOTIFY_<PROJECT>_WEBHOOK` says otherwise. It is an additional copy, not a fallback. [Webhooks](#webhooks)
+- **Optional email.** Set `EMAIL_FROM`, `EMAIL_SUBMIT_URL`, the project's mailboxes in `EMAIL_RECIPIENTS`, and `NOTIFY_<PROJECT>_EMAIL`. Nothing is sent until that project opts in. [Email](#email)
 - **Optional secondary route.** Add the project to `SECONDARY_WEBHOOKS` and set `SECONDARY_PAGE_SECONDS` to page a second webhook when a critical incident stays unacknowledged. [Secondary route](#secondary-route)
-- **Per-project routing.** `NOTIFY_<PROJECT>_<TRANSPORT>` overrides the global routing choice. Use `MARMOT`, `NIP17`, `TELEGRAM`, or `WEBHOOK` for the transport. An empty value inherits the default, `false` disables the route, `true` selects all severities, and `warning,critical` selects those two.
+- **Per-project routing.** `NOTIFY_<PROJECT>_<TRANSPORT>` overrides the global routing choice. Use `MARMOT`, `NIP17`, `TELEGRAM`, `WEBHOOK`, or `EMAIL` for the transport. An empty value inherits the default, `false` disables the route, `true` selects all severities, and `warning,critical` selects those two. Email has no default: it stays off until `NOTIFY_<PROJECT>_EMAIL` selects it.
 
 ## Webhooks
 
@@ -58,6 +59,19 @@ The time counts from when the incident became critical: its opening, or the mome
 - A JSON target is signed with `WEBHOOK_SIGNING_SECRET`, as the first webhook is.
 - PagerDuty keys an event by the incident id. Give the secondary target a different service or routing key from `WEBHOOKS`, or PagerDuty will treat the page as an update to the event it already has.
 - `POST /v1/diagnostics/test-alert` with `"transport": "secondary_webhook"` sends a test to it.
+
+## Email
+
+Email is off until a project opts in. Set all of these, then `NOTIFY_<PROJECT>_EMAIL` to `critical`, `warning,critical`, or `true`:
+
+- `EMAIL_FROM` is one mailbox, such as `watchdog@example.com`. A display name is not accepted.
+- `EMAIL_RECIPIENTS` is a JSON object from project id to one mailbox or an array of at most eight. A list with a bad address, or with more than eight, configures nothing for that project. Repeated addresses are sent once.
+- `EMAIL_SUBMIT_URL` is where the message is submitted. It must be `https` on the default port and may not be a private address unless `PRIVATE_NETWORK_PROFILE=true`. A fixture can use `http://127.0.0.1` only while that profile is on.
+- `EMAIL_SUBMIT_TOKEN` is optional. When it is set, the request carries `Authorization: Bearer` and the token is not written into the message.
+
+The body is JSON: `id`, `from`, `to`, `subject`, and `text`. `text` is the same alert the other transports send. `subject` is its first line. Any 2xx answer is accepted. Anything else is retried with the same alert id. The outbox stores the alert text, not the mailbox list. A failure is recorded as `email_rejected` or `email_failed`, without the address or the token. A project whose mail can no longer be built finishes the row as `email_unavailable`.
+
+`EMERGENCY_DISABLE_EMAIL = "true"` stops email for every project. `POST /v1/test-alert` with `"transport": "email"` sends a test when the project is configured. `/v1/status` reports `delivery.destinationsConfigured.email`. Transport health sampling on Cloudflare does not cover email.
 
 ## More than one location
 
@@ -177,6 +191,8 @@ The tree ships sample monitors with every enable flag set to `false`. Their URLs
 | `TELEGRAM_CHAT_IDS`            | Telegram                       | JSON object of project id to a numeric chat id                                                                                                                       |
 | `WEBHOOKS`                     | a webhook                      | JSON object of project id to a webhook target                                                                                                                        |
 | `WEBHOOK_SIGNING_SECRET`       | a signed JSON webhook          | HMAC key of at least 32 characters for `X-Watchdog-Signature` on webhook requests                                                                                    |
+| `EMAIL_RECIPIENTS`             | email                          | JSON object of project id to one mailbox or an array of at most eight                                                                                               |
+| `EMAIL_SUBMIT_TOKEN`           | email                          | Optional bearer for `EMAIL_SUBMIT_URL`. It is sent as `Authorization` and is not written into the message or the delivery error                                     |
 | `SECONDARY_WEBHOOKS`           | a secondary route              | JSON object of project id to the webhook target paged when a critical incident stays unacknowledged                                                                  |
 | `PROBE_PEER_TOKEN`             | peers repeat failed checks     | Shared bearer of at least 32 characters for `POST /v1/probe/<monitorId>`. Set the same value on every peer. Unset removes the route                                  |
 | `GITHUB_TOKEN`                 | optional                       | Raises the GitHub API rate limit. Empty uses the anonymous limit                                                                                                     |

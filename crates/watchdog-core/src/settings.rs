@@ -51,6 +51,7 @@ pub struct Settings {
     pub emergency_disable_marmot: bool,
     pub emergency_disable_telegram: bool,
     pub emergency_disable_webhook: bool,
+    pub emergency_disable_email: bool,
     /// Whether each check is added to its monitor's history and daily totals.
     pub check_history: bool,
     /// Whether `/dashboard` serves the operator page.
@@ -174,6 +175,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
         emergency_disable_marmot: truthy(&get("EMERGENCY_DISABLE_MARMOT")),
         emergency_disable_telegram: truthy(&get("EMERGENCY_DISABLE_TELEGRAM")),
         emergency_disable_webhook: truthy(&get("EMERGENCY_DISABLE_WEBHOOK")),
+        emergency_disable_email: truthy(&get("EMERGENCY_DISABLE_EMAIL")),
         check_history: get("CHECK_HISTORY") != "false",
         dashboard: get("DASHBOARD_ENABLED") != "false",
         public_status_page: get("PUBLIC_STATUS_PAGE") == "true",
@@ -215,6 +217,9 @@ pub struct TransportRoute {
     /// Whether the severity is routed to the project's webhook. The webhook
     /// itself is configured in `WEBHOOKS`.
     pub webhook: bool,
+    /// Whether the severity is routed to email. Email stays off until
+    /// `NOTIFY_<PROJECT>_EMAIL` selects it.
+    pub email: bool,
 }
 
 /// Severity routing. Global flags are defaults. `NOTIFY_<PROJECT>_<TRANSPORT>`
@@ -275,6 +280,11 @@ pub const CONFIG_KEYS: &[&str] = &[
     "EMERGENCY_DISABLE_MARMOT",
     "EMERGENCY_DISABLE_TELEGRAM",
     "EMERGENCY_DISABLE_WEBHOOK",
+    "EMERGENCY_DISABLE_EMAIL",
+    "EMAIL_FROM",
+    "EMAIL_RECIPIENTS",
+    "EMAIL_SUBMIT_URL",
+    "EMAIL_SUBMIT_TOKEN",
     "PROJECT_RECIPIENTS",
     "ADMIN_NPUB",
     "SFS_BOT_NSEC",
@@ -464,6 +474,14 @@ pub fn route_for(
             severity,
             TransportDefault::WarningOrCritical,
         ),
+        email: transport_choice(
+            get,
+            &project,
+            "EMAIL",
+            false,
+            severity,
+            TransportDefault::CriticalOnly,
+        ),
     }
 }
 
@@ -549,9 +567,10 @@ pub fn queued_transport(
         let configured = match destination {
             Destination::Nostr => settings.nip17_enabled,
             Destination::Marmot => marmot_enabled_for(settings, get, project_id),
-            Destination::Telegram | Destination::Webhook | Destination::SecondaryWebhook => {
-                availability != TransportAvailability::NotConfigured
-            }
+            Destination::Telegram
+            | Destination::Webhook
+            | Destination::SecondaryWebhook
+            | Destination::Email => availability != TransportAvailability::NotConfigured,
         };
         if !configured || availability == TransportAvailability::NotConfigured {
             return QueuedTransport::Suppress;
@@ -581,6 +600,7 @@ pub fn queued_transport(
         Destination::Marmot => route.marmot,
         Destination::Telegram => route.telegram,
         Destination::Webhook => route.webhook,
+        Destination::Email => route.email,
         // The secondary route has no severity choice. It exists for a project
         // when `SECONDARY_WEBHOOKS` names one, and only critical incidents page it.
         Destination::SecondaryWebhook => true,
@@ -613,6 +633,7 @@ pub fn emergency_disabled(settings: &Settings, destination: Destination) -> bool
         Destination::Marmot => settings.emergency_disable_marmot,
         Destination::Telegram => settings.emergency_disable_telegram,
         Destination::Webhook | Destination::SecondaryWebhook => settings.emergency_disable_webhook,
+        Destination::Email => settings.emergency_disable_email,
     }
 }
 
@@ -625,6 +646,7 @@ fn route_key(destination: Destination) -> Option<&'static str> {
         Destination::Marmot => Some("MARMOT"),
         Destination::Telegram => Some("TELEGRAM"),
         Destination::Webhook => Some("WEBHOOK"),
+        Destination::Email => Some("EMAIL"),
         Destination::SecondaryWebhook => None,
     }
 }
@@ -673,7 +695,10 @@ pub fn fallback_required(
 ) -> bool {
     if matches!(
         destination,
-        Destination::Telegram | Destination::Webhook | Destination::SecondaryWebhook
+        Destination::Telegram
+            | Destination::Webhook
+            | Destination::SecondaryWebhook
+            | Destination::Email
     ) || severity != crate::domain::Severity::Critical
     {
         return false;

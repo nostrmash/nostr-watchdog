@@ -25,6 +25,7 @@ pub fn spawn_all(
         (Destination::Telegram, 2),
         (Destination::Webhook, 2),
         (Destination::SecondaryWebhook, 2),
+        (Destination::Email, 2),
         (Destination::Nostr, 2),
         (Destination::Marmot, 1),
     ] {

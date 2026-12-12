@@ -53,9 +53,12 @@ impl RetryMode {
     pub fn for_failed(destination: Option<Destination>, has_envelope: bool) -> Self {
         match destination {
             Some(Destination::Marmot) => Self::Reconcile,
-            Some(Destination::Telegram | Destination::Webhook | Destination::SecondaryWebhook) => {
-                Self::SameOperation
-            }
+            Some(
+                Destination::Telegram
+                | Destination::Webhook
+                | Destination::SecondaryWebhook
+                | Destination::Email,
+            ) => Self::SameOperation,
             Some(Destination::Nostr) | None if has_envelope => Self::SameOperation,
             Some(Destination::Nostr) | None => Self::NewSubmission,
         }
