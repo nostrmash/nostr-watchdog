@@ -173,6 +173,12 @@ struct Relay {
     #[serde(default)]
     require_nips: Vec<u64>,
     max_latency_ms: Option<i64>,
+    /// Publish-and-fetch. This check refuses it.
+    #[serde(default)]
+    active: bool,
+    /// When set, the live AUTH observation must match.
+    #[serde(default)]
+    expect_auth: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -471,6 +477,12 @@ impl Config {
                     m.id
                 ));
             }
+            if m.relay.as_ref().is_some_and(|relay| relay.active) {
+                return Err(format!(
+                    "monitor {} asks to publish a relay event, which is not supported",
+                    m.id
+                ));
+            }
             if let Some(h) = &m.http {
                 if !valid_path(&h.path)
                     || h.bearer_secret
@@ -661,6 +673,7 @@ impl Monitor {
             url_var: text(&relay.url_var),
             require_nips: relay.require_nips.clone(),
             max_latency_ms: relay.max_latency_ms,
+            expect_auth: relay.expect_auth,
         });
         let blossom = self.blossom.as_ref().map(|blob| BlossomSpec {
             url_var: text(&blob.url_var),
@@ -1064,6 +1077,7 @@ mod tests {
                 url_var: "RELAY_URL".into(),
                 require_nips: vec![1, 11],
                 max_latency_ms: Some(800),
+                expect_auth: None,
             })
         );
         assert!(relay.blossom.is_none() && relay.http.is_none());
@@ -1080,6 +1094,32 @@ mod tests {
                 max_bytes: 262_144,
             })
         );
+    }
+
+    #[test]
+    fn an_active_relay_check_is_refused_and_a_blossom_upload_field_is_refused() {
+        let relay = catalog(&monitor(
+            "nostr_relay",
+            r#""relay": {"urlVar": "RELAY_URL", "active": true}"#,
+        ));
+        for runtime in [Runtime::Native, Runtime::Cloudflare] {
+            let error = match Config::parse(&relay, runtime) {
+                Ok(_) => panic!("an active relay check was accepted"),
+                Err(error) => error,
+            };
+            assert!(error.contains("publish"), "{error}");
+        }
+        let counted = definition(
+            "nostr_relay",
+            r#""relay": {"urlVar": "RELAY_URL", "expectAuth": true}"#,
+            Runtime::Cloudflare,
+        );
+        assert_eq!(counted.nostr.unwrap().expect_auth, Some(true));
+        let upload = catalog(&monitor(
+            "blossom",
+            r#""blossom": {"urlVar": "BLOB_URL", "sha256Var": "BLOB_SHA256", "upload": true}"#,
+        ));
+        assert!(Config::parse(&upload, Runtime::Native).is_err());
     }
 
     #[test]

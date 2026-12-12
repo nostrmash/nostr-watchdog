@@ -13,8 +13,9 @@ use watchdog_core::domain::{
 };
 use watchdog_core::heartbeat::{evaluate_heartbeat, HeartbeatRow};
 use watchdog_core::http_judge::{judge_http, HttpObservation};
+use watchdog_core::protocol::{judge_relay_session, nip11_auth_required};
 use watchdog_core::redact::safe_version;
-use watchdog_core::url_policy::{assert_probe_url, UrlPolicy};
+use watchdog_core::url_policy::{assert_probe_url, workers_websocket_url, UrlPolicy};
 use watchdog_store::HeartbeatStored;
 
 use crate::net_probes::{run_dns, run_tcp, run_tls};
@@ -62,6 +63,27 @@ pub trait HttpClient {
         let _ = (url, note_id, timeout);
         async { Err(UNSUPPORTED.to_string()) }
     }
+
+    /// Opens one relay socket, sends one read-only REQ, and reads until EOSE.
+    /// The implementation must not sign an AUTH challenge or publish an event.
+    /// A runtime that cannot open the socket returns [`UNSUPPORTED`].
+    fn relay_subscribe(
+        &self,
+        url: &str,
+        timeout: Duration,
+        allow_private: bool,
+    ) -> impl std::future::Future<Output = Result<RelaySubscription, String>> {
+        let _ = (url, timeout, allow_private);
+        async { Err(UNSUPPORTED.to_string()) }
+    }
+}
+
+/// What a read-only relay subscription observed. `latency_ms` is the time from
+/// the REQ to the last frame the check read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelaySubscription {
+    pub progress: watchdog_core::protocol::RelayProgress,
+    pub latency_ms: i64,
 }
 
 /// One connection to open, after the destination rules passed.
@@ -1005,6 +1027,10 @@ async fn run_nostr_relay<H: HttpClient>(
         Err("empty") => return misconfigured("The relay URL is not configured.", None),
         Err(_) => return misconfigured("The relay URL must use wss or https.", None),
     };
+    let socket_url = info.replacen("https://", "wss://", 1);
+    if workers_websocket_url(&socket_url).is_err() {
+        return misconfigured("The relay URL must use wss on the public TLS port.", None);
+    }
     let Ok(target) = probe_target(&info, private_network) else {
         return misconfigured("The relay URL failed the outbound policy.", None);
     };
@@ -1042,10 +1068,51 @@ async fn run_nostr_relay<H: HttpClient>(
             None,
         );
     }
-    watchdog_core::protocol::judge_nip11(
+    let document = watchdog_core::protocol::judge_nip11(
         &response.body,
         &spec.require_nips,
         latency,
+        spec.max_latency_ms,
+    );
+    if !matches!(
+        document.status,
+        MonitorStatus::Healthy | MonitorStatus::Degraded
+    ) {
+        return document;
+    }
+    let session = http
+        .relay_subscribe(
+            &socket_url,
+            Duration::from_millis(timeout_ms.max(1) as u64),
+            private_network,
+        )
+        .await;
+    let session = match session {
+        Ok(session) => session,
+        Err(error) if error == UNSUPPORTED => {
+            return unknown_result(
+                "This runtime cannot open a relay socket.",
+                "unsupported",
+                Some(latency),
+            );
+        }
+        Err(error) if error == "relay_response_too_large" => {
+            return check_result(
+                MonitorStatus::Down,
+                Some("response_limit"),
+                "The relay subscription is larger than the check allows.",
+                Some(latency),
+                None,
+            );
+        }
+        Err(error) => return network_failure(&error, "", latency),
+    };
+    judge_relay_session(
+        document.status == MonitorStatus::Degraded,
+        &session.progress,
+        nip11_auth_required(&response.body),
+        spec.expect_auth,
+        session.latency_ms,
         spec.max_latency_ms,
     )
 }
@@ -1147,13 +1214,16 @@ fn vendor_error(error: &str, latency_ms: i64) -> CheckResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use watchdog_core::catalog::monitor_by_id;
+    use watchdog_core::protocol::RelayProgress;
 
     struct ScriptedHttp {
         responses: RefCell<VecDeque<Result<ProbeResponse, String>>>,
         requests: RefCell<Vec<ProbeRequest>>,
+        subscription: RefCell<Result<RelaySubscription, String>>,
+        subscribed: Cell<bool>,
     }
 
     impl HttpClient for ScriptedHttp {
@@ -1164,6 +1234,28 @@ mod tests {
                 .pop_front()
                 .expect("unexpected HTTP request")
         }
+
+        async fn relay_subscribe(
+            &self,
+            url: &str,
+            timeout: Duration,
+            allow_private: bool,
+        ) -> Result<RelaySubscription, String> {
+            let _ = (url, timeout, allow_private);
+            self.subscribed.set(true);
+            self.subscription.borrow().clone()
+        }
+    }
+
+    fn answered() -> Result<RelaySubscription, String> {
+        Ok(RelaySubscription {
+            progress: RelayProgress {
+                eose: true,
+                auth_challenged: false,
+                malformed: false,
+            },
+            latency_ms: 15,
+        })
     }
 
     fn response(status: u16, body: &str) -> Result<ProbeResponse, String> {
@@ -1178,9 +1270,18 @@ mod tests {
     fn scripted(
         responses: impl IntoIterator<Item = Result<ProbeResponse, String>>,
     ) -> ScriptedHttp {
+        scripted_session(responses, answered())
+    }
+
+    fn scripted_session(
+        responses: impl IntoIterator<Item = Result<ProbeResponse, String>>,
+        subscription: Result<RelaySubscription, String>,
+    ) -> ScriptedHttp {
         ScriptedHttp {
             responses: RefCell::new(responses.into_iter().collect()),
             requests: RefCell::default(),
+            subscription: RefCell::new(subscription),
+            subscribed: Cell::new(false),
         }
     }
 
@@ -1720,6 +1821,7 @@ mod tests {
                 url_var: "RELAY_URL".into(),
                 require_nips: vec![11],
                 max_latency_ms: None,
+                expect_auth: None,
             }),
             None,
         );
@@ -1736,6 +1838,8 @@ mod tests {
         )
         .await;
         assert_eq!(result.status, MonitorStatus::Healthy);
+        assert!(result.summary.contains("EOSE"));
+        assert!(result.summary.contains("AUTH is not required"));
         assert_eq!(requests[0].url, "https://relay.example/");
         assert_eq!(
             requests[0].headers.get("accept").map(String::as_str),
@@ -1759,6 +1863,7 @@ mod tests {
                 url_var: "RELAY_URL".into(),
                 require_nips: vec![1],
                 max_latency_ms: None,
+                expect_auth: None,
             }),
             None,
         );
@@ -1776,6 +1881,69 @@ mod tests {
         )
         .await;
         assert_eq!(protocol.error_class.as_deref(), Some("protocol"));
+    }
+
+    fn quiet_subscription() -> Result<RelaySubscription, String> {
+        Ok(RelaySubscription {
+            progress: RelayProgress::default(),
+            latency_ms: 12,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_relay_without_eose_is_not_healthy_and_a_connect_failure_is_transport() {
+        let monitor = protocol_monitor(
+            watchdog_core::CheckKind::NostrRelay,
+            Some(NostrRelaySpec {
+                url_var: "RELAY_URL".into(),
+                require_nips: vec![1],
+                max_latency_ms: None,
+                expect_auth: None,
+            }),
+            None,
+        );
+        let get = |_: &str| "wss://relay.example".to_string();
+        let open = scripted_session(
+            [response(200, r#"{"supported_nips":[1]}"#)],
+            quiet_subscription(),
+        );
+        let result = probe_monitor(&monitor, &get, &protocol_context(), &open).await;
+        assert_eq!(result.error_class.as_deref(), Some("protocol"));
+        assert!(result.summary.contains("EOSE"));
+        assert_ne!(result.status, MonitorStatus::Healthy);
+        let failed = scripted_session(
+            [response(200, r#"{"supported_nips":[1]}"#)],
+            Err("relay_connect_failed".into()),
+        );
+        let transport = probe_monitor(&monitor, &get, &protocol_context(), &failed).await;
+        assert_eq!(transport.error_class.as_deref(), Some("network"));
+        let mismatched = scripted_session(
+            [response(
+                200,
+                r#"{"supported_nips":[1],"limitation":{"auth_required":true}}"#,
+            )],
+            answered(),
+        );
+        let mut expecting = monitor;
+        expecting.nostr.as_mut().unwrap().expect_auth = Some(false);
+        let auth = probe_monitor(&expecting, &get, &protocol_context(), &mismatched).await;
+        assert!(auth.summary.contains("does not match"));
+    }
+
+    fn protocol_context() -> ProbeContext<'static> {
+        ProbeContext {
+            private_network: false,
+            budget: ProbeBudget {
+                default_timeout_ms: 5_000,
+                cycle_remaining_ms: 20_000,
+            },
+            now: 0,
+            stale_seconds: 0,
+            progress_seconds: 0,
+            heartbeat: None,
+            dns_resolver: "",
+            pins_dns: true,
+        }
     }
 
     #[tokio::test]

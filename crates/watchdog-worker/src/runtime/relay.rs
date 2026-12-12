@@ -239,3 +239,88 @@ pub(super) async fn relay_exchange(
         Exchange::Publish { .. } => ExchangeResult::Published(accepted),
     })
 }
+
+/// One read-only REQ. An AUTH challenge is recorded and is not signed.
+pub(super) async fn read_subscription(
+    relay: &str,
+    timeout_ms: i64,
+) -> std::result::Result<watchdog_engine::RelaySubscription, String> {
+    use watchdog_core::protocol::{note_relay_frame, subscription_request, RelayProgress};
+
+    let url = watchdog_core::url_policy::workers_websocket_url(relay)
+        .map_err(|error| error.message.to_string())?;
+    let url = url.replacen("https://", "wss://", 1);
+    let parsed = url.parse().map_err(|_| "relay_url_invalid".to_string())?;
+    let deadline = now_ms() + timeout_ms.max(1);
+    let connect = WebSocket::connect(parsed);
+    futures_util::pin_mut!(connect);
+    let socket = match futures_util::future::select(
+        connect,
+        Delay::from(Duration::from_millis(
+            deadline.saturating_sub(now_ms()).max(1) as u64,
+        )),
+    )
+    .await
+    {
+        Either::Left((Ok(socket), _)) => socket,
+        Either::Left((Err(_), _)) => return Err("relay_connect_failed".to_string()),
+        Either::Right((_, _)) => return Err("relay_timeout".to_string()),
+    };
+    let mut events = socket.events().map_err(|_| "relay_closed".to_string())?;
+    socket
+        .accept()
+        .map_err(|_| "relay_connect_failed".to_string())?;
+    let sub = format!("{:032x}", now_ms() as u64);
+    socket
+        .send_with_str(subscription_request(&sub))
+        .map_err(|_| "relay_closed".to_string())?;
+    let started = now_ms();
+    let mut progress = RelayProgress::default();
+    let mut total = 0usize;
+    loop {
+        let remaining = deadline.saturating_sub(now_ms());
+        if remaining == 0 {
+            break;
+        }
+        let next = events.next();
+        futures_util::pin_mut!(next);
+        let event = match futures_util::future::select(
+            next,
+            Delay::from(Duration::from_millis(remaining as u64)),
+        )
+        .await
+        {
+            Either::Left((Some(Ok(event)), _)) => event,
+            Either::Left((Some(Err(_)), _)) | Either::Left((None, _)) => break,
+            Either::Right((_, _)) => break,
+        };
+        let text = match event {
+            worker::WebsocketEvent::Close(_) => break,
+            worker::WebsocketEvent::Message(message) => {
+                let Some(text) = message.text() else {
+                    continue;
+                };
+                text
+            }
+        };
+        if text.len() > 65_536 {
+            progress.malformed = true;
+            break;
+        }
+        total = total.saturating_add(text.len());
+        if total > 262_144 {
+            let _ = socket.close(Some(1009), Some("size"));
+            return Err("relay_response_too_large".to_string());
+        }
+        if note_relay_frame(&mut progress, &sub, &text) {
+            break;
+        }
+    }
+    let latency_ms = now_ms().saturating_sub(started);
+    let _ = socket.send_with_str(format!("[\"CLOSE\",\"{sub}\"]"));
+    let _ = socket.close(Some(1000), Some("done"));
+    Ok(watchdog_engine::RelaySubscription {
+        progress,
+        latency_ms,
+    })
+}
