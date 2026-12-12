@@ -453,7 +453,9 @@ async fn a_webhook_post_carries_the_body_and_headers_and_reports_the_status() {
 
 #[tokio::test]
 async fn a_webhook_post_names_a_receiver_that_is_down_or_too_slow() {
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // 127.0.0.1 is shared with the other servers in this file. Releasing a
+    // port there lets a parallel test accept the connection and answer 404.
+    let closed = TcpListener::bind("127.0.0.2:0").await.unwrap();
     let refused = format!("http://{}/hook", closed.local_addr().unwrap());
     drop(closed);
     let base = serve(Router::new().route(
