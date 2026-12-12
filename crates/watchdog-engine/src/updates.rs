@@ -17,6 +17,7 @@ use watchdog_core::format::{
     format_compact_notice, format_integrity_message, format_security_message,
     format_version_message, security_label, SecurityMessage,
 };
+use watchdog_core::redact::contains_credential;
 use watchdog_core::security_feed::{
     assess_security, official_github_url, AdvisoryRef, SecurityStatus,
 };
@@ -738,12 +739,19 @@ where
                     fetched_at: cache.as_ref().map(|row| row.fetched_at),
                 });
             };
+            let payload_json = serde_json::to_string(&parsed).ok();
+            // A parsed tag or advisory id can still carry a credential. Keep
+            // the previous cache instead of writing that document.
+            if payload_json.as_deref().is_some_and(contains_credential) {
+                return Ok(kept_cache(&cache, "unavailable"));
+            }
+            let etag = etag.filter(|value| !contains_credential(value));
             store
                 .write_upstream(
                     key,
                     &UpstreamRow {
                         etag,
-                        payload_json: serde_json::to_string(&parsed).ok(),
+                        payload_json,
                         fetched_at: now,
                         rate_limited_until: None,
                     },
@@ -1365,7 +1373,9 @@ mod tests {
     }
 
     use watchdog_core::settings::load_settings;
-    use watchdog_store::{CatalogFence, CheckCommit, OutboxRow, SqliteStore};
+    use watchdog_store::{
+        CatalogFence, CheckCommit, ClaimKind, OutboxClaim, OutboxRow, SqliteStore,
+    };
 
     use super::*;
     use crate::delivery::DeliveryOutcome;
@@ -1663,5 +1673,264 @@ mod tests {
         let vendor = store.read_vendor("sfs-btcpay").unwrap().unwrap();
         assert_eq!(vendor.coverage, "incomplete");
         assert_ne!(vendor.error_code.as_deref(), Some("secure"));
+    }
+
+    const VENDOR_TOKEN: &str = "ghp_WatchdogVendorTokenMustNotLeak";
+    const VENDOR_NSEC: &str =
+        "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+
+    #[derive(Clone, Copy)]
+    enum FeedMode {
+        Deny,
+        Publish,
+        Poison,
+    }
+
+    struct SecretFeeds {
+        mode: std::cell::Cell<FeedMode>,
+        requests: std::cell::RefCell<Vec<ProbeRequest>>,
+    }
+
+    impl HttpClient for SecretFeeds {
+        async fn send(&self, request: ProbeRequest) -> Result<ProbeResponse, String> {
+            self.requests.borrow_mut().push(request.clone());
+            let secret = format!("Authorization: Bearer {VENDOR_TOKEN} {VENDOR_NSEC}");
+            if request.url.contains("security-advisories") {
+                return match self.mode.get() {
+                    FeedMode::Publish => Ok(ProbeResponse {
+                        status: 200,
+                        headers: HashMap::from([("etag".into(), r#"W/"advisories""#.into())]),
+                        body: b"[]".to_vec(),
+                        too_large: false,
+                    }),
+                    FeedMode::Deny | FeedMode::Poison => {
+                        Err(format!("dial failed {secret} token={VENDOR_TOKEN}"))
+                    }
+                };
+            }
+            let (status, etag, body) = match self.mode.get() {
+                FeedMode::Deny => (401, format!("Bearer {VENDOR_TOKEN}"), secret),
+                FeedMode::Publish => (
+                    200,
+                    format!("Bearer {VENDOR_TOKEN}"),
+                    format!(
+                        r#"[{{"tag_name":"v9.9.9","html_url":"https://github.com/getAlby/hub/releases/tag/v9.9.9","prerelease":false,"draft":false,"name":"{secret}","body":"token={VENDOR_TOKEN}"}}]"#
+                    ),
+                ),
+                FeedMode::Poison => (
+                    200,
+                    format!("Bearer {VENDOR_TOKEN}"),
+                    format!(
+                        r#"[{{"tag_name":"{VENDOR_NSEC}","html_url":"https://github.com/getAlby/hub/releases/tag/v9.9.9","prerelease":false,"draft":false,"name":"notes","body":""}}]"#
+                    ),
+                ),
+            };
+            Ok(ProbeResponse {
+                status,
+                headers: HashMap::from([("etag".into(), etag)]),
+                body: body.into_bytes(),
+                too_large: false,
+            })
+        }
+    }
+
+    fn persisted(store: &SqliteStore, monitor_id: &str) -> String {
+        let mut parts = Vec::new();
+        for key in ["releases:getAlby/hub", "advisories:getAlby/hub"] {
+            if let Some(row) = store.read_upstream(key).unwrap() {
+                parts.push(format!(
+                    "{key} etag={:?} payload={:?}",
+                    row.etag, row.payload_json
+                ));
+            }
+        }
+        if let Some(row) = store.read_vendor(monitor_id).unwrap() {
+            parts.push(format!("vendor {:?}", row.error_code));
+        }
+        if let Some(row) = store.read_version(monitor_id).unwrap() {
+            parts.push(format!(
+                "version {:?} {:?} {:?}",
+                row.latest, row.advisory_fingerprint, row.notice_fingerprint
+            ));
+        }
+        parts.join("\n")
+    }
+
+    #[tokio::test]
+    async fn a_vendor_failure_does_not_store_a_token_nsec_or_authorization_header() {
+        use watchdog_core::{check_result, MonitorMemory, MonitorStatus};
+
+        let store = SqliteStore::memory().unwrap();
+        let monitor = watchdog_core::catalog::monitor_by_id("sfs-alby-hub").unwrap();
+        let installed = check_result(
+            MonitorStatus::Healthy,
+            None,
+            "ready",
+            None,
+            Some("1.2.0".into()),
+        );
+        store
+            .commit_check(&CheckCommit {
+                monitor_id: &monitor.id,
+                project_id: &monitor.project_id,
+                previous_generation: 0,
+                memory: &MonitorMemory {
+                    observed_version: installed.observed_version.clone(),
+                    ..MonitorMemory::empty()
+                },
+                check: &installed,
+                now: 1,
+                notices: &[],
+                alerts: &[],
+                record_history: false,
+                catalog: CatalogFence::NONE,
+            })
+            .unwrap();
+        let get = |key: &str| {
+            if key == "GITHUB_TOKEN" {
+                VENDOR_TOKEN.to_string()
+            } else {
+                String::new()
+            }
+        };
+        let settings = load_settings(get);
+        let http = SecretFeeds {
+            mode: std::cell::Cell::new(FeedMode::Deny),
+            requests: std::cell::RefCell::default(),
+        };
+        let mut previous = None;
+        for now in [1_000_i64, 2_000, 3_000] {
+            let outcome = check_vendor(
+                &store,
+                &settings,
+                &get,
+                &http,
+                &monitor,
+                VendorId::AlbyHub,
+                now,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.error_code, Some("permission_denied"));
+            for alert in &outcome.alerts {
+                assert!(!alert.text.contains(VENDOR_TOKEN), "{}", alert.text);
+                assert!(!alert.text.contains("nsec1"), "{}", alert.text);
+                assert!(!alert.text.contains("Authorization"), "{}", alert.text);
+            }
+            assert!(
+                record_vendor(&store, &settings, &get, &monitor, previous, &outcome)
+                    .await
+                    .unwrap()
+            );
+            previous = store.read_vendor(&monitor.id).unwrap();
+            let stored = persisted(&store, &monitor.id);
+            assert!(!stored.contains(VENDOR_TOKEN), "{stored}");
+            assert!(!stored.contains("nsec1"), "{stored}");
+            assert!(!stored.contains("Authorization"), "{stored}");
+        }
+        assert_eq!(previous.unwrap().consecutive_failures, 3);
+        assert!(http.requests.borrow().iter().any(|request| {
+            request.headers.get("authorization").map(String::as_str)
+                == Some(&format!("Bearer {VENDOR_TOKEN}"))
+        }));
+        let queued = store
+            .claim_outbox(&OutboxClaim {
+                now: 10_000_000,
+                claim_until: 10_000_001,
+                destination: None,
+                limit: 20,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "redact-test",
+            })
+            .unwrap();
+        assert!(!queued.is_empty());
+        for row in &queued {
+            assert!(
+                !row.payload_text.contains(VENDOR_TOKEN),
+                "{}",
+                row.payload_text
+            );
+            assert!(!row.payload_text.contains("nsec1"), "{}", row.payload_text);
+            assert!(
+                !row.payload_text.contains("Authorization"),
+                "{}",
+                row.payload_text
+            );
+        }
+
+        http.mode.set(FeedMode::Publish);
+        let published = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            4_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            published
+                .version
+                .as_ref()
+                .and_then(|row| row.latest.as_deref()),
+            Some("v9.9.9")
+        );
+        assert!(record_vendor(
+            &store,
+            &settings,
+            &get,
+            &monitor,
+            store.read_vendor(&monitor.id).unwrap(),
+            &published
+        )
+        .await
+        .unwrap());
+        let stored = persisted(&store, &monitor.id);
+        assert!(stored.contains("v9.9.9"), "{stored}");
+        let advisories = store
+            .read_upstream("advisories:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(advisories.etag.as_deref(), Some(r#"W/"advisories""#));
+        assert!(!stored.contains(VENDOR_TOKEN), "{stored}");
+        assert!(!stored.contains("nsec1"), "{stored}");
+        assert!(!stored.contains("Authorization"), "{stored}");
+        let releases = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(releases.etag, None);
+
+        http.mode.set(FeedMode::Poison);
+        let poisoned = check_vendor(
+            &store,
+            &settings,
+            &get,
+            &http,
+            &monitor,
+            VendorId::AlbyHub,
+            5_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(poisoned.releases_state, "cached");
+        let kept = store
+            .read_upstream("releases:getAlby/hub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.payload_json, releases.payload_json);
+        assert_eq!(kept.etag, None);
+        let stored = persisted(&store, &monitor.id);
+        assert!(!stored.contains(VENDOR_TOKEN), "{stored}");
+        assert!(!stored.contains("nsec1"), "{stored}");
+        assert!(!http.requests.borrow().iter().any(|request| {
+            request
+                .headers
+                .get("if-none-match")
+                .is_some_and(|etag| etag.contains(VENDOR_TOKEN) || etag.contains("nsec1"))
+        }));
     }
 }
