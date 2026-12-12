@@ -446,7 +446,10 @@ async fn cloudflare_sender_talks_to_official_mdk_across_a_workerd_restart() {
         let commit_message: TransportMessage =
             serde_json::from_value(commit["message"].clone()).expect("commit");
         let recipient_before = native.epoch(&group).expect("recipient epoch");
-        native.ingest(commit_message).await.expect("accept remote commit");
+        native
+            .ingest(commit_message)
+            .await
+            .expect("accept remote commit");
         native.settle(&group).await.expect("apply remote commit");
         assert!(native.epoch(&group).expect("new epoch") > recipient_before);
     }
@@ -492,14 +495,30 @@ async fn cloudflare_sender_talks_to_official_mdk_across_a_workerd_restart() {
 
     for index in 0..3 {
         let text = format!("capacity reply {index}");
-        let reply = native.send_chat(&group, &text).await.expect("recipient reply");
-        publish_value(&worker_dir, &relay_url, &persist, &serde_json::to_value(reply).unwrap());
+        let reply = native
+            .send_chat(&group, &text)
+            .await
+            .expect("recipient reply");
+        publish_value(
+            &worker_dir,
+            &relay_url,
+            &persist,
+            &serde_json::to_value(reply).unwrap(),
+        );
         let synced = post(json!({"op": "sync", "relays": [relay_url]}));
-        assert!(synced["chats"].as_array().unwrap().iter().any(|chat| chat == &text));
+        assert!(synced["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chat| chat == &text));
     }
     let after_epochs = capacity_sample(SENDER, "three-epochs-and-incoming-messages");
-    assert!(after_epochs["messagesPerGroup"]["used"].as_u64().unwrap()
-        > baseline_capacity["messagesPerGroup"]["used"].as_u64().unwrap());
+    assert!(
+        after_epochs["messagesPerGroup"]["used"].as_u64().unwrap()
+            > baseline_capacity["messagesPerGroup"]["used"]
+                .as_u64()
+                .unwrap()
+    );
 
     let prepared = post(json!({
         "op": "send",
@@ -812,11 +831,17 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     let median = (latencies_ms[30] + latencies_ms[31]) / 2;
     let p95 = latencies_ms[58];
     let total: u128 = latencies_ms.iter().sum();
-    eprintln!("capacity sample: 62 settled sends took {total} ms, median {median} ms, p95 {p95} ms");
+    eprintln!(
+        "capacity sample: 62 settled sends took {total} ms, median {median} ms, p95 {p95} ms"
+    );
     let full_journal = capacity_sample(sender, "at-journal-target");
     assert_eq!(full_journal["unresolvedJournal"]["used"], 0);
     assert_eq!(full_journal["targetJournal"]["used"], 64);
-    assert!(full_journal["warnings"].as_array().unwrap().iter().any(|item| item == "targetJournal"));
+    assert!(full_journal["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "targetJournal"));
 
     let accepted_id = delivered["messageEventId"].clone();
     for fault in [
@@ -1011,7 +1036,12 @@ async fn autonomous_delivery_discovers_tokens_and_publishes_the_trigger() {
     assert_ne!(fresh["messageEventId"], failed_event);
     let restored = capacity_sample(sender, "retired-after-token-changes-and-restart");
     assert!(restored["retiredOperations"].as_u64().unwrap() >= 8);
-    assert!(restored["historyRecordsPerBucket"]["used"].as_u64().unwrap() > 0);
+    assert!(
+        restored["historyRecordsPerBucket"]["used"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 
     stop_child(&mut workerd);
     assert!(port_closed(standalone_port()));
@@ -1245,7 +1275,10 @@ fn capacity_sample(sender: &str, stage: &str) -> Value {
     let capacity = result["storageCapacity"].clone();
     assert!(capacity["plainSnapshotBytes"]["used"].as_u64().unwrap() > 0);
     assert!(capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap() > 0);
-    eprintln!("capacity sample: {stage} ({} ms) {capacity}", started.elapsed().as_millis());
+    eprintln!(
+        "capacity sample: {stage} ({} ms) {capacity}",
+        started.elapsed().as_millis()
+    );
     capacity
 }
 
@@ -1675,7 +1708,8 @@ async fn scheduled_incident_reaches_official_recipient_via_combined_worker() {
     let relay = start_relay(&worker_dir);
     let _relay_guard = KillProcess(relay.child.id());
 
-    let mut catalog: Value = serde_json::from_str(include_str!("../../../../examples/orders/catalog.json")).unwrap();
+    let mut catalog: Value =
+        serde_json::from_str(include_str!("../../../../examples/orders/catalog.json")).unwrap();
     // This two-recipient fixture has its own readiness contract and a second sender.
     catalog["monitors"][0]["http"]["path"] = json!("/healthcheck");
     catalog["monitors"][0]["http"]["predicates"][0]["equals"] = json!("ok");
@@ -1795,8 +1829,14 @@ new_sqlite_classes = ["MarmotSender"]
     );
     let diagnostics_url = format!("{worker_url}/v1/diagnostics/marmot?project=orders");
     let uninitialized = worker_json(&diagnostics_url, None);
-    assert_eq!(uninitialized["authority"]["failure"]["code"], "account_uninitialized");
-    assert_eq!(uninitialized["authority"]["failure"]["stage"], "open_account");
+    assert_eq!(
+        uninitialized["authority"]["failure"]["code"],
+        "account_uninitialized"
+    );
+    assert_eq!(
+        uninitialized["authority"]["failure"]["stage"],
+        "open_account"
+    );
     assert_eq!(uninitialized["authority"]["failure"]["httpStatus"], 400);
     let onboard = |project, id| {
         let reply = request_onboard(project, id);
@@ -1836,8 +1876,22 @@ new_sqlite_classes = ["MarmotSender"]
         serde_json::from_slice::<Value>(&output.stdout).unwrap()[0]["results"].clone()
     };
 
-    let first_package = publish_device_key_package(&worker_dir, &relay.url, &scratch.0, &recipient, "first-device").await;
-    let second_package = publish_device_key_package(&worker_dir, &relay.url, &scratch.0, &second_device, "second-device").await;
+    let first_package = publish_device_key_package(
+        &worker_dir,
+        &relay.url,
+        &scratch.0,
+        &recipient,
+        "first-device",
+    )
+    .await;
+    let second_package = publish_device_key_package(
+        &worker_dir,
+        &relay.url,
+        &scratch.0,
+        &second_device,
+        "second-device",
+    )
+    .await;
     publish_key_package(&worker_dir, &relay.url, &scratch.0, &other_recipient).await;
     let tick = || {
         worker_json(&format!("{worker_url}/__scheduled?cron=*+*+*+*+*"), None);
@@ -1852,21 +1906,47 @@ new_sqlite_classes = ["MarmotSender"]
         if let Some(package) = package {
             welcomes.retain(|wrap| {
                 let event = serde_json::from_value(wrap.clone()).unwrap();
-                UnwrappedGift::from_gift_wrap(recipient.keys(), &event).unwrap().rumor.tags.iter()
-                    .any(|tag| tag.as_slice().first().is_some_and(|kind| kind == "e")
-                        && tag.as_slice().get(1).is_some_and(|id| id == package))
+                UnwrappedGift::from_gift_wrap(recipient.keys(), &event)
+                    .unwrap()
+                    .rumor
+                    .tags
+                    .iter()
+                    .any(|tag| {
+                        tag.as_slice().first().is_some_and(|kind| kind == "e")
+                            && tag.as_slice().get(1).is_some_and(|id| id == package)
+                    })
             });
         }
-        assert_eq!(welcomes.len(), 1, "recipient did not independently retrieve its Welcome");
+        assert_eq!(
+            welcomes.len(),
+            1,
+            "recipient did not independently retrieve its Welcome"
+        );
         retrieved_transport(welcomes.pop().unwrap())
     };
-    let group = recipient.join_welcome(retrieve_welcome(&recipient, Some(&first_package))).await.unwrap();
-    let sibling_group = second_device.join_welcome(retrieve_welcome(&second_device, Some(&second_package))).await.unwrap();
-    let other_group = other_recipient.join_welcome(retrieve_welcome(&other_recipient, None)).await.unwrap();
+    let group = recipient
+        .join_welcome(retrieve_welcome(&recipient, Some(&first_package)))
+        .await
+        .unwrap();
+    let sibling_group = second_device
+        .join_welcome(retrieve_welcome(&second_device, Some(&second_package)))
+        .await
+        .unwrap();
+    let other_group = other_recipient
+        .join_welcome(retrieve_welcome(&other_recipient, None))
+        .await
+        .unwrap();
     assert_ne!(group, other_group, "projects share a group");
     assert_eq!(group, sibling_group);
-    for (device, id) in [(&recipient, &group), (&second_device, &group), (&other_recipient, &other_group)] {
-        assert_eq!(device.project_chat(id).unwrap().conversation_kind, ChatConversationKind::Direct);
+    for (device, id) in [
+        (&recipient, &group),
+        (&second_device, &group),
+        (&other_recipient, &other_group),
+    ] {
+        assert_eq!(
+            device.project_chat(id).unwrap().conversation_kind,
+            ChatConversationKind::Direct
+        );
     }
     let plaintext = b"local-fcm-fixture";
     let server_hex = server.public_key().to_hex();
@@ -1952,12 +2032,21 @@ new_sqlite_classes = ["MarmotSender"]
             "conversationReady",
             "recipientTokenReady",
         ] {
-            assert_eq!(diagnostics["authority"][field], true, "{project}: {diagnostics}");
+            assert_eq!(
+                diagnostics["authority"][field], true,
+                "{project}: {diagnostics}"
+            );
         }
         assert_eq!(diagnostics["authority"]["activeConversationMode"], "direct");
-        assert_eq!(diagnostics["authority"]["configuredConversationMode"], "direct");
+        assert_eq!(
+            diagnostics["authority"]["configuredConversationMode"],
+            "direct"
+        );
         assert_eq!(diagnostics["authority"]["recipientAccounts"], 1);
-        assert_eq!(diagnostics["authority"]["recipientDevices"], if project == "orders" { 2 } else { 1 });
+        assert_eq!(
+            diagnostics["authority"]["recipientDevices"],
+            if project == "orders" { 2 } else { 1 }
+        );
         let capacity = &diagnostics["authority"]["storageCapacity"];
         assert!(capacity["sealedSnapshotBytes"]["used"].as_u64().unwrap() > 0);
         assert_eq!(capacity["groups"]["used"], 1);
@@ -1992,20 +2081,32 @@ new_sqlite_classes = ["MarmotSender"]
     assert_eq!(row["transport_disposition"], "reconcile", "{first}");
     let message_id = row["message_event_id"].as_str().unwrap();
     let inspected = worker_json(
-        &format!("{worker_url}/v1/outbox/{}/authority", row["id"].as_str().unwrap()),
+        &format!(
+            "{worker_url}/v1/outbox/{}/authority",
+            row["id"].as_str().unwrap()
+        ),
         None,
     );
     assert_eq!(inspected["admission"], "admitted", "{inspected}");
     assert_eq!(inspected["messageEventId"], message_id, "{inspected}");
     assert_eq!(inspected["messageAttempts"], 1, "{inspected}");
-    assert_eq!(inspected["conversationId"], hex::encode(group.as_slice()), "{inspected}");
-    assert!(!inspected.to_string().contains(row["payload_text"].as_str().unwrap()));
+    assert_eq!(
+        inspected["conversationId"],
+        hex::encode(group.as_slice()),
+        "{inspected}"
+    );
+    assert!(!inspected
+        .to_string()
+        .contains(row["payload_text"].as_str().unwrap()));
     assert!(inspected.get("targets").is_none());
     let delivery = worker_json(
         &format!("{worker_url}/v1/outbox/{}", row["id"].as_str().unwrap()),
         None,
     );
-    assert_eq!(delivery["transportFailure"]["code"], "notification_trigger_publication_failed");
+    assert_eq!(
+        delivery["transportFailure"]["code"],
+        "notification_trigger_publication_failed"
+    );
     assert_eq!(delivery["transportFailure"]["admission"], "admitted");
     assert_eq!(delivery["transportFailure"]["httpStatus"], 200);
     assert_eq!(delivery["messageState"], "relay_accepted");
@@ -2020,7 +2121,13 @@ new_sqlite_classes = ["MarmotSender"]
         .await
         .unwrap();
     assert_eq!(chats, [row["payload_text"].as_str().unwrap()]);
-    assert_eq!(second_device.ingest(retrieved_transport(events[0].clone())).await.unwrap(), chats);
+    assert_eq!(
+        second_device
+            .ingest(retrieved_transport(events[0].clone()))
+            .await
+            .unwrap(),
+        chats
+    );
     let events = query_relay(
         &worker_dir,
         &relay.url,
@@ -2094,8 +2201,14 @@ new_sqlite_classes = ["MarmotSender"]
          WHERE alert_class = 'test' AND project_id = 'nostrmash' AND destination = 'marmot'",
     );
     assert_eq!(test_delivery[0]["id"], test_alert["alertId"]);
-    assert_eq!(test_delivery[0]["message_state"], "relay_accepted", "{test_delivery}");
-    assert_eq!(test_delivery[0]["push_state"], "relay_accepted", "{test_delivery}");
+    assert_eq!(
+        test_delivery[0]["message_state"], "relay_accepted",
+        "{test_delivery}"
+    );
+    assert_eq!(
+        test_delivery[0]["push_state"], "relay_accepted",
+        "{test_delivery}"
+    );
     assert_eq!(test_delivery[0]["auth_message_submissions"], 1);
     let direct = hex::encode(other_group.as_slice());
     let original_config = fs::read_to_string(operational).unwrap();
@@ -2104,57 +2217,115 @@ new_sqlite_classes = ["MarmotSender"]
         assert!(port_closed(port));
         *worker = start_watchdog_workerd(&wrangler, operational, state, port, &scratch.0);
     };
-    fs::write(operational, original_config.replace(
-        "MARMOT_BOOTSTRAP_RELAYS =",
-        "MARMOT_NOSTRMASH_CONVERSATION_MODE = \"group\"
+    fs::write(
+        operational,
+        original_config.replace(
+            "MARMOT_BOOTSTRAP_RELAYS =",
+            "MARMOT_NOSTRMASH_CONVERSATION_MODE = \"group\"
 MARMOT_NOSTRMASH_GROUP_NAME = \"NostrMash Alerts\"
 MARMOT_BOOTSTRAP_RELAYS =",
-    )).unwrap();
+        ),
+    )
+    .unwrap();
     restart(&mut worker);
-    let diagnostics = || worker_json(&format!("{worker_url}/v1/diagnostics/marmot?project=nostrmash"), None)["authority"].clone();
+    let diagnostics = || {
+        worker_json(
+            &format!("{worker_url}/v1/diagnostics/marmot?project=nostrmash"),
+            None,
+        )["authority"]
+            .clone()
+    };
     assert_eq!(diagnostics()["activeConversationMode"], "direct");
     assert_eq!(diagnostics()["migrationRequired"], true);
-    let migration = |id, step| worker_json(
-        &format!("{worker_url}/v1/diagnostics/marmot/onboard"),
-        Some(&json!({"projectId": "nostrmash", "operationId": id, "migration": step})),
+    let migration = |id, step| {
+        worker_json(
+            &format!("{worker_url}/v1/diagnostics/marmot/onboard"),
+            Some(&json!({"projectId": "nostrmash", "operationId": id, "migration": step})),
+        )
+    };
+    let package = publish_device_key_package(
+        &worker_dir,
+        &relay.url,
+        &scratch.0,
+        &other_recipient,
+        "watchdog",
+    )
+    .await;
+    worker_json(
+        &control,
+        Some(&json!({"interruptedRecipient": other_recipient.public_key_hex()})),
     );
-    let package = publish_device_key_package(&worker_dir, &relay.url, &scratch.0, &other_recipient, "watchdog").await;
-    worker_json(&control, Some(&json!({"interruptedRecipient": other_recipient.public_key_hex()})));
     let prepared = migration("nm-named-v1", "prepare");
     assert_eq!(prepared["messageState"], "completion_unknown", "{prepared}");
     let named = prepared["groupIdHex"].as_str().unwrap();
     assert_ne!(named, direct);
     assert_eq!(diagnostics()["conversationId"], direct);
-    assert_eq!(migration("nm-named-v1", "commit")["blockedBy"], "migration_target_not_ready");
+    assert_eq!(
+        migration("nm-named-v1", "commit")["blockedBy"],
+        "migration_target_not_ready"
+    );
     restart(&mut worker);
     worker_json(&control, Some(&json!({"interruptedRecipient": ""})));
     let resumed = migration("nm-named-v1", "prepare");
     assert_eq!(resumed["groupIdHex"], named);
     assert_eq!(resumed["messageEventId"], prepared["messageEventId"]);
     assert_eq!(resumed["messageState"], "relay_accepted", "{resumed}");
-    let named_group = other_recipient.join_welcome(retrieve_welcome(&other_recipient, Some(&package))).await.unwrap();
+    let named_group = other_recipient
+        .join_welcome(retrieve_welcome(&other_recipient, Some(&package)))
+        .await
+        .unwrap();
     let named_chat = other_recipient.project_chat(&named_group).unwrap();
     assert_eq!(named_chat.conversation_kind, ChatConversationKind::Group);
     assert_eq!(named_chat.group_name, "NostrMash Alerts");
-    let mut named_record = token_record(named, &other_recipient.public_key_hex(),
-        other_recipient.own_leaf(&named_group).unwrap(), &server_hex, &relay.url, other_token, &encrypted_other);
-    named_record.owner_sig = push::sign_owner_proof(other_recipient.keys(), &named_record, false).unwrap();
-    publish_gossip(&worker_dir, &relay.url, &scratch.0, &other_recipient, &named_group, 447,
-        &json!({"v": "marmot-push-v1", "tokens": [gossip_entry(&named_record)]}).to_string()).await;
+    let mut named_record = token_record(
+        named,
+        &other_recipient.public_key_hex(),
+        other_recipient.own_leaf(&named_group).unwrap(),
+        &server_hex,
+        &relay.url,
+        other_token,
+        &encrypted_other,
+    );
+    named_record.owner_sig =
+        push::sign_owner_proof(other_recipient.keys(), &named_record, false).unwrap();
+    publish_gossip(
+        &worker_dir,
+        &relay.url,
+        &scratch.0,
+        &other_recipient,
+        &named_group,
+        447,
+        &json!({"v": "marmot-push-v1", "tokens": [gossip_entry(&named_record)]}).to_string(),
+    )
+    .await;
     let sync = || {
         query("UPDATE scheduler_leases SET lease_until = 0 WHERE job_name LIKE 'marmot-sync:%'");
         tick();
     };
     sync();
-    assert_eq!(diagnostics()["pendingMigration"]["testReady"], true, "{}", diagnostics());
-    assert_eq!(migration("nm-named-v1", "commit")["blockedBy"], "migration_test_pending");
+    assert_eq!(
+        diagnostics()["pendingMigration"]["testReady"],
+        true,
+        "{}",
+        diagnostics()
+    );
+    assert_eq!(
+        migration("nm-named-v1", "commit")["blockedBy"],
+        "migration_test_pending"
+    );
     let named_test = migration("nm-named-v1", "test");
     assert_eq!(named_test["messageState"], "relay_accepted", "{named_test}");
     assert_eq!(named_test["pushState"], "relay_accepted", "{named_test}");
-    assert_eq!(migration("nm-named-v1", "test")["messageEventId"], named_test["messageEventId"]);
+    assert_eq!(
+        migration("nm-named-v1", "test")["messageEventId"],
+        named_test["messageEventId"]
+    );
     assert_eq!(diagnostics()["conversationId"], direct);
     for _ in 0..2 {
-        assert_eq!(migration("nm-named-v1", "commit")["migrationStatus"], "committed");
+        assert_eq!(
+            migration("nm-named-v1", "commit")["migrationStatus"],
+            "committed"
+        );
     }
     assert_eq!(diagnostics()["conversationId"], named);
     assert_eq!(diagnostics()["activeConversationMode"], "group");
@@ -2164,18 +2335,30 @@ MARMOT_BOOTSTRAP_RELAYS =",
         assert_eq!(row[0]["message_state"], "relay_accepted", "{row}");
         assert_eq!(row[0]["push_state"], "relay_accepted", "{row}");
         assert_eq!(row[0]["auth_message_submissions"], 1, "{row}");
-        let mut events = query_relay(&worker_dir, &relay.url, &json!({"ids": [row[0]["message_event_id"]], "kinds": [445]}));
+        let mut events = query_relay(
+            &worker_dir,
+            &relay.url,
+            &json!({"ids": [row[0]["message_event_id"]], "kinds": [445]}),
+        );
         assert_eq!(events.len(), 1);
-        (retrieved_transport(events.pop().unwrap()), row[0]["payload_text"].as_str().unwrap().to_owned())
+        (
+            retrieved_transport(events.pop().unwrap()),
+            row[0]["payload_text"].as_str().unwrap().to_owned(),
+        )
     };
-    let queue_test = || worker_json(
+    let queue_test =
+        || {
+            worker_json(
         &format!("{worker_url}/v1/diagnostics/test-alert"),
         Some(&json!({"projectId": "nostrmash", "transport": "marmot", "dispatch": "scheduled"})),
-    )["alertId"].clone();
+    )["alertId"].clone()
+        };
     let named_alert = queue_test();
     tick();
     let (ciphertext, text) = assert_delivered(&named_alert);
-    let named_route = TransportEnvelope::GroupMessage { transport_group_id: other_recipient.group_route(&named_group).unwrap() };
+    let named_route = TransportEnvelope::GroupMessage {
+        transport_group_id: other_recipient.group_route(&named_group).unwrap(),
+    };
     assert_eq!(ciphertext.envelope, named_route);
     assert_eq!(other_recipient.ingest(ciphertext).await.unwrap(), [text]);
 
@@ -2185,22 +2368,33 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(diagnostics()["configuredConversationMode"], "direct");
     assert_eq!(diagnostics()["migrationRequired"], true);
     assert_eq!(migration("nm-direct-v2", "prepare")["groupIdHex"], direct);
-    assert_eq!(migration("nm-direct-v2", "test")["blockedBy"], "migration_target_not_ready");
+    assert_eq!(
+        migration("nm-direct-v2", "test")["blockedBy"],
+        "migration_target_not_ready"
+    );
     sync();
     let direct_test = migration("nm-direct-v2", "test");
     assert_eq!(direct_test["pushState"], "relay_accepted", "{direct_test}");
-    assert_eq!(migration("nm-direct-v2", "commit")["migrationStatus"], "committed");
+    assert_eq!(
+        migration("nm-direct-v2", "commit")["migrationStatus"],
+        "committed"
+    );
     restart(&mut worker);
     assert_eq!(diagnostics()["conversationId"], direct);
     assert_eq!(diagnostics()["migrationRequired"], false);
     let direct_alert = queue_test();
     tick();
     let (ciphertext, text) = assert_delivered(&direct_alert);
-    let direct_route = TransportEnvelope::GroupMessage { transport_group_id: other_recipient.group_route(&other_group).unwrap() };
+    let direct_route = TransportEnvelope::GroupMessage {
+        transport_group_id: other_recipient.group_route(&other_group).unwrap(),
+    };
     assert_eq!(ciphertext.envelope, direct_route);
     assert_eq!(other_recipient.ingest(ciphertext).await.unwrap(), [text]);
     assert_eq!(assert_delivered(&named_alert).0.envelope, named_route);
-    assert_eq!(assert_delivered(&test_alert["alertId"]).0.envelope, direct_route);
+    assert_eq!(
+        assert_delivered(&test_alert["alertId"]).0.envelope,
+        direct_route
+    );
 
     let health = || worker_json(&format!("{worker_url}/v1/status/transports"), None);
     let health_tick = || {
@@ -2208,47 +2402,78 @@ MARMOT_BOOTSTRAP_RELAYS =",
         tick();
     };
     health_tick();
-    assert_eq!(health()["projects"][0]["transports"]["nostr"]["health"], "disabled");
-    assert_eq!(health()["projects"][1]["transports"]["marmot"]["health"], "healthy");
-    query("INSERT INTO alert_outbox (id, alert_class, monitor_id, project_id, dedupe_key,
+    assert_eq!(
+        health()["projects"][0]["transports"]["nostr"]["health"],
+        "disabled"
+    );
+    assert_eq!(
+        health()["projects"][1]["transports"]["marmot"]["health"],
+        "healthy"
+    );
+    query(
+        "INSERT INTO alert_outbox (id, alert_class, monitor_id, project_id, dedupe_key,
         destination, severity, state, payload_text, next_attempt_at, created_at, updated_at)
         SELECT 'health-test-' || id, 'outage', 'orders-api', 'orders', 'health-test-' || id,
             'marmot', 'critical', 'failed', '', 0, 0, unixepoch() * 1000
-        FROM (SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3)");
-    for _ in 0..5 { health_tick(); }
-    let health_rows = || query("SELECT destination, state, dedupe_key FROM alert_outbox
+        FROM (SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3)",
+    );
+    for _ in 0..5 {
+        health_tick();
+    }
+    let health_rows = || {
+        query(
+            "SELECT destination, state, dedupe_key FROM alert_outbox
         WHERE alert_class = 'transport_health' AND monitor_id = 'transport-health-marmot'
-        ORDER BY created_at");
+        ORDER BY created_at",
+        )
+    };
     let opened = health_rows();
     assert_eq!(opened.as_array().unwrap().len(), 1, "{opened}");
     assert_eq!(opened[0]["destination"], "telegram", "{opened}");
     assert_eq!(opened[0]["state"], "relay_accepted", "{opened}");
     let transports = health()["projects"][0]["transports"].clone();
     assert_eq!(transports["marmot"]["health"], "degraded", "{transports}");
-    assert_eq!(transports["marmot"]["independentChannel"], "Telegram", "{transports}");
-    assert_eq!(transports["marmot"]["consecutiveUnsuccessfulOperations"], 3, "{transports}");
-    let repair_test = worker_json(&format!("{worker_url}/v1/diagnostics/test-alert"),
-        Some(&json!({"projectId": "orders", "transport": "marmot", "dispatch": "scheduled"})));
+    assert_eq!(
+        transports["marmot"]["independentChannel"], "Telegram",
+        "{transports}"
+    );
+    assert_eq!(
+        transports["marmot"]["consecutiveUnsuccessfulOperations"], 3,
+        "{transports}"
+    );
+    let repair_test = worker_json(
+        &format!("{worker_url}/v1/diagnostics/test-alert"),
+        Some(&json!({"projectId": "orders", "transport": "marmot", "dispatch": "scheduled"})),
+    );
     tick();
     assert_delivered(&repair_test["alertId"]);
-    for _ in 0..4 { health_tick(); }
+    for _ in 0..4 {
+        health_tick();
+    }
     let recovered = health_rows();
     assert_eq!(recovered.as_array().unwrap().len(), 2, "{recovered}");
     assert_eq!(recovered[1]["destination"], "telegram", "{recovered}");
     assert_eq!(recovered[1]["state"], "relay_accepted", "{recovered}");
-    assert!(recovered[1]["dedupe_key"].as_str().unwrap().ends_with(":recovery"));
+    let recovery_key = recovered[1]["dedupe_key"].as_str().unwrap();
+    assert!(
+        recovery_key.contains(":recovery:telegram:"),
+        "{recovery_key}"
+    );
 
     // At retention time the accepted rows can expire before older dead letters.
     // The last confirmed receipt still proves those earlier failures were cleared.
-    query("DELETE FROM alert_outbox WHERE project_id = 'orders'
-        AND destination = 'marmot' AND state = 'relay_accepted'");
-    for _ in 0..4 { health_tick(); }
+    query(
+        "DELETE FROM alert_outbox WHERE project_id = 'orders'
+        AND destination = 'marmot' AND state = 'relay_accepted'",
+    );
+    for _ in 0..4 {
+        health_tick();
+    }
     let quiet = health()["projects"][0]["transports"]["marmot"].clone();
     assert_eq!(quiet["health"], "healthy", "{quiet}");
     assert_eq!(quiet["consecutiveUnsuccessfulOperations"], 0, "{quiet}");
     assert_eq!(health_rows().as_array().unwrap().len(), 2);
     stop_child(&mut worker.0);
-
 }
 
 fn retrieved_transport(event: Value) -> TransportMessage {

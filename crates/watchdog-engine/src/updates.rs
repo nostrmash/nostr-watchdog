@@ -85,9 +85,11 @@ where
             get,
             http,
             clock,
-            &owner,
-            deadline_ms,
-            catalog,
+            VendorCycle {
+                owner: &owner,
+                deadline_ms,
+                catalog,
+            },
         )
         .await
     }
@@ -117,15 +119,19 @@ where
     release
 }
 
+struct VendorCycle<'a> {
+    owner: &'a str,
+    deadline_ms: i64,
+    catalog: CatalogFence,
+}
+
 async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     store: &S,
     settings: &Settings,
     get: &impl Fn(&str) -> String,
     http: &H,
     clock: &C,
-    owner: &str,
-    deadline_ms: i64,
-    catalog: CatalogFence,
+    cycle: VendorCycle<'_>,
 ) -> Result<Option<&'static str>, watchdog_store::StoreError> {
     let mut vendors = Vec::new();
     for monitor in watchdog_core::catalog::enabled_monitors(get) {
@@ -143,11 +149,11 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     let mut partial = 0;
     for (monitor, vendor, previous) in vendors {
         let now = clock.unix_ms();
-        if deadline_ms.saturating_sub(now) < settings.timeout_ms {
+        if cycle.deadline_ms.saturating_sub(now) < settings.timeout_ms {
             return Ok(Some("budget_exhausted"));
         }
         if !store
-            .renew_lease("updates", owner, now + 600_000, now)
+            .renew_lease("updates", cycle.owner, now + 600_000, now)
             .await?
         {
             return Ok(Some("lease_lost"));
@@ -196,7 +202,17 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
             // do not enqueue a reminder or a recovery for this result.
             continue;
         }
-        if !record_vendor(store, settings, get, &monitor, previous, &outcome, catalog).await? {
+        if !record_vendor(
+            store,
+            settings,
+            get,
+            &monitor,
+            previous,
+            &outcome,
+            cycle.catalog,
+        )
+        .await?
+        {
             return Ok(Some("commit_conflict"));
         }
     }

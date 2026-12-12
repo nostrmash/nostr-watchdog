@@ -417,11 +417,7 @@ fn strip_route_fingerprint(key: &str) -> &str {
         return key;
     }
     match head.rsplit_once(':') {
-        Some((_, kind))
-            if matches!(kind, "email" | "webhook" | "secondary_webhook" | "telegram") =>
-        {
-            head
-        }
+        Some((_, "email" | "webhook" | "secondary_webhook" | "telegram")) => head,
         _ => key,
     }
 }

@@ -798,24 +798,20 @@ fn fallback_draft(
         .as_ref()
         .map(|monitor| monitor.display_name.as_ref())
         .unwrap_or(row.monitor_id.as_str());
+    let fingerprint = watchdog_core::settings::telegram_route_fingerprint(
+        &get("TELEGRAM_CHAT_IDS"),
+        &row.project_id,
+    )?;
     Some(AlertDraft {
         id: format!("alt_{}", Uuid::new_v4()),
         alert_class: class,
         incident_id: row.incident_id.clone(),
         monitor_id: row.monitor_id.clone(),
         project_id: row.project_id.clone(),
-        dedupe_key: {
-            let Some(fingerprint) = watchdog_core::settings::telegram_route_fingerprint(
-                &get("TELEGRAM_CHAT_IDS"),
-                &row.project_id,
-            ) else {
-                return None;
-            };
-            format!(
-                "fallback:{}:telegram:{fingerprint}",
-                logical_notification_key(&row.dedupe_key)
-            )
-        },
+        dedupe_key: format!(
+            "fallback:{}:telegram:{fingerprint}",
+            logical_notification_key(&row.dedupe_key)
+        ),
         destination: Destination::Telegram,
         severity,
         text: format_telegram_fallback(

@@ -528,10 +528,15 @@ fn a_failing_transport_pages_once_through_a_healthy_one_and_then_reports_recover
     assert_eq!(notice["destination"], "telegram");
     assert_eq!(notice["severity"], "critical");
     // The episode began with the first failing sample.
+    let chat = watchdog_core::settings::telegram_route_fingerprint(
+        r#"{"smartflowsocial":"-1001"}"#,
+        "smartflowsocial",
+    )
+    .unwrap();
     assert_eq!(
         notice["dedupeKey"],
         format!(
-            "transport-health:smartflowsocial:nostr:{}:open",
+            "transport-health:smartflowsocial:nostr:{}:open:telegram:{chat}",
             NOW + MINUTE
         )
     );
@@ -571,7 +576,7 @@ fn a_failing_transport_pages_once_through_a_healthy_one_and_then_reports_recover
     assert_eq!(
         recovered[0]["dedupeKey"],
         format!(
-            "transport-health:smartflowsocial:nostr:{}:recovery",
+            "transport-health:smartflowsocial:nostr:{}:recovery:telegram:{chat}",
             NOW + MINUTE
         )
     );
