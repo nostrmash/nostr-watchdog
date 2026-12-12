@@ -1,6 +1,6 @@
 use nostr::nips::nip59::{GiftWrapBuilder, UnwrappedGift};
 use nostr::prelude::{
-    Event, FinalizeEvent, Keys, Kind, PublicKey, SecretKey, Tag, Timestamp, UnsignedEvent,
+    Event, FinalizeEvent, Keys, Kind, PublicKey, SecretKey, Tag, Timestamp, ToBech32, UnsignedEvent,
 };
 use thiserror::Error;
 
@@ -25,6 +25,56 @@ pub fn recipient_pubkey(value: &str) -> Result<String, Nip17Error> {
 pub fn normalize_sender_secret(value: &str) -> Result<String, Nip17Error> {
     let key = SecretKey::parse(value.trim()).map_err(|_| Nip17Error::Sender)?;
     Ok(key.to_secret_hex())
+}
+
+/// A dedicated sender. `secret` is the nsec. Callers store it and do not log it.
+pub struct DedicatedSender {
+    pub secret: String,
+    pub public_key: String,
+    pub entropy: [u8; 32],
+}
+
+/// Generates a new Nostr identity for Watchdog. This is not a person's key.
+pub fn generate_dedicated_sender() -> Result<DedicatedSender, &'static str> {
+    dedicated(Keys::generate().secret_key())
+}
+
+/// Imports a dedicated sender the operator already holds. An npub is refused.
+pub fn import_dedicated_sender(raw: &str) -> Result<DedicatedSender, &'static str> {
+    let key = SecretKey::parse(raw.trim()).map_err(|_| "sender_key_invalid")?;
+    dedicated(&key)
+}
+
+/// A random token for email, Telegram, or a probe. It is not a Nostr key.
+pub fn generate_operational_token() -> Result<([u8; 32], String), &'static str> {
+    let secret = Keys::generate().secret_key().to_secret_hex();
+    let bytes = decode_hex32(&secret).map_err(|_| "sender_key_invalid")?;
+    Ok((bytes, secret))
+}
+
+fn dedicated(key: &SecretKey) -> Result<DedicatedSender, &'static str> {
+    let secret = key.to_bech32().map_err(|_| "sender_key_invalid")?;
+    if !secret.starts_with("nsec1") {
+        return Err("sender_key_invalid");
+    }
+    let entropy = decode_hex32(&key.to_secret_hex()).map_err(|_| "sender_key_invalid")?;
+    let public_key = Keys::new(key.clone()).public_key().to_hex();
+    Ok(DedicatedSender {
+        secret,
+        public_key,
+        entropy,
+    })
+}
+
+fn decode_hex32(value: &str) -> Result<[u8; 32], ()> {
+    if value.len() != 64 {
+        return Err(());
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| ())?;
+    }
+    Ok(out)
 }
 
 pub fn public_key_hex(nsec: &str) -> Result<String, Nip17Error> {

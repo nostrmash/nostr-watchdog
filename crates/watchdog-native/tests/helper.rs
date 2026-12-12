@@ -501,9 +501,15 @@ async fn sync_reports_the_helper_s_answer() {
 async fn operator_onboarding_returns_the_established_conversation() {
     let helper = helper_answering(delivered());
 
-    let view = marmot::operator_onboard(&helper.vars(), PROJECT, "op-1", true)
-        .await
-        .unwrap();
+    let view = marmot::operator_onboard(
+        &SqliteStore::memory().unwrap(),
+        &helper.vars(),
+        PROJECT,
+        "op-1",
+        true,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(view["phase"], "established");
     assert_eq!(view["operationId"], "op-1");
@@ -516,11 +522,25 @@ async fn operator_onboarding_returns_the_established_conversation() {
     assert_eq!(onboard["replace"], true);
 
     assert_eq!(
-        marmot::operator_onboard(&helper.vars(), "unknown", "op-1", false).await,
+        marmot::operator_onboard(
+            &SqliteStore::memory().unwrap(),
+            &helper.vars(),
+            "unknown",
+            "op-1",
+            false
+        )
+        .await,
         Err("project_invalid".to_string())
     );
     assert_eq!(
-        marmot::operator_onboard(&vars_without_helper(), PROJECT, "op-1", false).await,
+        marmot::operator_onboard(
+            &SqliteStore::memory().unwrap(),
+            &vars_without_helper(),
+            PROJECT,
+            "op-1",
+            false
+        )
+        .await,
         Err("marmot_helper_unconfigured".to_string())
     );
 }

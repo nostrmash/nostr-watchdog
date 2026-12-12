@@ -113,6 +113,7 @@ pub async fn probe_once<H: HttpClient>(
                 progress_seconds: settings.progress_seconds,
                 heartbeat: None,
                 dns_resolver: &settings.dns_resolver,
+                pins_dns: get("WATCHDOG_RUNTIME") != "cloudflare",
             },
             http,
         )

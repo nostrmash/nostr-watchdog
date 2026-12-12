@@ -275,7 +275,13 @@ async fn a_telegram_page_is_accepted_only_when_the_api_confirms_it() {
     let chats = json!({"smartflowsocial": "-100123"}).to_string();
 
     let (endpoint, seen) = telegram(StatusCode::OK, json!({"ok": true})).await;
-    let outcome = deliver_telegram(&configured(&endpoint, &chats), &row, 5_000).await;
+    let outcome = deliver_telegram(
+        &SqliteStore::memory().unwrap(),
+        &configured(&endpoint, &chats),
+        &row,
+        5_000,
+    )
+    .await;
     assert!(outcome.accepted, "{:?}", outcome.error);
     assert_eq!(
         seen.lock().unwrap().as_slice(),
@@ -295,7 +301,13 @@ async fn a_telegram_page_is_accepted_only_when_the_api_confirms_it() {
         (StatusCode::OK, json!(["unexpected"])),
     ] {
         let (endpoint, _) = telegram(status, reply).await;
-        let outcome = deliver_telegram(&configured(&endpoint, &chats), &row, 5_000).await;
+        let outcome = deliver_telegram(
+            &SqliteStore::memory().unwrap(),
+            &configured(&endpoint, &chats),
+            &row,
+            5_000,
+        )
+        .await;
         // The page may be retried: Telegram did not confirm it.
         assert!(!outcome.accepted && !outcome.terminal);
         assert_eq!(outcome.error.as_deref(), Some("telegram_failed"));
@@ -342,7 +354,8 @@ async fn a_telegram_page_without_a_token_a_chat_or_a_valid_fixture_is_terminal()
             "telegram_fixture_unavailable",
         ),
     ] {
-        let outcome = deliver_telegram(&vars(&pairs), &row, 5_000).await;
+        let outcome =
+            deliver_telegram(&SqliteStore::memory().unwrap(), &vars(&pairs), &row, 5_000).await;
         assert!(!outcome.accepted && outcome.terminal, "{error}");
         assert_eq!(outcome.error.as_deref(), Some(error));
     }

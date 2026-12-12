@@ -403,6 +403,7 @@ where
             progress_seconds: observation.settings.progress_seconds,
             heartbeat: heartbeat.as_ref(),
             dns_resolver: &observation.settings.dns_resolver,
+            pins_dns: (observation.get)("WATCHDOG_RUNTIME") != "cloudflare",
         },
         observation.http,
     )

@@ -26,7 +26,8 @@ pub async fn deliver(
     row: &OutboxRow,
     claim: &str,
 ) -> DeliveryOutcome {
-    let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+    let secrets = crate::operator::opened_secrets(store, vars);
+    let get = |key: &str| crate::operator::resolve(vars, &secrets, key);
     let settings = load_settings(get);
     if !store
         .extend_claim(
@@ -55,7 +56,7 @@ pub async fn deliver(
     let Ok(recipient) = recipient_pubkey(&recipient_raw) else {
         return failed("recipient_invalid");
     };
-    let conversation = match conversation_config(vars, &project.id) {
+    let conversation = match conversation_config(store, vars, &project.id) {
         Ok(conversation) => conversation,
         Err(error) => return failed(error),
     };
@@ -888,12 +889,14 @@ async fn read_bounded_line(stream: &mut UnixStream, max: usize) -> Result<String
 }
 
 pub async fn operator_onboard(
+    store: &SqliteStore,
     vars: &HashMap<String, String>,
     project_id: &str,
     operation_id: &str,
     replace: bool,
 ) -> Result<Value, String> {
-    let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+    let secrets = crate::operator::opened_secrets(store, vars);
+    let get = |key: &str| crate::operator::resolve(vars, &secrets, key);
     let Some(project) = project_by_id(project_id) else {
         return Err("project_invalid".to_string());
     };
@@ -917,7 +920,7 @@ pub async fn operator_onboard(
         return Err("marmot_helper_unconfigured".to_string());
     };
     ensure_helper(vars, &socket).await?;
-    let conversation = conversation_config(vars, &project.id)?;
+    let conversation = conversation_config(store, vars, &project.id)?;
     let settings = load_settings(get);
     let setup = OnboardRequest {
         operation_id: operation_id.to_string(),
@@ -950,10 +953,24 @@ pub async fn operator_onboard(
 }
 
 fn conversation_config(
+    store: &SqliteStore,
     vars: &HashMap<String, String>,
     project: &str,
 ) -> Result<ConversationConfig, &'static str> {
-    ConversationConfig::from_env(project, |key| vars.get(key).map(String::as_str))
+    let secrets = crate::operator::opened_secrets(store, vars);
+    let upper = project.to_ascii_uppercase().replace('-', "_");
+    let mut values = HashMap::new();
+    for key in [
+        "MARMOT_CONVERSATION_MODE".to_string(),
+        format!("MARMOT_{upper}_CONVERSATION_MODE"),
+        format!("MARMOT_{upper}_GROUP_NAME"),
+    ] {
+        let value = crate::operator::resolve(vars, &secrets, &key);
+        if !value.is_empty() {
+            values.insert(key, value);
+        }
+    }
+    ConversationConfig::from_env(project, |key| values.get(key).map(String::as_str))
 }
 
 pub async fn conversation_readiness(
@@ -961,7 +978,7 @@ pub async fn conversation_readiness(
     vars: &HashMap<String, String>,
     project: &str,
 ) -> Value {
-    let conversation = match conversation_config(vars, project) {
+    let conversation = match conversation_config(store, vars, project) {
         Ok(conversation) => conversation,
         Err(error) => return json!({"error": error}),
     };
@@ -987,11 +1004,12 @@ pub async fn operator_migrate(
     action: &str,
 ) -> Result<Value, String> {
     let config = project_by_id(project).ok_or("project_invalid")?;
-    let get = |key: &str| vars.get(key).map(String::as_str).unwrap_or_default();
-    let account = public_key_hex(get(&config.sender_secret)).map_err(|_| "sender_key_invalid")?;
-    let recipient = configured_recipient(get("PROJECT_RECIPIENTS"), get("ADMIN_NPUB"), project)?;
+    let secrets = crate::operator::opened_secrets(store, vars);
+    let get = |key: &str| crate::operator::resolve(vars, &secrets, key);
+    let account = public_key_hex(&get(&config.sender_secret)).map_err(|_| "sender_key_invalid")?;
+    let recipient = configured_recipient(&get("PROJECT_RECIPIENTS"), &get("ADMIN_NPUB"), project)?;
     let recipient = recipient_pubkey(&recipient).map_err(|_| "recipient_invalid")?;
-    let conversation = conversation_config(vars, project)?;
+    let conversation = conversation_config(store, vars, project)?;
     let row = store
         .marmot_project(project)
         .map_err(|_| "marmot_binding_unavailable")?

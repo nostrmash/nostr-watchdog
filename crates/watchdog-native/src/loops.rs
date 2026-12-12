@@ -59,8 +59,9 @@ pub fn check_period(intervals_seconds: impl IntoIterator<Item = i64>) -> Duratio
 
 pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::AtomicBool>) {
     let period_for = |state: &AppState| {
+        let secrets = crate::operator::opened_secrets(&state.store, &state.vars);
         let enabled = watchdog_core::catalog::enabled_monitors(|key: &str| {
-            state.vars.get(key).cloned().unwrap_or_default()
+            crate::operator::resolve(&state.vars, &secrets, key)
         });
         check_period(enabled.iter().map(|monitor| monitor.interval_seconds))
     };
@@ -75,8 +76,9 @@ pub async fn check_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atomi
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
-        let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+        let secrets = crate::operator::opened_secrets(&state.store, &state.vars);
+        let settings = load_settings(|key| crate::operator::resolve(&state.vars, &secrets, key));
+        let get = |key: &str| crate::operator::resolve(&state.vars, &secrets, key);
         let notifier = native_notifier(&state, settings.timeout_ms);
         let peers = PeerLocations::from_config(&state.http, &settings, &get);
         let (fence, document) = match state.store.catalog_snapshot() {
@@ -132,8 +134,9 @@ pub async fn vendor_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atom
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
-        let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+        let secrets = crate::operator::opened_secrets(&state.store, &state.vars);
+        let settings = load_settings(|key| crate::operator::resolve(&state.vars, &secrets, key));
+        let get = |key: &str| crate::operator::resolve(&state.vars, &secrets, key);
         let notifier = native_notifier(&state, settings.timeout_ms);
         if let Err(error) = run_update_cycle(
             &Engine {
@@ -173,8 +176,9 @@ pub async fn transport_loop(
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
-        let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+        let secrets = crate::operator::opened_secrets(&state.store, &state.vars);
+        let settings = load_settings(|key| crate::operator::resolve(&state.vars, &secrets, key));
+        let get = |key: &str| crate::operator::resolve(&state.vars, &secrets, key);
         let deadline = now_ms() + 10_000;
         let mut notifier = native_notifier(&state, settings.timeout_ms);
         notifier.deadline_ms = Some(deadline);
@@ -217,8 +221,9 @@ pub async fn push_loop(
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let settings = load_settings(|key| state.vars.get(key).cloned().unwrap_or_default());
-        let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+        let secrets = crate::operator::opened_secrets(&state.store, &state.vars);
+        let settings = load_settings(|key| crate::operator::resolve(&state.vars, &secrets, key));
+        let get = |key: &str| crate::operator::resolve(&state.vars, &secrets, key);
         let deadline = now_ms() + 8_000;
         let mut notifier = native_notifier(&state, settings.timeout_ms);
         notifier.deadline_ms = Some(deadline);
@@ -257,7 +262,8 @@ pub async fn sync_loop(state: Arc<AppState>, stop: Arc<std::sync::atomic::Atomic
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        let get = |key: &str| state.vars.get(key).cloned().unwrap_or_default();
+        let secrets = crate::operator::opened_secrets(&state.store, &state.vars);
+        let get = |key: &str| crate::operator::resolve(&state.vars, &secrets, key);
         let settings = load_settings(get);
         if !watchdog_core::catalog::projects().iter().any(|project| {
             watchdog_core::settings::marmot_enabled_for(&settings, &get, &project.id)

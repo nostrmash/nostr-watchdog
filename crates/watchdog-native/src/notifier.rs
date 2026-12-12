@@ -32,7 +32,7 @@ impl Notifier for NativeNotifier {
     }
 
     async fn deliver_telegram(&self, row: &OutboxRow) -> DeliveryOutcome {
-        deliver_telegram(&self.vars, row, self.remaining_ms()).await
+        deliver_telegram(&self.store, &self.vars, row, self.remaining_ms()).await
     }
 
     async fn post_webhook(&self, request: WebhookRequest) -> Result<u16, String> {
@@ -71,7 +71,8 @@ pub async fn deliver_nostr(
     claim: &str,
     timeout_ms: i64,
 ) -> DeliveryOutcome {
-    let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
+    let secrets = crate::operator::opened_secrets(store, vars);
+    let get = |key: &str| crate::operator::resolve(vars, &secrets, key);
     watchdog_engine::deliver_nip17(
         store,
         &relay::NativeRelay,
@@ -85,12 +86,20 @@ pub async fn deliver_nostr(
 }
 
 pub async fn deliver_telegram(
+    store: &SqliteStore,
     vars: &HashMap<String, String>,
     row: &OutboxRow,
     timeout_ms: i64,
 ) -> DeliveryOutcome {
-    let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
-    let token = get("TELEGRAM_BOT_TOKEN");
+    let secrets = crate::operator::opened_secrets(store, vars);
+    let get = |key: &str| crate::operator::resolve(vars, &secrets, key);
+    let upper = row.project_id.to_ascii_uppercase().replace('-', "_");
+    let specific = get(&format!("TELEGRAM_BOT_TOKEN_{upper}"));
+    let token = if specific.is_empty() {
+        get("TELEGRAM_BOT_TOKEN")
+    } else {
+        specific
+    };
     let Some(chat) = telegram_chat(&get("TELEGRAM_CHAT_IDS"), &row.project_id) else {
         return terminal("telegram_unavailable");
     };

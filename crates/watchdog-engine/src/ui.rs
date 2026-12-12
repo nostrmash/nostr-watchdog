@@ -37,6 +37,8 @@ const WINDOWS: [(&str, i64); 3] = [("7d", 7), ("30d", 30), ("90d", 90)];
 pub enum Page {
     /// `/dashboard`, for an operator who holds a token.
     Dashboard,
+    /// `/setup`, the guided project form. It uses the same operator token.
+    Setup,
     /// `/status`, for anyone.
     Status,
 }
@@ -93,6 +95,10 @@ fn document(title: &str, view: &str, indexed: bool) -> String {
 pub fn page(settings: &Settings, page: Page) -> ApiResponse {
     let (enabled, html) = match page {
         Page::Dashboard => (settings.dashboard, document("Watchdog", "operator", false)),
+        Page::Setup => (
+            settings.dashboard,
+            document("Watchdog setup", "setup", false),
+        ),
         Page::Status => (
             settings.public_status_page,
             document(&settings.public_status_title, "public", true),

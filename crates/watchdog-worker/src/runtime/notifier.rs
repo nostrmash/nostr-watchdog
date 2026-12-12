@@ -27,6 +27,7 @@ use crate::logic::marmot::marmot_delivery_body;
 pub(super) struct WorkerNotifier {
     pub(super) db: D1Database,
     pub(super) vars: HashMap<String, String>,
+    pub(super) secrets: HashMap<String, String>,
     pub(super) timeout_ms: u64,
     pub(super) deadline_ms: Cell<i64>,
     pub(super) marmot: Option<ObjectNamespace>,
@@ -98,11 +99,32 @@ impl WorkerNotifier {
         })
     }
 
+    pub(super) fn setting(&self, key: &str) -> String {
+        watchdog_core::operator::resolve_setting(
+            key,
+            &|name| self.vars.get(name).cloned().unwrap_or_default(),
+            &watchdog_core::catalog::overlay_map(),
+            &self.secrets,
+        )
+    }
+
     pub(super) fn conversation_config(
         &self,
         project: &str,
     ) -> std::result::Result<ConversationConfig, &'static str> {
-        ConversationConfig::from_env(project, |key| self.vars.get(key).map(String::as_str))
+        let upper = project.to_ascii_uppercase().replace('-', "_");
+        let mut values = HashMap::new();
+        for key in [
+            "MARMOT_CONVERSATION_MODE".to_string(),
+            format!("MARMOT_{upper}_CONVERSATION_MODE"),
+            format!("MARMOT_{upper}_GROUP_NAME"),
+        ] {
+            let value = self.setting(&key);
+            if !value.is_empty() {
+                values.insert(key, value);
+            }
+        }
+        ConversationConfig::from_env(project, |key| values.get(key).map(String::as_str))
     }
 
     pub(super) fn request_timeout_ms(&self) -> u64 {
@@ -121,12 +143,13 @@ impl WorkerNotifier {
         project: &str,
     ) -> std::result::Result<(String, String, String), &'static str> {
         let config = watchdog_core::catalog::project_by_id(project).ok_or("invalid_project")?;
-        let get = |key| self.vars.get(key).map(String::as_str).unwrap_or_default();
-        let recipient =
-            configured_recipient(get("PROJECT_RECIPIENTS"), get("ADMIN_NPUB"), project)?;
+        let recipients = self.setting("PROJECT_RECIPIENTS");
+        let admin = self.setting("ADMIN_NPUB");
+        let recipient = configured_recipient(&recipients, &admin, project)?;
         let recipient =
             watchdog_notify::recipient_pubkey(&recipient).map_err(|_| "recipient_invalid")?;
-        let secret = watchdog_notify::normalize_sender_secret(get(&config.sender_secret))
+        let secret_raw = self.setting(&config.sender_secret);
+        let secret = watchdog_notify::normalize_sender_secret(&secret_raw)
             .map_err(|_| "sender_identity_invalid")?;
         let sender =
             watchdog_notify::public_key_hex(&secret).map_err(|_| "sender_identity_invalid")?;
@@ -136,7 +159,7 @@ impl WorkerNotifier {
 
 impl Notifier for WorkerNotifier {
     async fn deliver_nostr(&self, row: &OutboxRow, claim: &str) -> DeliveryOutcome {
-        let get = |key: &str| self.vars.get(key).cloned().unwrap_or_default();
+        let get = |key: &str| self.setting(key);
         let store = D1Store::new(&self.db);
         deliver_nip17(
             &store,
@@ -151,29 +174,24 @@ impl Notifier for WorkerNotifier {
     }
 
     async fn deliver_telegram(&self, row: &OutboxRow) -> DeliveryOutcome {
-        let token = self
-            .vars
-            .get("TELEGRAM_BOT_TOKEN")
-            .cloned()
-            .unwrap_or_default();
-        let Some(chat) = watchdog_core::catalog::telegram_chat(
-            self.vars
-                .get("TELEGRAM_CHAT_IDS")
-                .map(String::as_str)
-                .unwrap_or(""),
-            &row.project_id,
-        ) else {
+        let upper = row.project_id.to_ascii_uppercase().replace('-', "_");
+        let specific = self.setting(&format!("TELEGRAM_BOT_TOKEN_{upper}"));
+        let token = if specific.is_empty() {
+            self.setting("TELEGRAM_BOT_TOKEN")
+        } else {
+            specific
+        };
+        let chats = self.setting("TELEGRAM_CHAT_IDS");
+        let Some(chat) = watchdog_core::catalog::telegram_chat(&chats, &row.project_id) else {
             return terminal("telegram_unavailable");
         };
         if token.is_empty() {
             return terminal("telegram_unavailable");
         }
-        let get = |key| self.vars.get(key).map(String::as_str).unwrap_or_default();
-        let url = if get("ENVIRONMENT") == "test" {
-            let Some(url) = watchdog_core::settings::telegram_fixture_url(
-                "test",
-                get("WATCHDOG_TEST_TELEGRAM_ENDPOINT"),
-            ) else {
+        let environment = self.setting("ENVIRONMENT");
+        let endpoint = self.setting("WATCHDOG_TEST_TELEGRAM_ENDPOINT");
+        let url = if environment == "test" {
+            let Some(url) = watchdog_core::settings::telegram_fixture_url("test", &endpoint) else {
                 return terminal("telegram_fixture_unavailable");
             };
             url.to_string()

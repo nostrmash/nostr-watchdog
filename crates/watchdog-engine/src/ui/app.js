@@ -1167,7 +1167,16 @@
     if (state.operator) children.push(openIncidentsCard(overview.generatedAt));
     children.push(monitorsCard(overview));
     if (state.operator) {
-      children.push(closedIncidentsCard(), failedCard(), testCard(overview));
+      children.push(
+        el(
+          "p",
+          { class: "small" },
+          el("a", { href: "/setup", text: "Set up a project" }),
+        ),
+        closedIncidentsCard(),
+        failedCard(),
+        testCard(overview),
+      );
     }
     return children;
   }
@@ -1205,6 +1214,107 @@
     }, 60000);
   }
 
+  function startSetup() {
+    const box = { token: storedToken(), revision: null, note: "", ready: null };
+    const field = (key, label, type) =>
+      el(
+        "label",
+        { class: "small" },
+        label,
+        el("input", { "data-key": key, type: type || "text", autocomplete: "off" }),
+      );
+    function value(key) {
+      const node = app.querySelector("[data-key='" + key + "']");
+      return node ? node.value.trim() : "";
+    }
+    async function call(path, body) {
+      state.token = box.token;
+      const result = await api(path, { method: "POST", body: Object.assign({ expectedRevision: box.revision }, body) });
+      if (result.data && typeof result.data.revision === "number") box.revision = result.data.revision;
+      if (!result.ok) box.note = (result.data && result.data.error) || "The change was rejected.";
+      else box.note = "";
+      return result;
+    }
+    async function draw() {
+      const children = [
+        el("h1", { text: "Set up a project" }),
+        el("p", {
+          class: "small muted",
+          text: "Direct conversation is the default. A group is used only when you ask for one. This page does not send a test alert.",
+        }),
+      ];
+      if (!box.token) {
+        children.push(
+          field("token", "Operator token", "password"),
+          el("button", {
+            type: "button",
+            text: "Continue",
+            onclick: () => {
+              box.token = value("token");
+              storeToken(box.token);
+              draw();
+            },
+          }),
+        );
+      } else {
+        children.push(
+          field("project", "Project id"),
+          field("name", "Project name"),
+          field("monitor", "Monitor id"),
+          field("monitorName", "Monitor name"),
+          field("url", "HTTPS URL"),
+          field("recipient", "Recipient public key"),
+          el("label", { class: "small" }, el("input", { "data-key": "group", type: "checkbox" }), " Use a group conversation"),
+          field("groupName", "Group name"),
+          el("button", {
+            type: "button",
+            text: "Save",
+            onclick: save,
+          }),
+        );
+      }
+      if (box.note) children.push(el("p", { class: "notice warn", text: box.note }));
+      if (box.ready) {
+        children.push(el("pre", { text: JSON.stringify(box.ready, null, 2) }));
+      }
+      children.push(el("p", { class: "small" }, el("a", { href: "/dashboard", text: "Dashboard" })));
+      replace(app, children);
+    }
+    async function save() {
+      const project = value("project");
+      const created = await call("/v1/operator/projects", { id: project, name: value("name") });
+      if (!created.ok) return draw();
+      const monitor = await call("/v1/operator/monitors", {
+        id: value("monitor"),
+        project,
+        name: value("monitorName"),
+        url: value("url"),
+      });
+      if (!monitor.ok) return draw();
+      const sender = await call("/v1/operator/credentials/generate", {
+        project,
+        purpose: "nostr_sender",
+        attach: true,
+      });
+      if (!sender.ok) return draw();
+      const route = await call("/v1/operator/routes", {
+        project,
+        recipient: value("recipient"),
+        conversation: app.querySelector("[data-key='group']").checked ? "group" : "direct",
+        groupName: value("groupName"),
+      });
+      if (!route.ok) return draw();
+      state.token = box.token;
+      const status = await api("/v1/operator/onboarding?project=" + encodeURIComponent(project));
+      box.ready = status.data;
+      if (box.ready) box.ready.senderPublicKey = sender.data.publicKey || "";
+      draw();
+    }
+    state.token = box.token;
+    draw();
+  }
+
   if (view === "public") startPublic();
+  else if (view === "setup") startSetup();
   else startOperator();
 })();
