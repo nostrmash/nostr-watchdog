@@ -61,7 +61,10 @@ def challenged(document):
 # A challenge is the runner not being allowed to read the page. It is not a
 # Worker that answered and said it was down. Both documents have to be
 # unreadable for that to stand in for the health check. The scheduler check
-# still has to pass.
+# still has to pass. An HTTP error body is not that challenge, even when the
+# JSON repeats a healthy shape.
+if health.get("observation") == "fail" or ready.get("observation") == "fail":
+    raise SystemExit("healthz is not live")
 if challenged(health) and challenged(ready):
     print("operational: public health returned a challenge; the runner did not read it")
 elif health.get("live") is not True or health.get("status") != "ok":
@@ -103,6 +106,23 @@ required = {"DB", "MARMOT_SENDER"}
 names = set(bindings.get("names", []))
 if not required.issubset(names):
     raise SystemExit("a required binding is missing")
+authority_path = fixture / "authority.json"
+if not authority_path.exists():
+    raise SystemExit("authority evidence is unavailable")
+authority = json.loads(authority_path.read_text())
+expected_sha = (fixture / "expected_sha").read_text().strip()
+if authority.get("available") is not True:
+    raise SystemExit("authority evidence is unavailable")
+if not authority.get("databaseId") or authority.get("durableObject") != "MARMOT_SENDER":
+    raise SystemExit("a required binding is missing")
+if authority.get("revision") != expected_sha:
+    raise SystemExit("authority revision does not match the upload")
+for key in ("conversationReady", "recipientTokenReady", "storageIntegrity", "pendingAgeMs"):
+    if key not in authority or authority.get(key) is None:
+        raise SystemExit("authority evidence is unavailable")
+capacity = authority.get("capacityWarning")
+if capacity:
+    print(f"operational warning: {capacity}")
 checks = scheduler.get("checks") if isinstance(scheduler.get("checks"), dict) else scheduler
 if checks.get("available") is False:
     raise SystemExit("scheduler evidence is unavailable")

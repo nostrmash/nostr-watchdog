@@ -3,7 +3,9 @@
 //! configuration failure.
 
 use watchdog_core::email::{email_configured, email_request, EmailMessage};
-use watchdog_core::settings::{route_for, Settings};
+use watchdog_core::settings::{
+    email_route_fingerprint, route_binding, route_for, route_target_status, Settings,
+};
 use watchdog_store::OutboxRow;
 
 use crate::delivery::{DeliveryOutcome, Notifier};
@@ -45,6 +47,17 @@ pub(crate) async fn deliver_email<N: Notifier>(
     get: &impl Fn(&str) -> String,
     row: &OutboxRow,
 ) -> DeliveryOutcome {
+    let current = email_route_fingerprint(
+        &get("EMAIL_RECIPIENTS"),
+        &get("EMAIL_SUBMIT_URL"),
+        &row.project_id,
+        get("PRIVATE_NETWORK_PROFILE") == "true",
+    );
+    if let Err(reason) =
+        route_target_status(route_binding(&row.dedupe_key, "email"), current.as_deref())
+    {
+        return outcome(false, true, Some(reason));
+    }
     let request = match email_request(
         get,
         &row.project_id,

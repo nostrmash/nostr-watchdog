@@ -192,7 +192,7 @@ impl OperationalStore for D1Store<'_> {
         finished_at: Option<i64>,
         error: Option<&str>,
         success_at: Option<i64>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         D1Store::mark_run(
             self,
             name,

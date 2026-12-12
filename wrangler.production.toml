@@ -46,6 +46,9 @@ crons = ["* * * * *", "0 * * * *"]
 
 [vars]
 ENVIRONMENT = "production"
+# The deploy script replaces this with the uploaded commit. An empty value is
+# not a successful scheduler identity.
+WATCHDOG_REVISION = ""
 WATCHDOG_ENABLED = "true"
 ALERTS_ENABLED = "true"
 ADMIN_NPUB = "npub1gytxq5nvgxdx3c8lk2wahxthn9s0dfnd4pyvcca32wdv2mk0jz9sprxxh6"

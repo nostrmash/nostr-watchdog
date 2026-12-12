@@ -249,10 +249,25 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
             });
             response.body["pushTokens"] =
                 serde_json::json!(if tokens_ready { "ready" } else { "missing" });
+            response.body["conversationReady"] = serde_json::json!(conversations_ready);
+            response.body["recipientTokenReady"] = serde_json::json!(tokens_ready);
+            response.body["storageIntegrity"] = serde_json::json!(if observations
+                .iter()
+                .all(|view| view["storageIntegrity"] == "checked")
+            {
+                "checked"
+            } else {
+                "unknown"
+            });
             if !conversations_ready {
                 response.status = 503;
                 response.body["ready"] = serde_json::json!(false);
             }
+            response.body_bytes = encode_body(&response.body)?;
+        } else {
+            response.body["conversationReady"] = serde_json::json!("not_configured");
+            response.body["recipientTokenReady"] = serde_json::json!("not_configured");
+            response.body["storageIntegrity"] = serde_json::json!("not_configured");
             response.body_bytes = encode_body(&response.body)?;
         }
         return exact_response(response);

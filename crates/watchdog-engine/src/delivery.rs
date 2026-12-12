@@ -439,6 +439,30 @@ where
     G: Fn(&str) -> String,
 {
     let notifier = engine.notifier;
+    if row.destination == Destination::Telegram {
+        let current = watchdog_core::settings::telegram_route_fingerprint(
+            &(engine.get)("TELEGRAM_CHAT_IDS"),
+            &row.project_id,
+        );
+        if let Err(reason) = watchdog_core::settings::route_target_status(
+            watchdog_core::settings::route_binding(&row.dedupe_key, "telegram"),
+            current.as_deref(),
+        ) {
+            return DeliveryOutcome {
+                accepted: false,
+                terminal: true,
+                hold_attempt: false,
+                error: Some(reason.to_string()),
+                accepted_relays: Vec::new(),
+                failed_relays: Vec::new(),
+                message_phase: None,
+                push_phase: None,
+                message_event_id: None,
+                push_envelope: None,
+                operation: None,
+            };
+        }
+    }
     let mut outcome = match row.destination {
         Destination::Telegram => notifier.deliver_telegram(row).await,
         Destination::Email => crate::email::deliver_email(notifier, engine.get, row).await,
@@ -780,7 +804,18 @@ fn fallback_draft(
         incident_id: row.incident_id.clone(),
         monitor_id: row.monitor_id.clone(),
         project_id: row.project_id.clone(),
-        dedupe_key: format!("fallback:{}", logical_notification_key(&row.dedupe_key)),
+        dedupe_key: {
+            let Some(fingerprint) = watchdog_core::settings::telegram_route_fingerprint(
+                &get("TELEGRAM_CHAT_IDS"),
+                &row.project_id,
+            ) else {
+                return None;
+            };
+            format!(
+                "fallback:{}:telegram:{fingerprint}",
+                logical_notification_key(&row.dedupe_key)
+            )
+        },
         destination: Destination::Telegram,
         severity,
         text: format_telegram_fallback(

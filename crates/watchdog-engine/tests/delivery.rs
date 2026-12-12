@@ -147,7 +147,7 @@ impl Fixture {
                     incident_id: Some(format!("inc_{id}")),
                     monitor_id: "sfs-web".to_string(),
                     project_id: "smartflowsocial".to_string(),
-                    dedupe_key: format!("incident:inc_{id}:open:{}", destination.as_str()),
+                    dedupe_key: bound_dedupe(&format!("incident:inc_{id}:open"), destination),
                     destination,
                     severity,
                     text: format!("🔴 Critical outage · SmartFlowSocial app readiness\n{id}"),
@@ -250,6 +250,22 @@ impl Notifier for Fixture {
     async fn deliver_telegram(&self, row: &OutboxRow) -> DeliveryOutcome {
         self.answer(Destination::Telegram, row)
     }
+}
+
+fn bound_dedupe(head: &str, destination: Destination) -> String {
+    if destination == Destination::Telegram {
+        let fingerprint = watchdog_core::settings::telegram_route_fingerprint(
+            r#"{"smartflowsocial":"1"}"#,
+            "smartflowsocial",
+        )
+        .expect("chat");
+        return format!("{head}:telegram:{fingerprint}");
+    }
+    format!("{head}:{}", destination.as_str())
+}
+
+fn telegram_fallback(logical: &str) -> String {
+    bound_dedupe(&format!("fallback:{logical}"), Destination::Telegram)
 }
 
 fn get(vars: Vars<'_>, key: &str) -> String {
@@ -434,7 +450,7 @@ async fn a_critical_page_on_a_disabled_transport_moves_to_telegram() {
     let fallbacks = fixture.fallbacks();
     assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
     let (id, dedupe, state) = &fallbacks[0];
-    assert_eq!(dedupe, "fallback:incident:inc_page:open");
+    assert_eq!(dedupe, &telegram_fallback("incident:inc_page:open"));
     assert_eq!(state, "queued");
     let fallback = fixture.row(id);
     assert_eq!(fallback.severity, Severity::Critical);
@@ -527,7 +543,7 @@ async fn two_transports_failing_for_one_incident_share_one_fallback() {
     );
     let fallbacks = fixture.fallbacks();
     assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
-    assert_eq!(fallbacks[0].1, "fallback:incident:inc_1:open");
+    assert_eq!(fallbacks[0].1, telegram_fallback("incident:inc_1:open"));
 }
 
 #[tokio::test]
@@ -745,7 +761,7 @@ async fn a_row_older_than_a_day_is_settled_with_a_fallback_and_a_fresh_row_is_le
     // Only the critical page reaches Telegram.
     let fallbacks = fixture.fallbacks();
     assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
-    assert_eq!(fallbacks[0].1, "fallback:incident:inc_old:open");
+    assert_eq!(fallbacks[0].1, telegram_fallback("incident:inc_old:open"));
 
     // Settling again changes nothing.
     fixture.settle(&FALLBACK).await;
@@ -807,7 +823,7 @@ async fn a_row_with_an_unknown_name_is_settled_without_a_fallback_and_blocks_not
     // The fallback belongs to the readable row behind the broken one.
     let fallbacks = fixture.fallbacks();
     assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
-    assert_eq!(fallbacks[0].1, "fallback:incident:inc_old:open");
+    assert_eq!(fallbacks[0].1, telegram_fallback("incident:inc_old:open"));
 }
 
 #[tokio::test]

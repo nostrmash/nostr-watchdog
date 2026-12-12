@@ -61,7 +61,9 @@ ON CONFLICT(monitor_id) DO UPDATE SET
    security_reminded_at = excluded.security_reminded_at,
    generation = excluded.generation,
    commit_token = excluded.commit_token
-WHERE observed_versions.generation = ?12";
+WHERE observed_versions.generation = ?12
+  AND COALESCE((SELECT generation FROM catalog_head WHERE singleton = 1), 0) = ?13
+  AND COALESCE((SELECT revision_id FROM catalog_head WHERE singleton = 1), 0) = ?14";
 
     /// Queues a vendor alert only when the vendor row carries this cycle's commit token.
     ENQUEUE_ALERT = "INSERT OR IGNORE INTO alert_outbox (
@@ -131,7 +133,9 @@ WHERE vendor_checks.generation = ?20
   AND (?21 = 0 OR EXISTS (
     SELECT 1 FROM observed_versions
     WHERE monitor_id = ?1 AND generation = ?22 AND commit_token = ?19
-  ))";
+  ))
+  AND COALESCE((SELECT generation FROM catalog_head WHERE singleton = 1), 0) = ?23
+  AND COALESCE((SELECT revision_id FROM catalog_head WHERE singleton = 1), 0) = ?24";
 
     /// Removes feed responses fetched before `?1`. A row that still carries a rate limit after `?2`
     /// stays, so the limit is not forgotten.

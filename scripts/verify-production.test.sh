@@ -14,6 +14,7 @@ write_base() {
   printf '%s\n' '{"ready":true,"database":"ok","schema":"ok","configuration":"ok","scheduler":"fresh","transports":{"marmot":"ready","telegram":"intentionally_disabled"}}' >"$dir/readyz.json"
   printf '%s\n' '{"scripts":[{"name":"watchdog","crons":["* * * * *"]}]}' >"$dir/schedules.json"
   printf '%s\n' '{"names":["DB","MARMOT_SENDER"]}' >"$dir/bindings.json"
+  printf '%s\n' "{\"available\":true,\"databaseId\":\"db\",\"durableObject\":\"MARMOT_SENDER\",\"revision\":\"$2\",\"pendingAgeMs\":0,\"conversationReady\":true,\"recipientTokenReady\":true,\"storageIntegrity\":\"checked\",\"capacityWarning\":null}" >"$dir/authority.json"
   printf '%s\n' '{"successAfterUpload":true}' >"$dir/scheduler.json"
   printf '%s\n' '{"newDeployFaults":0}' >"$dir/dead_letters.json"
   printf '%s\n' 'challenge' >"$dir/canonical.txt"
@@ -172,5 +173,21 @@ if sh scripts/verify-production.sh --fixture "$root/unread" >/tmp/verify-unread.
   exit 1
 fi
 grep -q "healthz is not live" /tmp/verify-unread.txt
+
+write_base "$root/no-authority" abc abc
+rm "$root/no-authority/authority.json"
+if sh scripts/verify-production.sh --fixture "$root/no-authority" >/tmp/verify-authority.txt 2>&1; then
+  echo "missing authority evidence passed verification" >&2
+  exit 1
+fi
+grep -q "authority evidence is unavailable" /tmp/verify-authority.txt
+
+write_base "$root/denied" abc abc
+printf '%s\n' '{"live":true,"status":"ok","observation":"fail","available":false}' >"$root/denied/healthz.json"
+if sh scripts/verify-production.sh --fixture "$root/denied" >/tmp/verify-denied.txt 2>&1; then
+  echo "a JSON error document passed verification" >&2
+  exit 1
+fi
+grep -q "healthz is not live" /tmp/verify-denied.txt
 
 echo "verify production ok"

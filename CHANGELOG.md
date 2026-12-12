@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A NIP-17 operation binds its recipient, including when the project has only one. The stored gift wrap has to name that recipient. Changing, removing, or rotating the configured recipient does not retarget a pending operation, and a historical row that never recorded a recipient is not guessed from the current list. Email, webhook, and Telegram rows bind a fingerprint of the target. A later edit does not deliver the stored alert to the new target. Marmot rows are unchanged.
+- A successful scheduler row records the deployed commit. Deployment verification accepts that success only when the row names the uploaded commit, the commit landed, and the evidence was read. A missing authority check, a JSON error page, or a success from an unnamed build is not a pass.
+- The external dead-man GET runs only after this invocation still holds the lease and the scheduler commit matched, and only while every monitor is inside its freshness window. A lost lease, a rejected commit, a stall, a non-2xx answer, and a timeout do not refresh it. The attempt and the acceptance are stored separately. The URL is not logged.
+- A vendor commit is dropped when the catalog head is no longer the one the cycle started with, or when the monitor was edited, paused, or removed. The previous history stays. A reminder or a recovery is not written from the dropped result.
+- A rejected GitHub token stays `permission_denied` when a later anonymous request succeeds. The public document may be kept. It is not complete coverage. A conditional request is sent only for the same page size and the same auth context. A 304 without that cached representation is not fresh. A smaller page is not complete coverage, and a rate limit is not retried before its reset.
 - A vendor feed stores a different state for a fresh list, an unchanged list, a rejected token, a rate limit, a timeout, and a stale cached list. A 429 records `retry-after`. The dashboard does not count a stale advisory feed as healthy.
 - `/readyz` names each Telegram state. An empty optional transport stays ready. A chat map or a project route without a token is `requested_but_unconfigured`. A token with a chat map that is not JSON, or a routed project without a numeric chat id, is `invalid_configuration` and is not ready. A parsed configuration with no accepted send is `configured_unverified`. A failed send is `degraded`. An emergency disable or a rejected credential is `unavailable`. The response does not include the token or a chat id. An invalid catalog file is not installed, and its error does not include a pasted key.
 - The dashboard's read token can read monitors, history, uptime, maintenance, and metrics. It cannot list incidents, read failed alerts, or change an incident, an alert, or a maintenance window. A wrong token is refused on each of those routes. The overview says `operator` only for the operator token.
@@ -13,7 +18,7 @@
 - Add a `blossom` check that fetches one blob and compares its SHA-256. A missing blob and a digest mismatch are different results. The check does not upload or delete a blob.
 - Name an Alby Hub Lightning backend and whether its chain source is Electrum, Esplora, or bitcoind. The chain source address is not recorded. A Cashu or Bark backend is not reported as a ready Lightning node.
 - Distinguish a BTCPay Lightning outage from an on-chain processor outage. The check still does not create an invoice.
-- A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. One string recipient is unchanged. Marmot still accepts one recipient.
+- A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. Marmot still accepts one recipient.
 - Pass the release smoke-test operator token into the container. The published v0.4.0 tag stays on `974d7f7`.
 
 ## 0.4.0 - 2026-12-12

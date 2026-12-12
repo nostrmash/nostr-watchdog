@@ -22,9 +22,12 @@ use watchdog_core::security_feed::{
     assess_security, official_github_url, AdvisoryRef, SecurityStatus,
 };
 use watchdog_core::semver::{latest_stable, update_available, ReleaseRef};
-use watchdog_core::settings::{route_for, Settings, TelegramMode};
+use watchdog_core::settings::{
+    bound_route_suffix, email_route_fingerprint, route_for, telegram_route_fingerprint,
+    webhook_route_fingerprint, Settings, TelegramMode,
+};
 use watchdog_core::status::VendorView;
-use watchdog_store::{OperationalStore, UpstreamRow, VendorCommit, VersionRow};
+use watchdog_store::{CatalogFence, OperationalStore, UpstreamRow, VendorCommit, VersionRow};
 
 use crate::cycle::Engine;
 use crate::delivery::Notifier;
@@ -61,6 +64,11 @@ where
         return Ok(());
     }
     let owner = Uuid::new_v4().to_string();
+    let stamped = crate::cycle::scheduler_owner(&owner, &settings.build_id);
+    // The fence is the head at the start of the cycle. A later publication
+    // makes the vendor commit match zero rows instead of attributing this
+    // result to the new revision.
+    let catalog = store.catalog_fence().await?;
     if !store
         .acquire_lease("updates", &owner, now + 600_000, now)
         .await?
@@ -68,10 +76,20 @@ where
         return Ok(());
     }
     let work = async {
-        store
-            .mark_run("updates", &owner, Some(now), None, None, None)
+        let _ = store
+            .mark_run("updates", &stamped, Some(now), None, None, None)
             .await?;
-        check_enabled_vendors(store, settings, get, http, clock, &owner, deadline_ms).await
+        check_enabled_vendors(
+            store,
+            settings,
+            get,
+            http,
+            clock,
+            &owner,
+            deadline_ms,
+            catalog,
+        )
+        .await
     }
     .await;
     let finished = clock.unix_ms();
@@ -79,19 +97,23 @@ where
         Ok(error) => *error,
         Err(_) => Some("vendor_cycle_failed"),
     };
-    let finish = store
+    // The lease is released only after the commit is attempted. A rejected
+    // commit leaves the previous success in place and is not this revision.
+    let wrote = store
         .mark_run(
             "updates",
-            &owner,
+            &stamped,
             Some(now),
             Some(finished),
             error,
             error.is_none().then_some(finished),
         )
-        .await;
+        .await?;
     let release = store.release_lease("updates", &owner, finished).await;
     work?;
-    finish?;
+    if error.is_none() && !wrote {
+        return Ok(());
+    }
     release
 }
 
@@ -103,6 +125,7 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
     clock: &C,
     owner: &str,
     deadline_ms: i64,
+    catalog: CatalogFence,
 ) -> Result<Option<&'static str>, watchdog_store::StoreError> {
     let mut vendors = Vec::new();
     for monitor in watchdog_core::catalog::enabled_monitors(get) {
@@ -165,7 +188,15 @@ async fn check_enabled_vendors<S: OperationalStore, H: HttpClient, C: Clock>(
                 }
             }
         }
-        if !record_vendor(store, settings, get, &monitor, previous, &outcome).await? {
+        let paused = store.monitors_in_maintenance(now).await?;
+        if paused.iter().any(|id| id == monitor.id.as_ref())
+            || !crate::cycle::catalog_still_matches(get, &monitor)
+        {
+            // Edited, paused, or removed: keep the previous vendor row and
+            // do not enqueue a reminder or a recovery for this result.
+            continue;
+        }
+        if !record_vendor(store, settings, get, &monitor, previous, &outcome, catalog).await? {
             return Ok(Some("commit_conflict"));
         }
     }
@@ -426,6 +457,7 @@ async fn record_vendor<S: OperationalStore>(
     monitor: &MonitorDefinition,
     previous: Option<VendorView>,
     outcome: &Outcome,
+    catalog: CatalogFence,
 ) -> Result<bool, watchdog_store::StoreError> {
     let rate_limited = outcome.error_code == Some("rate_limited");
     let hard_failure = outcome.coverage == "unavailable" && !rate_limited;
@@ -505,6 +537,7 @@ async fn record_vendor<S: OperationalStore>(
             },
             alerts: &alerts,
             now: outcome.checked_at,
+            catalog,
         })
         .await?;
     Ok(committed.committed)
@@ -668,21 +701,30 @@ where
         });
     }
     let path = format!("/repos/{owner}/{repo}/{query}");
+    let page = page_size(&path);
+    let auth = auth_label(token);
+    let conditional = cache.as_ref().and_then(|row| {
+        row.etag
+            .as_deref()
+            .and_then(|stored| matching_etag(stored, auth, &page))
+            .map(str::to_string)
+    });
     let fetched = request_github(
         &settings.github_api,
         &path,
         token,
-        cache.as_ref().and_then(|row| row.etag.as_deref()),
+        conditional.as_deref(),
         settings.timeout_ms,
         http,
     )
     .await;
-    match fetched {
+    match fetched.result {
         Github::NotModified => {
             let value = cache
                 .as_ref()
                 .and_then(|row| decode(row.payload_json.as_deref()));
-            let fresh = value.is_some();
+            // A 304 is fresh only for the representation this request conditioned on.
+            let fresh = value.is_some() && conditional.is_some();
             if fresh {
                 store
                     .write_upstream(
@@ -699,14 +741,22 @@ where
             Ok(Feed {
                 value,
                 fresh,
-                error_code: None,
-                fetched_at: Some(now),
+                error_code: if fresh { None } else { Some("unavailable") },
+                fetched_at: if fresh {
+                    Some(now)
+                } else {
+                    cache.as_ref().map(|row| row.fetched_at)
+                },
             })
         }
         Github::RateLimited(hold) => {
+            let existing = cache.as_ref().and_then(|row| row.rate_limited_until);
             let retry_at = match hold {
-                RateHold::Absolute(at) => at,
-                RateHold::After(seconds) => Some(now.saturating_add(seconds.saturating_mul(1_000))),
+                RateHold::Absolute(Some(at)) if at > now => Some(at),
+                RateHold::After(seconds) if seconds >= 0 => {
+                    Some(now.saturating_add(seconds.saturating_mul(1_000)))
+                }
+                _ => existing.filter(|until| *until > now),
             };
             store
                 .write_upstream(
@@ -749,7 +799,20 @@ where
             if payload_json.as_deref().is_some_and(contains_credential) {
                 return Ok(kept_cache(&cache, "unavailable"));
             }
-            let etag = etag.filter(|value| !contains_credential(value));
+            let etag = etag
+                .filter(|value| !contains_credential(value) && !value.contains(['\t', '\n']))
+                .map(|raw| bind_etag(fetched.auth, &fetched.page, &raw));
+            // A rejected token may still leave the public document in the cache.
+            // That document is not credential health and is not complete coverage.
+            // A smaller page is a truncated sample, not the full release list.
+            let fresh = !fetched.credential_rejected && !fetched.truncated;
+            let error_code = if fetched.credential_rejected {
+                Some("permission_denied")
+            } else if fetched.truncated {
+                Some("page_truncated")
+            } else {
+                None
+            };
             store
                 .write_upstream(
                     key,
@@ -763,8 +826,8 @@ where
                 .await?;
             Ok(Feed {
                 value: Some(parsed),
-                fresh: true,
-                error_code: None,
+                fresh,
+                error_code,
                 fetched_at: Some(now),
             })
         }
@@ -804,6 +867,60 @@ fn smaller_page(path: &str) -> Option<String> {
     None
 }
 
+struct GithubFetch {
+    result: Github,
+    /// The configured token was rejected. Public data may still be in `result`.
+    credential_rejected: bool,
+    /// The body came from a smaller page and is not complete coverage.
+    truncated: bool,
+    /// Auth context of the representation in `result`: `token` or `anon`.
+    auth: &'static str,
+    page: String,
+}
+
+fn page_size(path: &str) -> String {
+    path.split('?')
+        .nth(1)
+        .and_then(|query| {
+            query
+                .split('&')
+                .find_map(|part| part.strip_prefix("per_page="))
+        })
+        .unwrap_or("0")
+        .to_string()
+}
+
+fn auth_label(token: &str) -> &'static str {
+    if token.is_empty() {
+        "anon"
+    } else {
+        "token"
+    }
+}
+
+fn bind_etag(auth: &str, page: &str, raw: &str) -> String {
+    format!("b1\t{auth}\t{page}\t{raw}")
+}
+
+fn matching_etag<'a>(stored: &'a str, auth: &str, page: &str) -> Option<&'a str> {
+    let mut parts = stored.splitn(4, '\t');
+    if parts.next()? != "b1" {
+        return None;
+    }
+    if parts.next()? != auth {
+        return None;
+    }
+    if parts.next()? != page {
+        return None;
+    }
+    let raw = parts.next()?;
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
 async fn request_github<H: HttpClient>(
     api_base: &str,
     path: &str,
@@ -811,24 +928,62 @@ async fn request_github<H: HttpClient>(
     etag: Option<&str>,
     timeout_ms: i64,
     http: &H,
-) -> Github {
+) -> GithubFetch {
     let mut path = path.to_string();
     let mut result = request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
-    if matches!(result, Github::PermissionDenied) && !token.is_empty() {
-        // A rejected token must not hide the public release list.
-        result = request_github_once(api_base, &path, "", etag, timeout_ms, http).await;
+    // A rate limit is not retried anonymously or with a smaller page.
+    if matches!(result, Github::RateLimited(_)) {
+        return GithubFetch {
+            result,
+            credential_rejected: false,
+            truncated: false,
+            auth: auth_label(token),
+            page: page_size(&path),
+        };
     }
+    let mut credential_rejected = false;
+    let mut auth = auth_label(token);
+    if matches!(result, Github::PermissionDenied) && !token.is_empty() {
+        credential_rejected = true;
+        auth = "anon";
+        // The public list is a different representation. Do not send the
+        // authenticated etag, and do not treat the public success as the token.
+        result = request_github_once(api_base, &path, "", None, timeout_ms, http).await;
+        if matches!(result, Github::RateLimited(_)) {
+            return GithubFetch {
+                result,
+                credential_rejected,
+                truncated: false,
+                auth,
+                page: page_size(&path),
+            };
+        }
+    }
+    let mut truncated = false;
     while matches!(result, Github::TooLarge) {
         let Some(next) = smaller_page(&path) else {
             break;
         };
         path = next;
-        result = request_github_once(api_base, &path, token, etag, timeout_ms, http).await;
-        if matches!(result, Github::PermissionDenied) && !token.is_empty() {
-            result = request_github_once(api_base, &path, "", etag, timeout_ms, http).await;
+        truncated = true;
+        let caller = if credential_rejected { "" } else { token };
+        result = request_github_once(api_base, &path, caller, None, timeout_ms, http).await;
+        if matches!(result, Github::RateLimited(_)) {
+            break;
+        }
+        if matches!(result, Github::PermissionDenied) && !token.is_empty() && !credential_rejected {
+            credential_rejected = true;
+            auth = "anon";
+            result = request_github_once(api_base, &path, "", None, timeout_ms, http).await;
         }
     }
-    result
+    GithubFetch {
+        result,
+        credential_rejected,
+        truncated,
+        auth,
+        page: page_size(&path),
+    }
 }
 
 async fn request_github_once<H: HttpClient>(
@@ -880,7 +1035,12 @@ async fn request_github_once<H: HttpClient>(
         Ok(response) => response,
         Err(error) => return transport_class(&error),
     };
-    classify_github(response)
+    let class = classify_github(response);
+    // A 304 without a matching cached representation is not fresh coverage.
+    if matches!(class, Github::NotModified) && etag.is_none() {
+        return Github::Unavailable;
+    }
+    class
 }
 
 fn transport_class(error: &str) -> Github {
@@ -1142,7 +1302,7 @@ fn routed_drafts(
             });
         });
     }
-    let mut push = |destination: Destination| {
+    let mut push = |destination: Destination, suffix: String| {
         let id = format!("alt_{}", Uuid::new_v4());
         drafts.push(AlertDraft {
             id: id.clone(),
@@ -1150,26 +1310,47 @@ fn routed_drafts(
             incident_id: None,
             monitor_id: monitor.id.to_string(),
             project_id: monitor.project_id.to_string(),
-            dedupe_key: format!("{logical_key}:{}", destination.as_str()),
+            dedupe_key: format!("{logical_key}:{suffix}"),
             destination,
             severity,
             text: text_for(destination, &id),
         });
     };
     if route.marmot {
-        push(Destination::Marmot);
+        push(Destination::Marmot, "marmot".to_string());
     }
     if route.telegram
         && settings.telegram_mode == TelegramMode::Dual
         && telegram_chat(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).is_some()
     {
-        push(Destination::Telegram);
+        if let Some(suffix) = bound_route_suffix(
+            "telegram",
+            telegram_route_fingerprint(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).as_deref(),
+        ) {
+            push(Destination::Telegram, suffix);
+        }
     }
     if crate::email::email_wanted(settings, get, &monitor.project_id, severity) {
-        push(Destination::Email);
+        if let Some(suffix) = bound_route_suffix(
+            "email",
+            email_route_fingerprint(
+                &get("EMAIL_RECIPIENTS"),
+                &get("EMAIL_SUBMIT_URL"),
+                &monitor.project_id,
+                settings.private_network,
+            )
+            .as_deref(),
+        ) {
+            push(Destination::Email, suffix);
+        }
     }
     if crate::webhook::webhook_wanted(settings, get, &monitor.project_id, severity) {
-        push(Destination::Webhook);
+        if let Some(suffix) = bound_route_suffix(
+            "webhook",
+            webhook_route_fingerprint(&get("WEBHOOKS"), &monitor.project_id).as_deref(),
+        ) {
+            push(Destination::Webhook, suffix);
+        }
     }
     drafts
 }
@@ -1394,7 +1575,13 @@ mod tests {
             &http,
         )
         .await;
-        assert!(matches!(result, Github::Ok { .. }));
+        assert!(
+            result.credential_rejected,
+            "anonymous success must not clear a rejected token"
+        );
+        assert!(result.truncated, "a smaller page is not complete coverage");
+        assert!(matches!(result.result, Github::Ok { .. }));
+        assert_eq!(result.auth, "anon");
         let calls = http.calls.borrow().clone();
         assert!(calls
             .iter()
@@ -1592,11 +1779,17 @@ mod tests {
                 usize::from(now == 111000)
             );
             let previous = store.read_vendor(&monitor.id).unwrap();
-            assert!(
-                record_vendor(&store, &settings, &get, &monitor, previous, &outcome)
-                    .await
-                    .unwrap()
-            );
+            assert!(record_vendor(
+                &store,
+                &settings,
+                &get,
+                &monitor,
+                previous,
+                &outcome,
+                CatalogFence::NONE,
+            )
+            .await
+            .unwrap());
         }
     }
 
@@ -1848,11 +2041,17 @@ mod tests {
                 assert!(!alert.text.contains("nsec1"), "{}", alert.text);
                 assert!(!alert.text.contains("Authorization"), "{}", alert.text);
             }
-            assert!(
-                record_vendor(&store, &settings, &get, &monitor, previous, &outcome)
-                    .await
-                    .unwrap()
-            );
+            assert!(record_vendor(
+                &store,
+                &settings,
+                &get,
+                &monitor,
+                previous,
+                &outcome,
+                CatalogFence::NONE,
+            )
+            .await
+            .unwrap());
             previous = store.read_vendor(&monitor.id).unwrap();
             let stored = persisted(&store, &monitor.id);
             assert!(!stored.contains(VENDOR_TOKEN), "{stored}");
@@ -1915,7 +2114,8 @@ mod tests {
             &get,
             &monitor,
             store.read_vendor(&monitor.id).unwrap(),
-            &published
+            &published,
+            CatalogFence::NONE,
         )
         .await
         .unwrap());
@@ -1925,7 +2125,10 @@ mod tests {
             .read_upstream("advisories:getAlby/hub")
             .unwrap()
             .unwrap();
-        assert_eq!(advisories.etag.as_deref(), Some(r#"W/"advisories""#));
+        assert_eq!(
+            advisories.etag.as_deref(),
+            Some("b1\ttoken\t30\tW/\"advisories\"")
+        );
         assert!(!stored.contains(VENDOR_TOKEN), "{stored}");
         assert!(!stored.contains("nsec1"), "{stored}");
         assert!(!stored.contains("Authorization"), "{stored}");
@@ -2043,7 +2246,11 @@ mod tests {
                 .write_upstream(
                     key,
                     &UpstreamRow {
-                        etag: Some("old-etag".into()),
+                        etag: Some(if key.starts_with("releases") {
+                            bind_etag("anon", "20", "old-etag")
+                        } else {
+                            bind_etag("anon", "30", "old-etag")
+                        }),
                         payload_json: Some(payload.into()),
                         fetched_at: 1_000,
                         rate_limited_until: hold_until,
@@ -2077,6 +2284,7 @@ mod tests {
             &monitor,
             store.read_vendor(&monitor.id).unwrap(),
             &outcome,
+            CatalogFence::NONE,
         )
         .await
         .unwrap());

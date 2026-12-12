@@ -156,6 +156,7 @@ impl SqliteStore {
             vendor,
             alerts,
             now,
+            catalog,
         } = *commit;
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction()?;
@@ -176,6 +177,8 @@ impl SqliteStore {
                     generation + 1,
                     token,
                     generation,
+                    catalog.generation,
+                    catalog.revision_id,
                 ],
             )?;
             if changed == 0 {
@@ -210,6 +213,8 @@ impl SqliteStore {
                 // back when the version write lost.
                 0,
                 0,
+                catalog.generation,
+                catalog.revision_id,
             ],
         )?;
         if vendor_changed == 0 {

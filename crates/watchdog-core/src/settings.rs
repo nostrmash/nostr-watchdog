@@ -34,6 +34,10 @@ pub struct Settings {
     pub telegram_mode: TelegramMode,
     /// An https URL of an external checker. Empty means no ping.
     pub deadman_url: String,
+    /// The git commit this process was built from, when the deploy recorded it.
+    /// Empty when the process has no build identity. A successful scheduler row
+    /// is not evidence of this revision unless the id is present.
+    pub build_id: String,
     pub bootstrap: Vec<String>,
     pub github_api: String,
     pub private_network: bool,
@@ -135,6 +139,7 @@ pub fn load_settings(get: impl Fn(&str) -> String) -> Settings {
             TelegramMode::Dual
         },
         deadman_url: deadman_url(&get("DEADMAN_URL")),
+        build_id: build_id(&get("WATCHDOG_REVISION")),
         bootstrap: get("BOOTSTRAP_RELAYS")
             .split(',')
             .map(str::trim)
@@ -393,7 +398,7 @@ pub fn config_alias(key: &str) -> Option<&'static str> {
 /// A NIP-17 fanout row ends in `:nostr:` plus the recipient hex. That hex is
 /// removed first, so every recipient of one incident still shares the fallback.
 pub fn logical_notification_key(dedupe_key: &str) -> &str {
-    let key = strip_nip17_recipient(dedupe_key);
+    let key = strip_route_fingerprint(strip_nip17_recipient(dedupe_key));
     match key.rsplit_once(':') {
         Some((head, tail))
             if crate::domain::Destination::parse(tail).is_some() && !head.is_empty() =>
@@ -401,6 +406,97 @@ pub fn logical_notification_key(dedupe_key: &str) -> &str {
             head
         }
         _ => key,
+    }
+}
+
+fn strip_route_fingerprint(key: &str) -> &str {
+    let Some((head, tail)) = key.rsplit_once(':') else {
+        return key;
+    };
+    if !is_route_fingerprint(tail) {
+        return key;
+    }
+    match head.rsplit_once(':') {
+        Some((_, kind))
+            if matches!(kind, "email" | "webhook" | "secondary_webhook" | "telegram") =>
+        {
+            head
+        }
+        _ => key,
+    }
+}
+
+fn is_route_fingerprint(tail: &str) -> bool {
+    tail.len() == 64
+        && tail.chars().all(|ch| ch.is_ascii_hexdigit())
+        && !tail.chars().any(|ch| ch.is_ascii_uppercase())
+}
+
+/// The fingerprint bound into a dedupe key for `kind`, when the key has one.
+pub fn route_binding<'a>(dedupe_key: &'a str, kind: &str) -> Option<&'a str> {
+    let (head, tail) = dedupe_key.rsplit_once(':')?;
+    if !is_route_fingerprint(tail) {
+        return None;
+    }
+    match head.rsplit_once(':') {
+        Some((_, bound)) if bound == kind => Some(tail),
+        _ => None,
+    }
+}
+
+/// SHA-256 of the canonical target. The mailbox, URL, and chat id are not
+/// recoverable from the result and are not written into the dedupe key.
+pub fn route_fingerprint(material: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(material.as_bytes()))
+}
+
+pub fn email_route_fingerprint(
+    recipients_map: &str,
+    submit_url: &str,
+    project_id: &str,
+    private_network: bool,
+) -> Option<String> {
+    let mut recipients = crate::email::email_recipients(recipients_map, project_id)?;
+    let url = crate::email::email_submit_url(submit_url, private_network)?;
+    recipients.sort();
+    Some(route_fingerprint(&format!(
+        "{}\n{url}",
+        recipients.join("\n")
+    )))
+}
+
+pub fn webhook_route_fingerprint(raw_map: &str, project_id: &str) -> Option<String> {
+    let target = crate::webhook::webhook_target(raw_map, project_id)?;
+    let format = match target.format {
+        crate::webhook::WebhookFormat::Json => "json",
+        crate::webhook::WebhookFormat::Slack => "slack",
+        crate::webhook::WebhookFormat::Discord => "discord",
+        crate::webhook::WebhookFormat::Ntfy => "ntfy",
+        crate::webhook::WebhookFormat::PagerDuty => "pagerduty",
+    };
+    Some(route_fingerprint(&format!(
+        "{}\n{format}\n{}",
+        target.url,
+        target.routing_key.unwrap_or_default()
+    )))
+}
+
+pub fn telegram_route_fingerprint(raw: &str, project_id: &str) -> Option<String> {
+    let chat = crate::catalog::telegram_chat(raw, project_id)?;
+    Some(route_fingerprint(&chat))
+}
+
+/// Forty lowercase hex characters, or empty. Anything else is not a commit id.
+pub fn build_id(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.len() == 40
+        && raw.chars().all(|ch| ch.is_ascii_hexdigit())
+        && !raw.chars().any(|ch| ch.is_ascii_uppercase())
+    {
+        raw.to_string()
+    } else {
+        String::new()
     }
 }
 
@@ -432,6 +528,30 @@ pub fn deadman_url(raw: &str) -> String {
 /// A ping is due only after this run recorded success and a URL is configured.
 pub fn deadman_due(recorded_success: bool, url: &str) -> bool {
     recorded_success && !url.is_empty()
+}
+
+/// `kind` plus the fingerprint, or nothing when the target cannot be bound.
+/// An unbound route is not queued: delivery would have to guess the current
+/// mailbox, URL, or chat.
+pub fn bound_route_suffix(kind: &str, fingerprint: Option<&str>) -> Option<String> {
+    let fingerprint = fingerprint?;
+    if !is_route_fingerprint(fingerprint) {
+        return None;
+    }
+    Some(format!("{kind}:{fingerprint}"))
+}
+
+/// Whether the row's bound target is still the configured one.
+///
+/// A legacy key with no fingerprint is `route_unbound`. A fingerprint that
+/// does not match the current target is `route_redirected`. Neither case
+/// sends the stored alert.
+pub fn route_target_status(bound: Option<&str>, current: Option<&str>) -> Result<(), &'static str> {
+    match (bound, current) {
+        (Some(bound), Some(current)) if bound == current => Ok(()),
+        (Some(_), _) => Err("route_redirected"),
+        (None, _) => Err("route_unbound"),
+    }
 }
 
 pub fn route_for(
@@ -993,6 +1113,21 @@ mod tests {
                 recipient.to_ascii_uppercase()
             )
         );
+        let fingerprint = route_fingerprint("ops@example.com");
+        assert_eq!(
+            logical_notification_key(&format!("incident:inc_1:open:email:{fingerprint}")),
+            "incident:inc_1:open"
+        );
+        assert_eq!(
+            route_binding(&format!("incident:inc_1:open:email:{fingerprint}"), "email"),
+            Some(fingerprint.as_str())
+        );
+        assert_eq!(
+            route_binding(&format!("incident:inc_1:open:nostr:{recipient}"), "email"),
+            None
+        );
+        assert_eq!(build_id(&recipient[..40]), recipient[..40].to_string());
+        assert_eq!(build_id("HEAD"), "");
         assert_eq!(
             config_alias("STATUS_READER_TOKEN"),
             Some("STATUS_READ_TOKEN")

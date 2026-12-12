@@ -210,4 +210,7 @@ pub struct VendorCommit<'a> {
     pub vendor: &'a VendorView,
     pub alerts: &'a [AlertDraft],
     pub now: i64,
+    /// The catalog head captured when this cycle started. The commit matches
+    /// it in the same statement as the vendor write.
+    pub catalog: CatalogFence,
 }

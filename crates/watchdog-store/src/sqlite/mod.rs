@@ -216,7 +216,7 @@ impl OperationalStore for SqliteStore {
         finished_at: Option<i64>,
         error: Option<&str>,
         success_at: Option<i64>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         SqliteStore::mark_run(
             self,
             name,

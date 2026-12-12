@@ -332,9 +332,10 @@ async fn an_operator_can_send_a_test_alert_to_the_secondary_route() {
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0]["routing_key"], "SECONDROUTE");
 
-    // Without a target the test alert is not delivered anywhere.
+    // Without a target the test alert is not queued. An unbound row would
+    // have to guess a later webhook.
     let unconfigured = send(&[ROUTES[0]]).await;
-    assert_eq!(unconfigured.status, 202, "{}", unconfigured.body);
-    assert_ne!(unconfigured.body["delivery"], "relay_accepted");
+    assert_eq!(unconfigured.status, 409, "{}", unconfigured.body);
+    assert_eq!(unconfigured.body["error"], "route_unbound");
     assert_eq!(world.posts.borrow().len(), 1);
 }

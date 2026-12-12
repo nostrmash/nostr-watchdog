@@ -348,7 +348,8 @@ jobs:
               "$RUNNER_TEMP/after/schedules.json" "$RUNNER_TEMP/after/bindings.json" \
               "$RUNNER_TEMP/after/scheduler.json" "$RUNNER_TEMP/after/dead_letters.json" \
               "$RUNNER_TEMP/after/canonical.txt" "$RUNNER_TEMP/after/workers_dev.txt" \
-              "$RUNNER_TEMP/after/after.json" "$RUNNER_TEMP/evidence/"
+              "$RUNNER_TEMP/after/after.json" "$RUNNER_TEMP/after/authority.json" \
+              "$RUNNER_TEMP/evidence/"
             cp "$RUNNER_TEMP/baseline/observation.json" "$RUNNER_TEMP/evidence/baseline.json"
             if sh scripts/verify-production.sh --fixture "$RUNNER_TEMP/evidence"; then
               ok=1

@@ -141,7 +141,7 @@ if printf '%s\n' "$plan" | grep -q '^APPLY '; then
   pnpm exec wrangler d1 migrations apply DB --remote --config "$config"
 fi
 
-pnpm exec wrangler deploy --config "$config" --message "$message"
+pnpm exec wrangler deploy --config "$config" --message "$message" --var "WATCHDOG_REVISION:$sha"
 if [ -n "${DEPLOY_MARKER:-}" ]; then
   printf 'upload\n' >"$DEPLOY_MARKER"
 fi
