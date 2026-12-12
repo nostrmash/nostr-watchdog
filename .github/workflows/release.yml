@@ -100,8 +100,12 @@ jobs:
             -t "$image" .
           OPERATOR_TOKEN=$(openssl rand -hex 32)
           echo "::add-mask::$OPERATOR_TOKEN"
+          # The assignment above is a shell variable. `-e OPERATOR_TOKEN` would
+          # read the process environment, which does not contain it, and the
+          # diagnostics request would be rejected.
           docker run -d --name smoke --platform "$PLATFORM" -p 127.0.0.1:8787:8787 \
-            -e WATCHDOG_ENABLED=false -e ALERTS_ENABLED=false -e OPERATOR_TOKEN \
+            -e WATCHDOG_ENABLED=false -e ALERTS_ENABLED=false \
+            -e "OPERATOR_TOKEN=${OPERATOR_TOKEN}" \
             -e WATCHDOG_CATALOG_FILE=/catalog.json \
             -v "$PWD/examples/orders/catalog.json:/catalog.json:ro" "$image"
           healthy=false
