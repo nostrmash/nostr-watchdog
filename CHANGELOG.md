@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Add Discord and ntfy webhook presets. Discord receives `{"content": ...}`. ntfy receives the message as plain text with a priority. Neither preset creates a payment or sends a production test by itself.
+- Add a `nostr_relay` check that reads the relay's NIP-11 document over HTTPS. `wss` is accepted and `ws` is rejected. A failed connection is not reported as a bad document. The check does not subscribe or publish.
+- Add a `blossom` check that fetches one blob and compares its SHA-256. A missing blob and a digest mismatch are different results. The check does not upload or delete a blob.
 - Name an Alby Hub Lightning backend and whether its chain source is Electrum, Esplora, or bitcoind. The chain source address is not recorded. A Cashu or Bark backend is not reported as a ready Lightning node.
 - Distinguish a BTCPay Lightning outage from an on-chain processor outage. The check still does not create an invoice.
 - A project may list up to eight NIP-17 recipients. Each receives its own gift wrap, retry, and inbox lookup. One string recipient is unchanged. Marmot still accepts one recipient.
