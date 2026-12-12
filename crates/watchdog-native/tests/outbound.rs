@@ -511,8 +511,8 @@ async fn every_background_loop_stops_within_one_of_its_own_ticks() {
     let stop = Arc::new(AtomicBool::new(false));
 
     let mut jobs = loops::spawn_all(&state, &stop, &Arc::new("test-runtime".to_string()));
-    // Checks, vendor updates, five transports, push, sync and catalog reload.
-    assert_eq!(jobs.len(), 10);
+    // Checks, vendor updates, six transports, push, sync and catalog reload.
+    assert_eq!(jobs.len(), 11);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(state.store.last_check_success().await.unwrap().is_some());
 

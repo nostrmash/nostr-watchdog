@@ -82,6 +82,7 @@ pub(super) async fn run_operational_cycle(
         (Destination::Telegram, 2_usize, 1_usize),
         (Destination::Webhook, 2, 1),
         (Destination::SecondaryWebhook, 2, 1),
+        (Destination::Email, 2, 1),
         (Destination::Nostr, 2, 1),
         (Destination::Marmot, 1, 1),
     ] {

@@ -14,6 +14,7 @@ pub mod clock;
 pub mod crypto;
 pub mod delivery;
 pub mod domain;
+pub mod email;
 pub mod format;
 pub mod group_auth;
 pub mod heartbeat;

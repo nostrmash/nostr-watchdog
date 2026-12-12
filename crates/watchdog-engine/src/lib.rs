@@ -2,6 +2,7 @@
 
 mod cycle;
 mod delivery;
+mod email;
 mod history_api;
 mod http_api;
 mod locations;
