@@ -6,7 +6,9 @@ use watchdog_core::catalog::telegram_chat;
 use watchdog_core::format::{
     capacity_reading, format_elapsed, format_minute, format_notice, NoticeMessage,
 };
-use watchdog_core::settings::{route_for, Settings};
+use watchdog_core::settings::{
+    bound_route_suffix, route_for, telegram_route_fingerprint, Settings,
+};
 use watchdog_core::transport_health::{
     Capacity, CapacityLevel, Episode, Health, Notice, Observation,
 };
@@ -199,6 +201,25 @@ fn classify_channel(
         observed(Health::Healthy, "authoritative_delivery")
     } else {
         observed(Health::Unverified, "delivery_unverified")
+    }
+}
+
+fn notice_key(
+    get: &impl Fn(&str) -> String,
+    project: &str,
+    destination: Destination,
+    base: &str,
+) -> Option<String> {
+    match destination {
+        Destination::Telegram => {
+            let suffix = bound_route_suffix(
+                "telegram",
+                telegram_route_fingerprint(&get("TELEGRAM_CHAT_IDS"), project).as_deref(),
+            )?;
+            Some(format!("{base}:{suffix}"))
+        }
+        Destination::Nostr | Destination::Marmot => Some(base.to_string()),
+        Destination::Email | Destination::Webhook | Destination::SecondaryWebhook => None,
     }
 }
 
@@ -450,14 +471,21 @@ pub(crate) fn assess(
                     capacity: &capacity,
                     episode: &episode,
                 });
-                notices.push(json!({
-                    "id": id,
-                    "monitorId": monitor, "projectId": project.id,
-                    "dedupeKey": format!("transport-health:{}:{key}:{}:{phase}", project.id, episode.started_at.unwrap_or(now)),
-                    "destination": destination.as_str(), "severity": severity.as_str(),
-                    "text": text,
-                }));
-                episode.record_notice(notice);
+                let base = format!(
+                    "transport-health:{}:{key}:{}:{phase}",
+                    project.id,
+                    episode.started_at.unwrap_or(now)
+                );
+                if let Some(dedupe_key) = notice_key(get, &project.id, destination, &base) {
+                    notices.push(json!({
+                        "id": id,
+                        "monitorId": monitor, "projectId": project.id,
+                        "dedupeKey": dedupe_key,
+                        "destination": destination.as_str(), "severity": severity.as_str(),
+                        "text": text,
+                    }));
+                    episode.record_notice(notice);
+                }
             }
         }
         let reading = if key == "capacity" {

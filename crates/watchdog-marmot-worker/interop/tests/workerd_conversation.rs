@@ -2236,7 +2236,8 @@ MARMOT_BOOTSTRAP_RELAYS =",
     assert_eq!(recovered.as_array().unwrap().len(), 2, "{recovered}");
     assert_eq!(recovered[1]["destination"], "telegram", "{recovered}");
     assert_eq!(recovered[1]["state"], "relay_accepted", "{recovered}");
-    assert!(recovered[1]["dedupe_key"].as_str().unwrap().ends_with(":recovery"));
+    let recovery_key = recovered[1]["dedupe_key"].as_str().unwrap();
+    assert!(recovery_key.contains(":recovery:telegram:"), "{recovery_key}");
 
     // At retention time the accepted rows can expire before older dead letters.
     // The last confirmed receipt still proves those earlier failures were cleared.

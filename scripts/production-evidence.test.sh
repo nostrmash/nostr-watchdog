@@ -19,7 +19,8 @@ write_api() {
   printf '%s\n' 'ok' >"$dir/workers_dev.txt"
   printf '%s\n' '{"scripts":[{"name":"watchdog","crons":["* * * * *"]},{"name":"other","crons":["0 0 * * *"]}]}' >"$dir/schedules.json"
   printf '%s\n' '{"names":["DB","MARMOT_SENDER"]}' >"$dir/bindings.json"
-  printf '%s\n' "{\"results\":[{\"job_name\":\"checks\",\"last_success_at\":$success_at,\"last_finished_at\":$success_at,\"last_error\":null,\"run_owner\":\"worker\"}]}" >"$dir/scheduler.json"
+  printf '%s\n' "{\"results\":[{\"job_name\":\"checks\",\"last_success_at\":$success_at,\"last_finished_at\":$success_at,\"last_error\":null,\"run_owner\":\"worker:$6\"}]}" >"$dir/scheduler.json"
+  printf '%s\n' "{\"available\":true,\"databaseId\":\"db\",\"durableObject\":\"MARMOT_SENDER\",\"revision\":\"$6\",\"pendingAgeMs\":0,\"conversationReady\":true,\"recipientTokenReady\":true,\"storageIntegrity\":\"checked\"}" >"$dir/authority.json"
   printf '%s\n' "{\"results\":[{\"monitor_id\":\"sfs-web\",\"status\":\"$status\",\"error_class\":\"\"}]}" >"$dir/monitors.json"
   printf '%s\n' "{\"results\":[{\"monitor_id\":\"sfs-alby-hub\",\"coverage\":\"$coverage\",\"error_code\":\"feeds_not_fresh\"}]}" >"$dir/vendor.json"
   if [ "$fault" = "yes" ]; then
@@ -43,7 +44,12 @@ test "$after" = "down"
 test "$before" != "$after"
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); feed=body["vendorFeeds"][0]; assert feed["coverage"]=="unavailable" and feed["reason"]=="feeds_not_fresh"' "$root/after/after.json"
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["newDeployFaults"]==0 and body["available"] is True' "$root/after/dead_letters.json"
-python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is True' "$root/after/scheduler.json"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is True and body["buildId"]=="abcdefabcdefabcdefabcdefabcdefabcdefabcd"' "$root/after/scheduler.json"
+printf '%s\n' '{"results":[{"job_name":"checks","last_success_at":5000,"last_finished_at":5000,"last_error":null,"run_owner":"worker"}]}' >"$root/after-api/scheduler.json"
+EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
+  python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/unnamed"
+python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is False' "$root/unnamed/scheduler.json"
+printf '%s\n' "{\"results\":[{\"job_name\":\"checks\",\"last_success_at\":5000,\"last_finished_at\":5000,\"last_error\":null,\"run_owner\":\"worker:abcdefabcdefabcdefabcdefabcdefabcdefabcd\"}]}" >"$root/after-api/scheduler.json"
 
 # No checks row must not satisfy a zero threshold. A success from before the
 # upload must not satisfy the post-upload fence. A same-SHA success older than
@@ -52,7 +58,7 @@ printf '%s\n' '{"results":[{"job_name":"updates","last_success_at":5000,"last_fi
 EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=0 NOW_MS=6000 \
   python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/no-checks"
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is False and body["available"] is True' "$root/no-checks/scheduler.json"
-printf '%s\n' '{"results":[{"job_name":"checks","last_success_at":1000,"last_finished_at":1000,"last_error":null,"run_owner":"worker"}]}' >"$root/after-api/scheduler.json"
+printf '%s\n' '{"results":[{"job_name":"checks","last_success_at":1000,"last_finished_at":1000,"last_error":null,"run_owner":"worker:abcdefabcdefabcdefabcdefabcdefabcdefabcd"}]}' >"$root/after-api/scheduler.json"
 EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
   python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/pre-upload"
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is False' "$root/pre-upload/scheduler.json"
@@ -73,7 +79,7 @@ EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["monitorsAvailable"] is True and body["vendorFeedsAvailable"] is True and body["vendorFeeds"]==[]' "$root/empty-optional/after.json"
 
 # A checks run that finished after the upload without a success does not pass.
-printf '%s\n' '{"results":[{"job_name":"checks","last_success_at":1000,"last_finished_at":5000,"last_error":"check_cycle_failed","run_owner":"worker"}]}' >"$root/after-api/scheduler.json"
+printf '%s\n' '{"results":[{"job_name":"checks","last_success_at":1000,"last_finished_at":5000,"last_error":"check_cycle_failed","run_owner":"worker:abcdefabcdefabcdefabcdefabcdefabcdefabcd"}]}' >"$root/after-api/scheduler.json"
 EXPECTED_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd DEPLOY_STARTED_MS=2000 \
   python3 scripts/production_evidence.py --fixture "$root/after-api" "$root/failed"
 python3 -c 'import json,sys; body=json.load(open(sys.argv[1])); assert body["successAfterUpload"] is False and body["failedAfterUpload"] is True' "$root/failed/scheduler.json"
@@ -97,7 +103,7 @@ mkdir -p "$root/assembled"
 cp "$root/after/expected_sha" "$root/after/deployment_sha" "$root/after/healthz.json" \
   "$root/after/readyz.json" "$root/after/schedules.json" "$root/after/bindings.json" \
   "$root/after/scheduler.json" "$root/after/dead_letters.json" "$root/after/canonical.txt" \
-  "$root/after/workers_dev.txt" "$root/after/after.json" "$root/assembled/"
+  "$root/after/workers_dev.txt" "$root/after/after.json" "$root/after/authority.json" "$root/assembled/"
 # The failed scheduler overwrite above is not in after/. Use the first after collect.
 # Re-collect a clean after into assembled directly.
 write_api "$root/clean-api" down 5000 unavailable no abcdefabcdefabcdefabcdefabcdefabcdefabcd
@@ -136,6 +142,12 @@ assert mod.document_from("ok", b'{"live":true,"status":"ok"}') == live
 assert mod.document_from("challenge", b"Just a moment") == challenge
 assert mod.document_from("ok", b"<html>") == failure
 assert mod.document_from("fail", b'{"database":"unavailable","schema":"ok","configuration":"ok"}')["database"] == "unavailable"
+denied = mod.document_from("fail", b'{"live":true,"status":"ok","database":"ok","schema":"ok","configuration":"ok"}')
+assert denied["observation"] == "fail"
+assert denied["available"] is False
+assert not mod.document_observed(denied)
+assert mod.classify_http(403, {}, b'{"live":true,"status":"ok"}') == "fail"
+assert not mod.looks_like_challenge(403, {}, b'{"live":true,"status":"ok"}')
 assert mod.choose_document(challenge, live) == live
 assert mod.choose_document(live, challenge) == live
 assert mod.choose_document(challenge, challenge) == challenge

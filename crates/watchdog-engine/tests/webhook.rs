@@ -421,9 +421,10 @@ async fn an_operator_can_send_a_test_alert_to_the_webhook() {
     assert_eq!(post["id"], sent.body["alertId"]);
     assert_eq!(post["incidentId"], Value::Null);
 
-    // Without a target the test alert is not delivered anywhere.
+    // Without a target the test alert is not queued. An unbound row would
+    // have to guess a later webhook.
     let unconfigured = send(&[]).await;
-    assert_eq!(unconfigured.status, 202, "{}", unconfigured.body);
-    assert_ne!(unconfigured.body["delivery"], "relay_accepted");
+    assert_eq!(unconfigured.status, 409, "{}", unconfigured.body);
+    assert_eq!(unconfigured.body["error"], "route_unbound");
     assert_eq!(world.posts.borrow().len(), 1);
 }

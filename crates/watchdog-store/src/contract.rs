@@ -49,7 +49,7 @@ pub trait OperationalStore {
         finished_at: Option<i64>,
         error: Option<&str>,
         success_at: Option<i64>,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
     async fn last_check_success(&self) -> Result<Option<i64>, StoreError>;
     async fn last_checks(&self) -> Result<Vec<(String, Option<i64>)>, StoreError>;
     async fn read_heartbeat(&self, monitor_id: &str)

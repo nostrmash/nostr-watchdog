@@ -57,20 +57,21 @@ impl D1Store<'_> {
         finished_at: Option<i64>,
         error: Option<&str>,
         success_at: Option<i64>,
-    ) -> Result<(), StoreError> {
-        self.run(
-            sql::lease::MARK_RUN,
-            &[
-                text(name),
-                optional_number(started_at),
-                optional_number(finished_at),
-                optional_text(error),
-                optional_number(success_at),
-                text(owner),
-            ],
-        )
-        .await?;
-        Ok(())
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .run(
+                sql::lease::MARK_RUN,
+                &[
+                    text(name),
+                    optional_number(started_at),
+                    optional_number(finished_at),
+                    optional_text(error),
+                    optional_number(success_at),
+                    text(owner),
+                ],
+            )
+            .await?;
+        Ok(changed > 0)
     }
 
     pub(crate) async fn last_check_success(&self) -> Result<Option<i64>, StoreError> {

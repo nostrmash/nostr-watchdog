@@ -193,10 +193,13 @@ async fn warning_escalates_once_to_a_critical_only_destination_and_recovers() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].alert_class, AlertClass::Escalation);
     assert_eq!(rows[0].payload_text, format!("🔴 Escalated to critical · SmartFlowSocial worker loop\nSmartFlowSocial\nIncident · {}", warning.id));
-    assert_eq!(
-        rows[0].dedupe_key,
-        format!("incident:{}:escalate:telegram", outage.id)
+    let prefix = format!("incident:{}:escalate:telegram:", outage.id);
+    assert!(
+        rows[0].dedupe_key.starts_with(&prefix),
+        "{}",
+        rows[0].dedupe_key
     );
+    assert_eq!(rows[0].dedupe_key.len(), prefix.len() + 64);
     heartbeat(361_001, "recovery");
     for at in [361_001, 421_001] {
         tick(&store, vars, at).await;

@@ -12,7 +12,10 @@ use watchdog_core::domain::{
     AlertClass, AlertDraft, CheckResult, Destination, MonitorDefinition, Notice, NoticeEvent,
 };
 use watchdog_core::format::{format_incident_message, format_telegram_incident, IncidentMessage};
-use watchdog_core::settings::{route_for, Settings, TelegramMode};
+use watchdog_core::settings::{
+    bound_route_suffix, email_route_fingerprint, route_for, telegram_route_fingerprint,
+    webhook_route_fingerprint, Settings, TelegramMode,
+};
 use watchdog_core::transition::{transition, TransitionInput};
 use watchdog_notify::marmot_blocker;
 use watchdog_store::{CatalogFence, CheckCommit, LoadedMemory, OperationalStore};
@@ -123,7 +126,7 @@ where
     } = *engine;
     if !settings.enabled {
         let finished = clock.unix_ms();
-        store
+        let _ = store
             .mark_run(
                 "checks",
                 "disabled",
@@ -141,6 +144,7 @@ where
     let monitors = watchdog_core::catalog::enabled_monitors(get);
     let catalog_epoch = watchdog_core::catalog::epoch();
     let owner = Uuid::new_v4().to_string();
+    let stamped = scheduler_owner(&owner, &settings.build_id);
     let started = now;
     let monitor_count = monitors.len() as i64;
     let width_for_lease = settings.concurrency.max(1);
@@ -155,8 +159,8 @@ where
     }
     let mut cycle_error: Option<String> = None;
     let work = async {
-        store
-            .mark_run("checks", &owner, Some(started), None, None, None)
+        let _ = store
+            .mark_run("checks", &stamped, Some(started), None, None, None)
             .await?;
         // `catalog` is the head from when these monitors were loaded. A
         // publication after that read matches zero rows in the commit.
@@ -231,40 +235,120 @@ where
     }
     .await;
     let finished = clock.unix_ms();
-    let _ = store.release_lease("checks", &owner, finished).await;
     if work.is_err() {
         cycle_error = Some("check_cycle_failed".to_string());
     }
-    store
+    // The lease stays held until the success row and the dead-man attempt are
+    // both finished. Releasing it first would let a newer owner run while this
+    // one still recorded success or refreshed the external checker.
+    let owned = store
+        .renew_lease("checks", &owner, finished + lease_ms, finished)
+        .await
+        .unwrap_or(false);
+    if !owned {
+        cycle_error.get_or_insert_with(|| "lease_lost".to_string());
+    }
+    let want_success = owned && cycle_error.is_none();
+    let wrote = store
         .mark_run(
             "checks",
-            &owner,
+            &stamped,
             Some(started),
             Some(finished),
             cycle_error.as_deref(),
-            cycle_error.is_none().then_some(finished),
+            want_success.then_some(finished),
         )
         .await?;
+    let recorded_success = want_success && wrote;
     let monitors_fresh = monitors_are_fresh(store, &monitors, settings, finished)
         .await
         .unwrap_or(false);
-    if watchdog_core::settings::deadman_due(
-        cycle_error.is_none() && monitors_fresh,
-        &settings.deadman_url,
-    ) {
-        let _ = http
-            .send(ProbeRequest {
-                method: "GET",
-                url: settings.deadman_url.clone(),
-                headers: HashMap::new(),
-                timeout: Duration::from_secs(5),
-                max_bytes: 256,
-                allow_private: false,
-            })
-            .await;
+    let url_configured = watchdog_core::settings::deadman_due(true, &settings.deadman_url);
+    match deadman_plan(recorded_success, monitors_fresh, url_configured) {
+        Deadman::Unconfigured => {}
+        Deadman::Skip(reason) => {
+            // A lost lease, a rejected commit, or a stalled cycle is recorded
+            // and does not refresh external liveness.
+            let _ = store
+                .mark_run(
+                    "deadman",
+                    &stamped,
+                    Some(finished),
+                    Some(finished),
+                    Some(reason),
+                    None,
+                )
+                .await;
+        }
+        Deadman::Attempt => {
+            let result = http
+                .send(ProbeRequest {
+                    method: "GET",
+                    url: settings.deadman_url.clone(),
+                    headers: HashMap::new(),
+                    timeout: Duration::from_secs(5),
+                    max_bytes: 256,
+                    allow_private: false,
+                })
+                .await;
+            // The transport error can contain the URL. Classify it and drop it.
+            let acceptance = match &result {
+                Ok(response) if (200..300).contains(&response.status) => "accepted",
+                Err(error)
+                    if error.to_ascii_lowercase().contains("timeout")
+                        || error.to_ascii_lowercase().contains("timed out") =>
+                {
+                    "deadman_timeout"
+                }
+                _ => "deadman_rejected",
+            };
+            let accepted = acceptance == "accepted";
+            let attempted_at = clock.unix_ms();
+            let _ = store
+                .mark_run(
+                    "deadman",
+                    &stamped,
+                    Some(finished),
+                    Some(attempted_at),
+                    if accepted { None } else { Some(acceptance) },
+                    accepted.then_some(attempted_at),
+                )
+                .await;
+        }
     }
+    let _ = store.release_lease("checks", &owner, clock.unix_ms()).await;
     let _ = notifier;
     work
+}
+
+pub(crate) fn scheduler_owner(lease: &str, build_id: &str) -> String {
+    if build_id.is_empty() {
+        lease.to_string()
+    } else {
+        format!("{lease}:{build_id}")
+    }
+}
+
+enum Deadman {
+    Unconfigured,
+    Skip(&'static str),
+    Attempt,
+}
+
+/// Idle (every monitor still fresh, success committed, lease still ours) is
+/// the only plan that contacts the checker. Stalled, uncommitted, and
+/// unconfigured cycles do not.
+fn deadman_plan(recorded_success: bool, monitors_fresh: bool, url_configured: bool) -> Deadman {
+    if !url_configured {
+        return Deadman::Unconfigured;
+    }
+    if !recorded_success {
+        return Deadman::Skip("not_committed");
+    }
+    if !monitors_fresh {
+        return Deadman::Skip("stalled");
+    }
+    Deadman::Attempt
 }
 
 struct Observation<'a, S, H, L, G> {
@@ -470,6 +554,13 @@ where
     {
         return Ok(watchdog_store::CommitOutcome { committed: false });
     }
+    // A pause that began after this cycle listed the monitor must not close
+    // the incident or page a reminder. The captured catalog fence, not a later
+    // read of the head, is what the commit statement attributes.
+    let paused = observation.store.monitors_in_maintenance(now).await?;
+    if paused.iter().any(|id| id == monitor.id.as_ref()) {
+        return Ok(watchdog_store::CommitOutcome { committed: false });
+    }
     let outcome = store
         .commit_check(&CheckCommit {
             monitor_id: &monitor.id,
@@ -487,7 +578,10 @@ where
     Ok(outcome)
 }
 
-fn catalog_still_matches(get: &impl Fn(&str) -> String, started: &MonitorDefinition) -> bool {
+pub(crate) fn catalog_still_matches(
+    get: &impl Fn(&str) -> String,
+    started: &MonitorDefinition,
+) -> bool {
     watchdog_core::catalog::enabled_monitors(get)
         .into_iter()
         .find(|monitor| monitor.id == started.id)
@@ -543,18 +637,22 @@ fn incident_alerts(
         event => event.as_str().to_string(),
     };
     let secondary = || {
-        draft(
+        let tail = bound_route_suffix(
+            "secondary_webhook",
+            webhook_route_fingerprint(&get("SECONDARY_WEBHOOKS"), &monitor.project_id).as_deref(),
+        )?;
+        Some(draft(
             monitor,
             notice,
             Destination::SecondaryWebhook,
-            &format!("{suffix}:secondary_webhook"),
+            &format!("{suffix}:{tail}"),
             &text,
-        )
+        ))
     };
     // Only the secondary route hears that nobody acknowledged the incident.
     // The first route was paged when it opened and is reminded on its own schedule.
     if notice.event == NoticeEvent::Unacknowledged {
-        return vec![secondary()];
+        return secondary().into_iter().collect();
     }
     let route = route_for(settings, get, &monitor.project_id, notice.severity);
     let mut drafts = Vec::new();
@@ -564,7 +662,9 @@ fn incident_alerts(
         && notice.secondary_paged
         && crate::webhook::secondary_wanted(settings, get, &monitor.project_id)
     {
-        drafts.push(secondary());
+        if let Some(alert) = secondary() {
+            drafts.push(alert);
+        }
     }
     if route.nip17 {
         crate::nip17::append_nostr_alerts(get, &monitor.project_id, |tail| {
@@ -600,31 +700,52 @@ fn incident_alerts(
             compact.push('\n');
             compact.push_str(&format!("Acknowledge · {url}"));
         }
-        drafts.push(draft(
-            monitor,
-            notice,
-            Destination::Telegram,
-            &format!("{suffix}:telegram"),
-            &compact,
-        ));
+        if let Some(tail) = bound_route_suffix(
+            "telegram",
+            telegram_route_fingerprint(&get("TELEGRAM_CHAT_IDS"), &monitor.project_id).as_deref(),
+        ) {
+            drafts.push(draft(
+                monitor,
+                notice,
+                Destination::Telegram,
+                &format!("{suffix}:{tail}"),
+                &compact,
+            ));
+        }
     }
     if crate::email::email_wanted(settings, get, &monitor.project_id, notice.severity) {
-        drafts.push(draft(
-            monitor,
-            notice,
-            Destination::Email,
-            &format!("{suffix}:email"),
-            &text,
-        ));
+        if let Some(tail) = bound_route_suffix(
+            "email",
+            email_route_fingerprint(
+                &get("EMAIL_RECIPIENTS"),
+                &get("EMAIL_SUBMIT_URL"),
+                &monitor.project_id,
+                settings.private_network,
+            )
+            .as_deref(),
+        ) {
+            drafts.push(draft(
+                monitor,
+                notice,
+                Destination::Email,
+                &format!("{suffix}:{tail}"),
+                &text,
+            ));
+        }
     }
     if crate::webhook::webhook_wanted(settings, get, &monitor.project_id, notice.severity) {
-        drafts.push(draft(
-            monitor,
-            notice,
-            Destination::Webhook,
-            &format!("{suffix}:webhook"),
-            &text,
-        ));
+        if let Some(tail) = bound_route_suffix(
+            "webhook",
+            webhook_route_fingerprint(&get("WEBHOOKS"), &monitor.project_id).as_deref(),
+        ) {
+            drafts.push(draft(
+                monitor,
+                notice,
+                Destination::Webhook,
+                &format!("{suffix}:{tail}"),
+                &text,
+            ));
+        }
     }
     let _ = marmot_blocker();
 
@@ -655,5 +776,34 @@ fn draft(
         destination,
         severity: notice.severity,
         text: text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{deadman_plan, scheduler_owner, Deadman};
+
+    #[test]
+    fn a_successful_run_records_its_own_build_identity() {
+        let sha = "a".repeat(40);
+        assert_eq!(scheduler_owner("lease-1", &sha), format!("lease-1:{sha}"));
+        assert_eq!(scheduler_owner("lease-1", ""), "lease-1");
+    }
+
+    #[test]
+    fn deadman_progress_requires_a_committed_idle_cycle() {
+        assert!(matches!(deadman_plan(true, true, true), Deadman::Attempt));
+        assert!(matches!(
+            deadman_plan(false, true, true),
+            Deadman::Skip("not_committed")
+        ));
+        assert!(matches!(
+            deadman_plan(true, false, true),
+            Deadman::Skip("stalled")
+        ));
+        assert!(matches!(
+            deadman_plan(true, true, false),
+            Deadman::Unconfigured
+        ));
     }
 }

@@ -950,7 +950,7 @@ async fn a_maintenance_window_is_started_listed_and_ended_over_http() {
 
 #[tokio::test]
 async fn a_test_alert_is_queued_for_the_requested_transport_and_can_be_read_back() {
-    let server = Server::start(&[]).await;
+    let server = Server::start(&[("TELEGRAM_CHAT_IDS", r#"{"smartflowsocial":"-1001"}"#)]).await;
 
     let queued = server
         .post(

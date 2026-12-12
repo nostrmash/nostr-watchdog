@@ -100,6 +100,16 @@ pub(crate) async fn deliver_webhook<N: Notifier>(
     row: &OutboxRow,
     now: i64,
 ) -> DeliveryOutcome {
+    let kind = row.destination.as_str();
+    let current = watchdog_core::webhook::webhook_map_name(row.destination).and_then(|name| {
+        watchdog_core::settings::webhook_route_fingerprint(&get(name), &row.project_id)
+    });
+    if let Err(reason) = watchdog_core::settings::route_target_status(
+        watchdog_core::settings::route_binding(&row.dedupe_key, kind),
+        current.as_deref(),
+    ) {
+        return outcome(false, true, Some(reason));
+    }
     let request = match request_for(settings, get, row, now) {
         Ok(request) => request,
         Err(reason) => return outcome(false, true, Some(reason)),

@@ -57,14 +57,12 @@ pub(crate) fn authorized_recipients(
 }
 
 pub(crate) fn nostr_dedupe_suffixes(recipients: &[String]) -> Vec<String> {
-    if recipients.len() <= 1 {
-        vec!["nostr".to_string()]
-    } else {
-        recipients
-            .iter()
-            .map(|recipient| format!("nostr:{recipient}"))
-            .collect()
-    }
+    // One recipient is bound the same way as many. An unsuffixed `nostr` key
+    // is a legacy row and is not retargeted at whoever is configured now.
+    recipients
+        .iter()
+        .map(|recipient| format!("nostr:{recipient}"))
+        .collect()
 }
 
 pub(crate) fn append_nostr_alerts(
@@ -92,6 +90,7 @@ fn list_error(error: RecipientListError) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn recipient_for_row<'a>(
     dedupe_key: &str,
     authorized: &'a [String],
@@ -106,11 +105,59 @@ fn recipient_for_row<'a>(
             .map(String::as_str)
             .ok_or("recipient_unauthorized");
     }
-    if authorized.len() == 1 {
-        Ok(authorized[0].as_str())
-    } else {
-        Err("recipient_unattributed")
+    Err("recipient_unbound")
+}
+
+/// The recipient this row may be published to.
+///
+/// A suffixed key names the recipient. A stored gift wrap must seal that same
+/// key. An older unsuffixed row is published only when its stored wrap names
+/// someone who is still authorized. It is never guessed from the current list,
+/// and it is never fanned out when the list grows.
+fn bound_recipient(
+    dedupe_key: &str,
+    authorized: &[String],
+    envelope: Option<&str>,
+) -> Result<String, &'static str> {
+    if let Some(hex) = nip17_row_recipient(dedupe_key) {
+        if !authorized.iter().any(|recipient| recipient == hex) {
+            return Err("recipient_unauthorized");
+        }
+        if let Some(json) = envelope {
+            let sealed = sealed_recipient(json).ok_or("envelope_recipient_mismatch")?;
+            if sealed != hex {
+                return Err("envelope_recipient_mismatch");
+            }
+        }
+        return Ok(hex.to_string());
     }
+    let Some(json) = envelope else {
+        return Err("recipient_unbound");
+    };
+    let sealed = sealed_recipient(json).ok_or("recipient_unbound")?;
+    if authorized.iter().any(|recipient| recipient == &sealed) {
+        Ok(sealed)
+    } else {
+        Err("recipient_unauthorized")
+    }
+}
+
+fn sealed_recipient(json: &str) -> Option<String> {
+    let event = parse_event(json).ok()?;
+    if u16::from(event.kind) != 1059 {
+        return None;
+    }
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) != Some("p") {
+            continue;
+        }
+        let hex = slice.get(1)?.to_ascii_lowercase();
+        if hex.len() == 64 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Some(hex);
+        }
+    }
+    None
 }
 
 fn nip17_row_recipient(dedupe_key: &str) -> Option<&str> {
@@ -159,8 +206,13 @@ pub async fn deliver_nip17<S: OperationalStore, R: RelayIo, C: Clock>(
         Ok(recipients) => recipients,
         Err(error) => return terminal(error),
     };
-    let recipient = match recipient_for_row(&row.dedupe_key, &authorized) {
-        Ok(recipient) => recipient.to_string(),
+    let stored_envelope =
+        row.envelope_json
+            .clone()
+            .or(store.read_envelope(&row.id).await.ok().flatten());
+    let recipient = match bound_recipient(&row.dedupe_key, &authorized, stored_envelope.as_deref())
+    {
+        Ok(recipient) => recipient,
         Err(error) => return terminal(error),
     };
     let relays = match interpret_cache(
@@ -265,11 +317,7 @@ pub async fn deliver_nip17<S: OperationalStore, R: RelayIo, C: Clock>(
     {
         return retry("claim_lost");
     }
-    let event_json = if let Some(stored) =
-        row.envelope_json
-            .clone()
-            .or(store.read_envelope(&row.id).await.ok().flatten())
-    {
+    let event_json = if let Some(stored) = stored_envelope {
         stored
     } else {
         let Ok(event) = build_gift_wrap(
@@ -296,6 +344,9 @@ pub async fn deliver_nip17<S: OperationalStore, R: RelayIo, C: Clock>(
             _ => return terminal("envelope_invalid"),
         }
     };
+    if sealed_recipient(&event_json).as_deref() != Some(recipient.as_str()) {
+        return terminal("envelope_recipient_mismatch");
+    }
     let Ok(event) = parse_event(&event_json) else {
         return terminal("envelope_invalid");
     };
@@ -389,7 +440,7 @@ mod tests {
     use watchdog_core::clock::ManualClock;
     use watchdog_core::domain::{AlertClass, AlertDraft, Destination, Severity};
     use watchdog_notify::sign_inbox;
-    use watchdog_store::{ClaimKind, OutboxClaim, SqliteStore};
+    use watchdog_store::{ClaimKind, OperationalStore, OutboxClaim, SqliteStore};
 
     use super::*;
 
@@ -465,9 +516,9 @@ mod tests {
             inbox_json: inbox,
             published: Mutex::new(Vec::new()),
         };
-        store
-            .insert_alert(&draft("disk is full"), 1_700_000_000_000)
-            .unwrap();
+        let mut alert = draft("disk is full");
+        alert.dedupe_key = format!("test:nip17:1:nostr:{}", recipient.public_key().to_hex());
+        store.insert_alert(&alert, 1_700_000_000_000).unwrap();
         let claimed = store
             .claim_outbox(&OutboxClaim {
                 now: 1_700_000_000_000,
@@ -531,9 +582,9 @@ mod tests {
             inbox_json: inbox,
             published: Mutex::new(Vec::new()),
         };
-        store
-            .insert_alert(&draft("disk is full"), 1_700_000_000_000)
-            .unwrap();
+        let mut alert = draft("disk is full");
+        alert.dedupe_key = format!("test:nip17:1:nostr:{}", recipient.public_key().to_hex());
+        store.insert_alert(&alert, 1_700_000_000_000).unwrap();
         let claimed = store
             .claim_outbox(&OutboxClaim {
                 now: 1_700_000_000_000,
@@ -671,8 +722,16 @@ mod tests {
             Err("recipient_unauthorized")
         );
         assert_eq!(
+            nostr_dedupe_suffixes(&[first.public_key().to_hex()]),
+            vec![format!("nostr:{}", first.public_key().to_hex())]
+        );
+        assert_eq!(
             recipient_for_row("incident:inc_1:open:nostr", &recipients),
-            Err("recipient_unattributed")
+            Err("recipient_unbound")
+        );
+        assert_eq!(
+            recipient_for_row("incident:inc_1:open:nostr", &[first.public_key().to_hex()]),
+            Err("recipient_unbound")
         );
         let mut suffixes = Vec::new();
         append_nostr_alerts(&|_| String::new(), "smartflowsocial", |tail| {
@@ -759,6 +818,438 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         );
+    }
+
+    fn config_for(sender: &Keys, recipient_hex: &str) -> impl Fn(&str) -> String {
+        let nsec = sender.secret_key().to_bech32().unwrap();
+        let recipient_hex = recipient_hex.to_string();
+        move |key: &str| match key {
+            "SFS_BOT_NSEC" => nsec.clone(),
+            "ADMIN_NPUB" => recipient_hex.clone(),
+            "BOOTSTRAP_RELAYS" => "wss://bootstrap.example".to_string(),
+            "DELIVERY_CLAIM_MS" => "120000".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn scripted_for(recipient: &Keys) -> Scripted {
+        Scripted {
+            inbox_on: "wss://bootstrap.example".to_string(),
+            inbox_json: sign_inbox(
+                &recipient.secret_key().to_bech32().unwrap(),
+                &["wss://inbox.example/"],
+                1_700_000_000,
+            )
+            .unwrap(),
+            published: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn claim_bound(
+        store: &SqliteStore,
+        recipient_hex: &str,
+    ) -> (watchdog_store::OutboxRow, String) {
+        let mut alert = draft("disk is full");
+        alert.dedupe_key = format!("incident:inc_1:open:nostr:{recipient_hex}");
+        store.insert_alert(&alert, 1_700_000_000_000).unwrap();
+        let claimed = store
+            .claim_outbox(&OutboxClaim {
+                now: 1_700_000_000_000,
+                claim_until: 1_700_000_120_000,
+                destination: Some(Destination::Nostr),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "test",
+            })
+            .unwrap();
+        let claim = claimed[0].claim_token.clone().unwrap();
+        (claimed[0].clone(), claim)
+    }
+
+    #[tokio::test]
+    async fn single_recipient_change_before_first_dispatch() {
+        let store = SqliteStore::memory().unwrap();
+        let original = Keys::generate();
+        let replacement = Keys::generate();
+        let sender = Keys::generate();
+        let relay = scripted_for(&original);
+        let (row, claim) = claim_bound(&store, &original.public_key().to_hex());
+        let clock = ManualClock::new(1_700_000_000_000);
+        let get = config_for(&sender, &replacement.public_key().to_hex());
+        let outcome = deliver_nip17(&store, &relay, &get, &row, &claim, 5_000, &clock).await;
+        assert!(outcome.terminal, "{outcome:?}");
+        assert_eq!(outcome.error.as_deref(), Some("recipient_unauthorized"));
+        assert!(relay.published.lock().unwrap().is_empty());
+        assert!(store.read_envelope(&row.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recipient_change_after_envelope_persistence() {
+        let store = SqliteStore::memory().unwrap();
+        let original = Keys::generate();
+        let replacement = Keys::generate();
+        let sender = Keys::generate();
+        let relay = scripted_for(&original);
+        let (row, claim) = claim_bound(&store, &original.public_key().to_hex());
+        let clock = ManualClock::new(1_700_000_000_000);
+        let get = config_for(&sender, &original.public_key().to_hex());
+        let rejecting = RejectOnce {
+            inner: &relay,
+            failed: Mutex::new(false),
+        };
+        let first = deliver_nip17(&store, &rejecting, &get, &row, &claim, 5_000, &clock).await;
+        assert!(!first.accepted, "{first:?}");
+        let stored = store.read_envelope(&row.id).unwrap().unwrap();
+        let mut retry = row.clone();
+        retry.envelope_json = Some(stored.clone());
+        let changed = config_for(&sender, &replacement.public_key().to_hex());
+        let second = deliver_nip17(&store, &relay, &changed, &retry, &claim, 5_000, &clock).await;
+        assert!(second.terminal, "{second:?}");
+        assert_eq!(second.error.as_deref(), Some("recipient_unauthorized"));
+        assert_eq!(relay.published.lock().unwrap().len(), 1);
+        assert_eq!(
+            store.read_envelope(&row.id).unwrap().as_deref(),
+            Some(stored.as_str())
+        );
+        assert_eq!(
+            super::sealed_recipient(&stored).as_deref(),
+            Some(original.public_key().to_hex().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn recipient_removal_during_retry() {
+        let store = SqliteStore::memory().unwrap();
+        let original = Keys::generate();
+        let sender = Keys::generate();
+        let relay = scripted_for(&original);
+        let (row, claim) = claim_bound(&store, &original.public_key().to_hex());
+        let clock = ManualClock::new(1_700_000_000_000);
+        let get = config_for(&sender, &original.public_key().to_hex());
+        let rejecting = RejectOnce {
+            inner: &relay,
+            failed: Mutex::new(false),
+        };
+        let first = deliver_nip17(&store, &rejecting, &get, &row, &claim, 5_000, &clock).await;
+        assert!(!first.accepted, "{first:?}");
+        let stored = store.read_envelope(&row.id).unwrap().unwrap();
+        let mut retry = row.clone();
+        retry.envelope_json = Some(stored);
+        let removed = |key: &str| match key {
+            "SFS_BOT_NSEC" => sender.secret_key().to_bech32().unwrap(),
+            "BOOTSTRAP_RELAYS" => "wss://bootstrap.example".to_string(),
+            "DELIVERY_CLAIM_MS" => "120000".to_string(),
+            _ => String::new(),
+        };
+        let second = deliver_nip17(&store, &relay, &removed, &retry, &claim, 5_000, &clock).await;
+        assert!(second.terminal, "{second:?}");
+        assert_eq!(second.error.as_deref(), Some("recipient_missing"));
+        assert_eq!(relay.published.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_recipient_independent_failures() {
+        let store = SqliteStore::memory().unwrap();
+        let first = Keys::generate();
+        let second = Keys::generate();
+        let sender = Keys::generate();
+        let first_hex = first.public_key().to_hex();
+        let second_hex = second.public_key().to_hex();
+        let published = Mutex::new(Vec::new());
+        let relay = Independent {
+            first: first_hex.clone(),
+            second: second_hex.clone(),
+            first_inbox: sign_inbox(
+                &first.secret_key().to_bech32().unwrap(),
+                &["wss://first.example/"],
+                1_700_000_000,
+            )
+            .unwrap(),
+            second_inbox: sign_inbox(
+                &second.secret_key().to_bech32().unwrap(),
+                &["wss://second.example/"],
+                1_700_000_000,
+            )
+            .unwrap(),
+            published: &published,
+        };
+        for recipient in [&first_hex, &second_hex] {
+            let mut row = draft("disk is full");
+            row.id = format!("alt_{recipient}");
+            row.dedupe_key = format!("incident:inc_1:open:nostr:{recipient}");
+            store.insert_alert(&row, 1_700_000_000_000).unwrap();
+        }
+        let claimed = store
+            .claim_outbox(&OutboxClaim {
+                now: 1_700_000_000_000,
+                claim_until: 1_700_000_120_000,
+                destination: Some(Destination::Nostr),
+                limit: 2,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "test",
+            })
+            .unwrap();
+        let map = serde_json::json!({"smartflowsocial": [first_hex, second_hex]}).to_string();
+        let nsec = sender.secret_key().to_bech32().unwrap();
+        let clock = ManualClock::new(1_700_000_000_000);
+        let get = |key: &str| match key {
+            "SFS_BOT_NSEC" => nsec.clone(),
+            "PROJECT_RECIPIENTS" => map.clone(),
+            "BOOTSTRAP_RELAYS" => "wss://bootstrap.example".to_string(),
+            "DELIVERY_CLAIM_MS" => "120000".to_string(),
+            _ => String::new(),
+        };
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for row in &claimed {
+            let claim = row.claim_token.clone().unwrap();
+            let outcome = deliver_nip17(&store, &relay, &get, row, &claim, 5_000, &clock).await;
+            if outcome.accepted {
+                accepted += 1;
+            } else {
+                rejected += 1;
+                assert_eq!(outcome.error.as_deref(), Some("relay_rejected"));
+            }
+        }
+        assert_eq!((accepted, rejected), (1, 1));
+        let sent = published.lock().unwrap().clone();
+        assert!(sent.iter().any(|(relay, _)| relay == "wss://first.example"));
+        assert!(sent
+            .iter()
+            .any(|(relay, _)| relay == "wss://second.example"));
+        let ids: std::collections::BTreeSet<_> = sent
+            .iter()
+            .map(|(_, json)| parse_event(json).unwrap().id.to_hex())
+            .collect();
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_to_many_transition_does_not_fan_out_a_historical_row() {
+        let store = SqliteStore::memory().unwrap();
+        let original = Keys::generate();
+        let added = Keys::generate();
+        let sender = Keys::generate();
+        let relay = scripted_for(&original);
+        let mut alert = draft("disk is full");
+        alert.dedupe_key = "incident:inc_1:open:nostr".to_string();
+        store.insert_alert(&alert, 1_700_000_000_000).unwrap();
+        let claimed = store
+            .claim_outbox(&OutboxClaim {
+                now: 1_700_000_000_000,
+                claim_until: 1_700_000_120_000,
+                destination: Some(Destination::Nostr),
+                limit: 1,
+                kind: ClaimKind::Delivery,
+                oldest: 0,
+                runtime_id: "test",
+            })
+            .unwrap();
+        let claim = claimed[0].claim_token.clone().unwrap();
+        let clock = ManualClock::new(1_700_000_000_000);
+        let nsec = sender.secret_key().to_bech32().unwrap();
+        let many = serde_json::json!({
+            "smartflowsocial": [original.public_key().to_hex(), added.public_key().to_hex()]
+        })
+        .to_string();
+        let get = |key: &str| match key {
+            "SFS_BOT_NSEC" => nsec.clone(),
+            "PROJECT_RECIPIENTS" => many.clone(),
+            "BOOTSTRAP_RELAYS" => "wss://bootstrap.example".to_string(),
+            "DELIVERY_CLAIM_MS" => "120000".to_string(),
+            _ => String::new(),
+        };
+        let unbound = deliver_nip17(&store, &relay, &get, &claimed[0], &claim, 5_000, &clock).await;
+        assert_eq!(unbound.error.as_deref(), Some("recipient_unbound"));
+        assert!(relay.published.lock().unwrap().is_empty());
+        let event = super::build_gift_wrap(
+            &nsec,
+            &original.public_key().to_hex(),
+            "disk is full",
+            "SmartFlowSocial Watchdog",
+            1_700_000_000,
+        )
+        .unwrap();
+        let json = super::event_json(&event);
+        assert_eq!(
+            store
+                .save_envelope(&claimed[0].id, &claim, &json, clock.unix_ms())
+                .unwrap(),
+            "saved"
+        );
+        let mut historical = claimed[0].clone();
+        historical.envelope_json = Some(json.clone());
+        let published =
+            deliver_nip17(&store, &relay, &get, &historical, &claim, 5_000, &clock).await;
+        assert!(published.accepted, "{published:?}");
+        let sent = relay.published.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            super::sealed_recipient(&sent[0].1).as_deref(),
+            Some(original.public_key().to_hex().as_str())
+        );
+        assert_eq!(
+            store.read_envelope(&claimed[0].id).unwrap().as_deref(),
+            Some(json.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn sender_rotation_keeps_the_operation_identity() {
+        let store = SqliteStore::memory().unwrap();
+        let recipient = Keys::generate();
+        let first_sender = Keys::generate();
+        let rotated = Keys::generate();
+        let relay = scripted_for(&recipient);
+        let (row, claim) = claim_bound(&store, &recipient.public_key().to_hex());
+        let clock = ManualClock::new(1_700_000_000_000);
+        let nsec = Mutex::new(first_sender.secret_key().to_bech32().unwrap());
+        let recipient_hex = recipient.public_key().to_hex();
+        let get = |key: &str| match key {
+            "SFS_BOT_NSEC" => nsec.lock().unwrap().clone(),
+            "ADMIN_NPUB" => recipient_hex.clone(),
+            "BOOTSTRAP_RELAYS" => "wss://bootstrap.example".to_string(),
+            "DELIVERY_CLAIM_MS" => "120000".to_string(),
+            _ => String::new(),
+        };
+        let rejecting = RejectOnce {
+            inner: &relay,
+            failed: Mutex::new(false),
+        };
+        let first = deliver_nip17(&store, &rejecting, &get, &row, &claim, 5_000, &clock).await;
+        assert!(!first.accepted, "{first:?}");
+        let stored = store.read_envelope(&row.id).unwrap().unwrap();
+        let first_id = parse_event(&stored).unwrap().id.to_hex();
+        *nsec.lock().unwrap() = rotated.secret_key().to_bech32().unwrap();
+        let mut retry = row.clone();
+        retry.envelope_json = Some(stored);
+        let second = deliver_nip17(&store, &relay, &get, &retry, &claim, 5_000, &clock).await;
+        assert!(second.accepted, "{second:?}");
+        assert_eq!(second.message_event_id.as_deref(), Some(first_id.as_str()));
+        let again = draft("disk is full");
+        let mut rotated_row = again;
+        rotated_row.id = "alt_rotated".to_string();
+        rotated_row.dedupe_key = format!("incident:inc_1:open:nostr:{recipient_hex}");
+        store.insert_alert(&rotated_row, clock.unix_ms()).unwrap();
+        assert!(
+            store.read_alert("alt_rotated").await.unwrap().is_none(),
+            "sender rotation must not create a second operation for the same recipient"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_retry_reuses_the_bound_envelope() {
+        let store = SqliteStore::memory().unwrap();
+        let recipient = Keys::generate();
+        let sender = Keys::generate();
+        let relay = scripted_for(&recipient);
+        let (row, claim) = claim_bound(&store, &recipient.public_key().to_hex());
+        let clock = ManualClock::new(1_700_000_000_000);
+        let get = config_for(&sender, &recipient.public_key().to_hex());
+        let rejecting = RejectOnce {
+            inner: &relay,
+            failed: Mutex::new(false),
+        };
+        let first = deliver_nip17(&store, &rejecting, &get, &row, &claim, 5_000, &clock).await;
+        assert!(!first.accepted, "{first:?}");
+        let stored = store.read_envelope(&row.id).unwrap().unwrap();
+        let mut retry = row;
+        retry.envelope_json = Some(stored.clone());
+        let second = deliver_nip17(&store, &relay, &get, &retry, &claim, 5_000, &clock).await;
+        assert!(second.accepted, "{second:?}");
+        assert_eq!(
+            second.message_event_id.as_deref(),
+            Some(parse_event(&stored).unwrap().id.to_hex().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_recipient_is_preserved_when_the_list_changes() {
+        let store = SqliteStore::memory().unwrap();
+        let original = Keys::generate();
+        let sender = Keys::generate();
+        let relay = scripted_for(&original);
+        let (row, claim) = claim_bound(&store, &original.public_key().to_hex());
+        let clock = ManualClock::new(1_700_000_000_000);
+        let get = config_for(&sender, &original.public_key().to_hex());
+        let rejecting = RejectOnce {
+            inner: &relay,
+            failed: Mutex::new(false),
+        };
+        assert!(
+            !deliver_nip17(&store, &rejecting, &get, &row, &claim, 5_000, &clock)
+                .await
+                .accepted
+        );
+        let stored = store.read_envelope(&row.id).unwrap().unwrap();
+        let key = row.dedupe_key.clone();
+        let mut retry = row;
+        retry.envelope_json = Some(stored.clone());
+        let replacement = Keys::generate();
+        let changed = config_for(&sender, &replacement.public_key().to_hex());
+        let outcome = deliver_nip17(&store, &relay, &changed, &retry, &claim, 5_000, &clock).await;
+        assert_eq!(outcome.error.as_deref(), Some("recipient_unauthorized"));
+        assert_eq!(retry.dedupe_key, key);
+        assert_eq!(
+            store.read_envelope(&retry.id).unwrap().as_deref(),
+            Some(stored.as_str())
+        );
+    }
+
+    struct Independent<'a> {
+        first: String,
+        second: String,
+        first_inbox: String,
+        second_inbox: String,
+        published: &'a Mutex<Vec<(String, String)>>,
+    }
+
+    impl RelayIo for Independent<'_> {
+        async fn query_inbox(
+            &self,
+            relay: &str,
+            author: &str,
+            _signer: Option<&str>,
+            _timeout_ms: i64,
+        ) -> Result<InboxFrames, String> {
+            if relay != "wss://bootstrap.example" {
+                return Ok(InboxFrames {
+                    events: Vec::new(),
+                    eose: true,
+                });
+            }
+            let event = if author == self.first {
+                self.first_inbox.clone()
+            } else if author == self.second {
+                self.second_inbox.clone()
+            } else {
+                String::new()
+            };
+            Ok(InboxFrames {
+                events: if event.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![event]
+                },
+                eose: true,
+            })
+        }
+
+        async fn publish(
+            &self,
+            relay: &str,
+            event_json: &str,
+            _signer: Option<&str>,
+            _timeout_ms: i64,
+        ) -> Result<bool, String> {
+            self.published
+                .lock()
+                .unwrap()
+                .push((relay.to_string(), event_json.to_string()));
+            Ok(relay == "wss://first.example")
+        }
     }
 
     struct SplitInbox<'a> {

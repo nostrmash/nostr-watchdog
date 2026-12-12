@@ -128,7 +128,21 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
             finished_at = 0
         now_ms = int(os.environ.get("NOW_MS", "0") or 0)
         fresh_ms = int(os.environ.get("CHECKS_FRESH_MS", "180000") or 180000)
-        present = "checks" in jobs and success_at > 0 and success_at >= finished_at and not checks.get("failed")
+        owner = str(checks.get("runOwner") or "")
+        suffix = owner.rsplit(":", 1)[-1] if ":" in owner else ""
+        identified = (
+            len(expected_sha) == 40
+            and len(suffix) == 40
+            and suffix == expected_sha
+            and all(ch in "0123456789abcdef" for ch in suffix)
+        )
+        present = (
+            identified
+            and "checks" in jobs
+            and success_at > 0
+            and success_at >= finished_at
+            and not checks.get("failed")
+        )
         if started_ms > 0:
             success = present and success_at >= started_ms
         else:
@@ -140,6 +154,7 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
             "available": True,
             "successAfterUpload": success,
             "failedAfterUpload": failed,
+            "buildId": suffix if identified else "",
             "checks": {
                 "available": True,
                 "successAfterUpload": success,
@@ -155,6 +170,14 @@ def collect(source, out: Path, expected_sha: str, started_ms: int):
             "checks": {"available": False, "successAfterUpload": False},
         }
     write(out / "scheduler.json", scheduler)
+
+    try:
+        authority = source.read("authority.json")
+        if not isinstance(authority, dict):
+            raise Unavailable("authority")
+    except Exception:
+        authority = {"available": False}
+    write(out / "authority.json", authority)
 
     try:
         monitors = []
@@ -288,6 +311,66 @@ def live_source(account, token, base, workers):
                 return d1("SELECT monitor_id, coverage, error_code FROM vendor_checks")
             if name == "dead.json":
                 return d1("SELECT updated_at, last_error FROM alert_outbox WHERE state = 'failed'")
+            if name == "authority.json":
+                settings_body = api(account, token, "/workers/scripts/watchdog/settings")
+                bindings = (settings_body.get("result") or {}).get("bindings") or []
+                database = ""
+                durable = ""
+                for item in bindings:
+                    if item.get("name") == "DB":
+                        database = item.get("id") or item.get("database_id") or "bound"
+                    if item.get("name") == "MARMOT_SENDER":
+                        durable = "MARMOT_SENDER"
+                pending_age = None
+                try:
+                    rows = d1_rows(
+                        d1(
+                            "SELECT MIN(created_at) AS oldest FROM alert_outbox WHERE state IN ('queued','retrying','claimed')"
+                        )
+                    )
+                    oldest = rows[0].get("oldest") if rows else None
+                    now_ms = int(os.environ.get("NOW_MS", "0") or 0)
+                    if oldest in (None, ""):
+                        pending_age = 0
+                    elif now_ms:
+                        pending_age = max(0, now_ms - int(oldest))
+                    else:
+                        pending_age = 0
+                except Exception:
+                    pending_age = None
+                ready = {}
+                try:
+                    ready = self.read("readyz.json")
+                except Exception:
+                    ready = {}
+                revision = ""
+                try:
+                    revision = (self.read("deployment.json") or {}).get("sha") or ""
+                except Exception:
+                    revision = ""
+                capacity = None
+                if isinstance(pending_age, int) and pending_age > 86_400_000:
+                    capacity = "pending operations are older than a day"
+                present = (
+                    bool(database)
+                    and durable == "MARMOT_SENDER"
+                    and bool(revision)
+                    and pending_age is not None
+                    and "conversationReady" in ready
+                    and "recipientTokenReady" in ready
+                    and "storageIntegrity" in ready
+                )
+                return {
+                    "available": present,
+                    "databaseId": database,
+                    "durableObject": durable,
+                    "revision": revision,
+                    "pendingAgeMs": pending_age,
+                    "conversationReady": ready.get("conversationReady"),
+                    "recipientTokenReady": ready.get("recipientTokenReady"),
+                    "storageIntegrity": ready.get("storageIntegrity"),
+                    "capacityWarning": capacity,
+                }
             raise Unavailable(name)
 
         def text(self, name):
@@ -389,7 +472,16 @@ def document_from(kind, body):
             parsed = json.loads(text)
         except Exception:
             parsed = None
-    if isinstance(parsed, dict) and kind in {"ok", "fail"}:
+    # A non-2xx body, including JSON that repeats a healthy shape, is not a
+    # pass and is not a challenge. An HTTP 403 stays a failure.
+    if kind == "fail":
+        if isinstance(parsed, dict):
+            rejected = dict(parsed)
+            rejected["available"] = False
+            rejected["observation"] = "fail"
+            return rejected
+        return {"available": False, "observation": "fail"}
+    if isinstance(parsed, dict) and kind == "ok":
         return parsed
     return {"available": False, "observation": "fail"}
 

@@ -141,6 +141,7 @@ impl D1Store<'_> {
             vendor,
             alerts,
             now,
+            catalog,
         } = *commit;
         let token = uuid::Uuid::new_v4().to_string();
         let mut statements = Vec::new();
@@ -161,6 +162,8 @@ impl D1Store<'_> {
                     number(generation + 1),
                     text(&token),
                     number(generation),
+                    number(catalog.generation),
+                    number(catalog.revision_id),
                 ],
             )?);
         }
@@ -190,6 +193,8 @@ impl D1Store<'_> {
                 number(vendor_generation),
                 number(i64::from(version_next.is_some())),
                 number(version_next.unwrap_or(0)),
+                number(catalog.generation),
+                number(catalog.revision_id),
             ],
         )?);
         if version_next.is_some() {

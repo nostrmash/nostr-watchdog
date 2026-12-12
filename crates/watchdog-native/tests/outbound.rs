@@ -540,7 +540,7 @@ async fn the_telegram_loop_delivers_a_queued_page_and_records_it() {
                 incident_id: Some("inc_1".to_string()),
                 monitor_id: "sfs-web".to_string(),
                 project_id: "smartflowsocial".to_string(),
-                dedupe_key: "incident:inc_1:open:telegram".to_string(),
+                dedupe_key: "incident:inc_1:open:telegram:bc8203a21ab8b782157c2b1cda5125af12cbb635638586b3b5fc67b2bb688863".to_string(),
                 destination: Destination::Telegram,
                 severity: Severity::Critical,
                 text: "The service is down.".to_string(),

@@ -47,11 +47,11 @@ impl SqliteStore {
         finished_at: Option<i64>,
         error: Option<&str>,
         success_at: Option<i64>,
-    ) -> Result<(), StoreError> {
-        self.lock()?.execute(
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock()?.execute(
             sql::lease::MARK_RUN,
             params![name, started_at, finished_at, error, success_at, owner],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 }
