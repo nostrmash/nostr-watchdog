@@ -3,7 +3,8 @@
 //!
 //! `WEBHOOKS` is a JSON object from project id to a target. A target is a URL
 //! string, which receives the signed JSON payload, or an object with `url`,
-//! `format` (`json`, `slack` or `pagerduty`) and, for PagerDuty, `routingKey`.
+//! `format` (`json`, `slack`, `discord`, `ntfy`, or `pagerduty`) and, for
+//! PagerDuty, `routingKey`.
 
 use serde_json::{json, Value};
 
@@ -26,6 +27,10 @@ pub enum WebhookFormat {
     Json,
     /// A Slack incoming webhook: `{"text": ...}`.
     Slack,
+    /// A Discord incoming webhook: `{"content": ...}`.
+    Discord,
+    /// An ntfy topic. The body is the message text.
+    Ntfy,
     /// A PagerDuty Events API v2 event.
     PagerDuty,
 }
@@ -83,6 +88,8 @@ pub fn webhook_target(raw_map: &str, project_id: &str) -> Option<WebhookTarget> 
                 Some(Value::String(name)) => match name.as_str() {
                     "json" => WebhookFormat::Json,
                     "slack" => WebhookFormat::Slack,
+                    "discord" => WebhookFormat::Discord,
+                    "ntfy" => WebhookFormat::Ntfy,
                     "pagerduty" => WebhookFormat::PagerDuty,
                     _ => return None,
                 },
@@ -204,6 +211,10 @@ pub fn webhook_request(
             "createdAt": alert.created_at,
         }),
         WebhookFormat::Slack => json!({"text": alert.text}),
+        WebhookFormat::Discord => json!({"content": bounded_chars(alert.text, 2000)}),
+        WebhookFormat::Ntfy => {
+            return ntfy_request(url.as_str(), alert);
+        }
         WebhookFormat::PagerDuty => pagerduty_event(
             target.routing_key.as_deref().ok_or("webhook_unavailable")?,
             alert,
@@ -225,13 +236,65 @@ pub fn webhook_request(
                 webhook_signature(secret, timestamp, &body),
             ));
         }
-        // Slack and PagerDuty authenticate the URL or the routing key.
-        (WebhookFormat::Slack | WebhookFormat::PagerDuty, _) => {}
+        // Slack, Discord, ntfy, and PagerDuty authenticate the URL or the routing key.
+        // ntfy returns before this match.
+        (
+            WebhookFormat::Slack
+            | WebhookFormat::Discord
+            | WebhookFormat::Ntfy
+            | WebhookFormat::PagerDuty,
+            _,
+        ) => {}
     }
     Ok(WebhookRequest {
         url: url.to_string(),
         headers,
         body,
+    })
+}
+
+fn bounded_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut shortened: String = text.chars().take(limit.saturating_sub(1)).collect();
+    shortened.push('…');
+    shortened
+}
+
+fn ntfy_request(url: &str, alert: &WebhookAlert<'_>) -> Result<WebhookRequest, &'static str> {
+    let title: String = alert
+        .text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(250)
+        .collect();
+    let priority = if alert.alert_class == AlertClass::Recovery {
+        "3"
+    } else {
+        match alert.severity {
+            Severity::Critical => "5",
+            Severity::Warning => "4",
+            Severity::Info => "3",
+        }
+    };
+    let mut headers = vec![
+        ("content-type", "text/plain; charset=utf-8".to_string()),
+        ("user-agent", "nostr-watchdog".to_string()),
+        ("x-watchdog-delivery", alert.id.to_string()),
+        ("priority", priority.to_string()),
+        ("markdown", "yes".to_string()),
+    ];
+    if !title.is_empty() {
+        headers.push(("title", title));
+    }
+    Ok(WebhookRequest {
+        url: url.to_string(),
+        headers,
+        body: bounded_chars(alert.text, 4096),
     })
 }
 
@@ -428,6 +491,72 @@ mod tests {
         assert!(webhook_configured(&get(SECRET), "orders"));
         assert!(webhook_configured(&get(""), "chat"));
         assert!(!webhook_configured(&get(SECRET), "missing"));
+    }
+
+    #[test]
+    fn discord_truncates_content_and_ntfy_sets_priority_without_a_signature() {
+        let long = "x".repeat(2001);
+        let mut notice = alert(AlertClass::Outage, Some("inc_1"));
+        notice.text = &long;
+        let discord = target(
+            r#"{"orders": {"url": "https://discord.com/api/webhooks/1/token", "format": "discord"}}"#,
+        )
+        .unwrap();
+        let request = webhook_request(&discord, &notice, SECRET, false, 0).unwrap();
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["content"].as_str().unwrap().chars().count(), 2000);
+        assert!(body["content"].as_str().unwrap().ends_with('…'));
+        assert!(request
+            .headers
+            .iter()
+            .all(|(name, _)| *name != "x-watchdog-signature"));
+
+        let ntfy =
+            target(r#"{"orders": {"url": "https://ntfy.example/ops", "format": "ntfy"}}"#).unwrap();
+        let sent = webhook_request(
+            &ntfy,
+            &alert(AlertClass::Outage, Some("inc_1")),
+            "",
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(sent.body, alert(AlertClass::Outage, None).text);
+        assert_eq!(
+            sent.headers
+                .iter()
+                .find(|(name, _)| *name == "content-type")
+                .map(|(_, value)| value.as_str()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            sent.headers
+                .iter()
+                .find(|(name, _)| *name == "priority")
+                .map(|(_, value)| value.as_str()),
+            Some("5")
+        );
+        let recovery = webhook_request(
+            &ntfy,
+            &alert(AlertClass::Recovery, Some("inc_1")),
+            "",
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            recovery
+                .headers
+                .iter()
+                .find(|(name, _)| *name == "priority")
+                .map(|(_, value)| value.as_str()),
+            Some("3")
+        );
+        assert!(sent
+            .headers
+            .iter()
+            .all(|(name, _)| *name != "x-watchdog-signature"));
+        assert!(target(r#"{"orders": {"url": "https://ntfy.example/ops", "format": "ntfy", "routingKey": "nope"}}"#).is_none());
     }
 
     #[test]

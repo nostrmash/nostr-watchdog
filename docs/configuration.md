@@ -25,7 +25,7 @@ Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient,
 
 ## Webhooks
 
-`WEBHOOKS` is a JSON object from project id to a target. Store it as a secret, because a Slack URL and a PagerDuty routing key are credentials.
+`WEBHOOKS` is a JSON object from project id to a target. Store it as a secret, because a Slack URL, a Discord webhook URL, an ntfy topic URL, and a PagerDuty routing key are credentials.
 
 ```json
 {
@@ -37,6 +37,8 @@ Set `ALERTS_ENABLED = "false"` during setup. Configure the sender and recipient,
 
 - **Signed JSON.** A URL string, or an object with `"format": "json"`, receives the watchdog's own payload: `version`, `id`, `event` (`outage`, `escalation`, `recovery`, `reminder`, `unacknowledged`, `update`, `security`, `integrity` or `test`), `severity`, `project`, `monitor`, `incidentId`, `dedupeKey`, `text` and `createdAt`. Set `WEBHOOK_SIGNING_SECRET` to at least 32 characters. Without it this format is not sent. Each request carries `X-Watchdog-Timestamp` (Unix seconds) and `X-Watchdog-Signature`, which is `sha256=` followed by the hex HMAC-SHA256 of the timestamp, a full stop and the exact request body. Verify the signature, reject an old timestamp, and use `X-Watchdog-Delivery` (the alert id) to ignore a repeat.
 - **Slack.** `"format": "slack"` posts `{"text": ...}` to an incoming webhook URL. Services that accept the same body, such as Mattermost, work too.
+- **Discord.** `"format": "discord"` posts `{"content": ...}` to an incoming webhook URL. Content longer than 2000 characters is cut.
+- **ntfy.** `"format": "ntfy"` posts the message as plain text to the topic URL. A critical alert sets priority 5, a warning sets 4, and a recovery or info alert sets 3. The topic URL is the credential.
 - **PagerDuty.** `"format": "pagerduty"` sends an Events API v2 event with the integration's `routingKey`. An incident triggers an event keyed by the incident id, reminders and escalations update it, and the recovery resolves it. `url` defaults to `https://events.pagerduty.com/v2/enqueue`. Set it for the EU service region.
 - **Delivery.** Any 2xx answer is accepted. Anything else is retried with the same alert id within the alert's attempt budget. Redirects are not followed. The URL must be `https` on the default port and may not be a private address unless `PRIVATE_NETWORK_PROFILE=true`.
 - **Stopping it.** `EMERGENCY_DISABLE_WEBHOOK = "true"` stops webhook delivery for every project. `POST /v1/test-alert` with `"transport": "webhook"` sends a test.
