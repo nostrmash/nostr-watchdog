@@ -449,6 +449,161 @@ async fn the_dashboard_is_served_with_a_policy_and_the_overview_behind_a_token()
 }
 
 #[tokio::test]
+async fn the_dashboard_accepts_its_two_tokens_and_rejects_any_other() {
+    const READER: &str = "status-reader-token-0001";
+    let server = Server::start(&[("STATUS_READ_TOKEN", READER)]).await;
+
+    // The page reads these with either token. A prefix of a real token is not that token.
+    let shared = [
+        "/v1/monitors",
+        "/v1/monitors?days=90",
+        "/v1/monitors/sfs-web/history?limit=20",
+        "/v1/monitors/sfs-web/uptime",
+        "/v1/maintenance",
+        "/metrics",
+    ];
+    for path in shared {
+        for token in [OPERATOR, READER] {
+            assert_eq!(
+                server.get(path, Some(token)).await.status(),
+                StatusCode::OK,
+                "{path} {token}"
+            );
+        }
+        for token in [
+            None,
+            Some("wrong-token"),
+            Some("operator-token-for-route-test"),
+            Some("status-reader-token-000"),
+        ] {
+            assert_eq!(
+                server.get(path, token).await.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} {token:?}"
+            );
+        }
+    }
+
+    let operator_view = body(server.get("/v1/monitors", Some(OPERATOR)).await).await;
+    assert_eq!(operator_view["operator"], true);
+    let reader_view = body(server.get("/v1/monitors", Some(READER)).await).await;
+    assert_eq!(reader_view["operator"], false);
+    assert!(reader_view["monitors"].as_array().unwrap().len() > 1);
+
+    // Incidents and failed alerts can quote a service. The read token does not see them.
+    let operator_only = [
+        "/v1/incidents?status=open&limit=100",
+        "/v1/incidents?status=closed&limit=20",
+        "/v1/outbox/failed",
+    ];
+    for path in operator_only {
+        assert_eq!(
+            server.get(path, Some(OPERATOR)).await.status(),
+            StatusCode::OK,
+            "{path}"
+        );
+        for token in [None, Some(READER), Some("wrong-token")] {
+            let response = server.get(path, token).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} {token:?}"
+            );
+            assert_eq!(body(response).await["error"], "unauthorized");
+        }
+    }
+
+    let writes = [
+        ("/v1/diagnostics/test-alert", json!({})),
+        ("/v1/monitors/sfs-web/maintenance", json!({"minutes": 30})),
+        ("/v1/maintenance/mw_missing/end", json!({})),
+        ("/v1/incidents/inc_missing/ack", json!({})),
+        ("/v1/incidents/inc_missing/silence", json!({"minutes": 60})),
+        ("/v1/outbox/alt_missing/retry", json!({})),
+    ];
+    for (path, payload) in writes {
+        for token in [None, Some(READER), Some("wrong-token")] {
+            let response = server.post(path, token, payload.clone()).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} {token:?}"
+            );
+            assert_eq!(body(response).await["error"], "unauthorized");
+        }
+    }
+    let listed = body(server.get("/v1/maintenance", Some(OPERATOR)).await).await;
+    assert_eq!(listed["windows"], json!([]));
+
+    assert_eq!(
+        server
+            .post("/v1/diagnostics/test-alert", Some(OPERATOR), json!({}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        server
+            .post("/v1/maintenance/mw_missing/end", Some(OPERATOR), json!({}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        server
+            .post("/v1/incidents/inc_missing/ack", Some(OPERATOR), json!({}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        server
+            .post(
+                "/v1/incidents/inc_missing/silence",
+                Some(OPERATOR),
+                json!({"minutes": 60}),
+            )
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        server
+            .post("/v1/outbox/alt_missing/retry", Some(OPERATOR), json!({}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let started = server
+        .post(
+            "/v1/monitors/sfs-web/maintenance",
+            Some(OPERATOR),
+            json!({"minutes": 30}),
+        )
+        .await;
+    assert_eq!(started.status(), StatusCode::CREATED);
+    let id = body(started).await["id"].as_str().unwrap().to_string();
+    let end = format!("/v1/maintenance/{id}/end");
+    let refused = server.post(&end, Some(READER), json!({})).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body(refused).await["error"], "unauthorized");
+    let still = body(server.get("/v1/maintenance", Some(READER)).await).await;
+    assert_eq!(still["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        server
+            .post(&end, Some("wrong-token"), json!({}))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server.post(&end, Some(OPERATOR), json!({})).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn the_public_status_is_off_by_default_and_reused_for_a_short_time_when_on() {
     let closed = Server::start(&[]).await;
     for path in ["/status", "/v1/public/status"] {
