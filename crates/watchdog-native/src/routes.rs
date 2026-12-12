@@ -51,6 +51,26 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/maintenance/{id}/end", post(end_maintenance))
         .route("/v1/catalog", post(publish_catalog))
         .route("/v1/catalog/rollback", post(rollback_catalog))
+        .route("/v1/operator/projects", post(operator_project))
+        .route("/v1/operator/monitors", post(operator_monitor))
+        .route("/v1/operator/monitors/edit", post(operator_monitor_edit))
+        .route("/v1/operator/monitors/pause", post(operator_pause))
+        .route("/v1/operator/monitors/resume", post(operator_resume))
+        .route("/v1/operator/monitors/remove", post(operator_remove))
+        .route("/v1/operator/routes", post(operator_route))
+        .route("/v1/operator/catalog", get(operator_catalog))
+        .route("/v1/operator/catalog/import", post(operator_import))
+        .route("/v1/operator/revisions", get(operator_revisions))
+        .route("/v1/operator/credentials", get(operator_credentials))
+        .route("/v1/operator/credentials/generate", post(operator_generate))
+        .route("/v1/operator/credentials/import", post(operator_import_key))
+        .route("/v1/operator/credentials/rotate", post(operator_rotate))
+        .route("/v1/operator/credentials/revoke", post(operator_revoke))
+        .route("/v1/operator/credentials/delete", post(operator_delete))
+        .route("/v1/operator/credentials/backup", post(operator_backup))
+        .route("/v1/operator/credentials/recover", post(operator_recover))
+        .route("/v1/operator/onboarding", get(operator_onboarding))
+        .route("/setup", get(setup_page))
         .route("/metrics", get(metrics))
         .route("/v1/monitors", get(monitors_overview))
         .route("/v1/public/status", get(public_status))
@@ -187,6 +207,164 @@ async fn rollback_catalog(
         Ok(revision) => install_published(&state, revision),
         Err(error) => catalog_failure(error),
     }
+}
+
+async fn operator_project(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "project").await
+}
+
+async fn operator_monitor(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "monitor").await
+}
+
+async fn operator_monitor_edit(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "monitor-edit").await
+}
+
+async fn operator_pause(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "pause").await
+}
+
+async fn operator_resume(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "resume").await
+}
+
+async fn operator_remove(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "remove").await
+}
+
+async fn operator_route(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "route").await
+}
+
+async fn operator_catalog(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, Bytes::new(), "catalog").await
+}
+
+async fn operator_import(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "import").await
+}
+
+async fn operator_revisions(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, Bytes::new(), "revisions").await
+}
+
+async fn operator_credentials(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, Bytes::new(), "credentials").await
+}
+
+async fn operator_generate(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "generate").await
+}
+
+async fn operator_import_key(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "import-credential").await
+}
+
+async fn operator_rotate(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "rotate").await
+}
+
+async fn operator_revoke(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "revoke").await
+}
+
+async fn operator_delete(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "delete").await
+}
+
+async fn operator_backup(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "backup").await
+}
+
+async fn operator_recover(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    crate::operator::handle(state, headers, body, "recover").await
+}
+
+async fn operator_onboarding(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> (StatusCode, Json<Value>) {
+    let project = query
+        .as_deref()
+        .and_then(|query| {
+            query
+                .split('&')
+                .find_map(|part| part.strip_prefix("project="))
+        })
+        .unwrap_or("");
+    let body = serde_json::json!({"project": project}).to_string();
+    crate::operator::handle(state, headers, Bytes::from(body), "onboarding").await
 }
 
 fn expected_revision(body: &Value) -> Result<Option<u64>, ()> {
@@ -490,7 +668,7 @@ async fn onboard(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut recorded = response.body;
-    match marmot::operator_onboard(&state.vars, project, operation, replace).await {
+    match marmot::operator_onboard(&state.store, &state.vars, project, operation, replace).await {
         Ok(transport) => {
             let persisted = state.store.complete_marmot_onboarding(
                 project,
@@ -792,6 +970,10 @@ async fn root(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 
 async fn dashboard(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMap, Bytes) {
     signed(dispatch(&state, ApiRequest::Page(Page::Dashboard), None).await)
+}
+
+async fn setup_page(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMap, Bytes) {
+    signed(dispatch(&state, ApiRequest::Page(Page::Setup), None).await)
 }
 
 async fn status_page(State(state): State<Arc<AppState>>) -> (StatusCode, HeaderMap, Bytes) {

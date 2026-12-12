@@ -24,6 +24,7 @@ mod locations;
 mod marmot_client;
 mod marmot_routes;
 mod notifier;
+mod operator_route;
 mod relay;
 
 use api::{api_request, exact_response, operator_authorized, runtime_fence, schema_error};
@@ -66,7 +67,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     if req.method() == Method::Get
         && matches!(
             path.as_str(),
-            "/dashboard" | "/status" | "/v1/public/status"
+            "/dashboard" | "/setup" | "/status" | "/v1/public/status"
         )
     {
         let Ok(loaded) = read_config(&env).await else {
@@ -75,6 +76,7 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
         let settings = load_settings(|key| loaded.vars.get(key).cloned().unwrap_or_default());
         match path.as_str() {
             "/dashboard" => return exact_response(page(&settings, Page::Dashboard)),
+            "/setup" => return exact_response(page(&settings, Page::Setup)),
             "/status" => return exact_response(page(&settings, Page::Status)),
             _ if settings.public_status_page => {
                 if let Some(cached) = PUBLIC_STATUS.fresh(now_ms()) {
@@ -122,12 +124,24 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     {
         return catalog_route::handle(&mut req, &env, &db).await;
     }
+    if path.starts_with("/v1/operator") {
+        return operator_route::handle(&mut req, &env, &db).await;
+    }
     let loaded = match read_config(&env).await {
         Ok(loaded) => loaded,
         Err(_) => return Response::error("catalog_configuration_invalid", 503),
     };
     let vars = loaded.vars;
-    let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
+    let secrets = operator_route::opened_secrets(&env, &db).await;
+    let get = |key: &str| {
+        watchdog_core::operator::resolve_setting(
+            key,
+            &|name| vars.get(name).cloned().unwrap_or_default(),
+            &watchdog_core::catalog::overlay_map(),
+            &secrets,
+        )
+    };
+    let settings = load_settings(get);
     let store = D1Store::new(&db);
     let marmot = env.durable_object("MARMOT_SENDER").ok();
     let marmot_supported = marmot.is_some()
@@ -137,11 +151,11 @@ pub async fn fetch(mut req: Request, env: Env) -> Result<Response> {
     let notifier = WorkerNotifier {
         db: env.d1("DB")?,
         vars: vars.clone(),
+        secrets: secrets.clone(),
         timeout_ms: settings.timeout_ms as u64,
         deadline_ms: Cell::new(i64::MAX),
         marmot,
     };
-    let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
     if req.method() == Method::Get && path == "/v1/diagnostics/monitors" {
         let authorization = req.headers().get("authorization").ok().flatten();
         if !operator_authorized(&authorization, &get("OPERATOR_TOKEN")) {
@@ -334,17 +348,26 @@ pub async fn scheduled(event: ScheduledEvent, env: Env) -> Result<()> {
     let loaded = read_config(&env).await?;
     let catalog = loaded.catalog;
     let vars = loaded.vars;
-    let settings = load_settings(|key| vars.get(key).cloned().unwrap_or_default());
+    let secrets = operator_route::opened_secrets(&env, &db).await;
+    let get = |key: &str| {
+        watchdog_core::operator::resolve_setting(
+            key,
+            &|name| vars.get(name).cloned().unwrap_or_default(),
+            &watchdog_core::catalog::overlay_map(),
+            &secrets,
+        )
+    };
+    let settings = load_settings(get);
     let store = D1Store::new(&db);
     let notifier = WorkerNotifier {
         db: env.d1("DB")?,
         vars: vars.clone(),
+        secrets: secrets.clone(),
         timeout_ms: settings.timeout_ms as u64,
         deadline_ms: Cell::new(i64::MAX),
         marmot: env.durable_object("MARMOT_SENDER").ok(),
     };
     let http = WorkerHttp;
-    let get = |key: &str| vars.get(key).cloned().unwrap_or_default();
     let started = now_ms();
     let hourly = event.cron().starts_with("0 ");
     if hourly {
@@ -421,24 +444,34 @@ struct RuntimeConfig {
     catalog: CatalogFence,
 }
 
-fn install_catalog(revision_id: Option<i64>, source: Option<&str>) -> Result<()> {
+fn install_catalog(
+    revision_id: Option<i64>,
+    stored: Option<&str>,
+    base: Option<&str>,
+) -> Result<()> {
     let mut cache = catalog_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let active = watchdog_core::catalog::active_source();
     if let Some(installed) = cache.as_ref() {
-        if installed.revision_id == revision_id
-            && installed.source.as_deref() == source
-            && active.as_deref() == source
-        {
+        if installed.revision_id == revision_id && installed.source == active {
             return Ok(());
         }
     }
-    watchdog_core::catalog::reload(source, watchdog_core::catalog::Runtime::Cloudflare)
-        .map_err(worker::Error::RustError)?;
+    if stored == Some("") {
+        return Err(worker::Error::RustError(
+            "stored catalog revision is empty".into(),
+        ));
+    }
+    watchdog_core::catalog::reload_layered(
+        stored,
+        base,
+        watchdog_core::catalog::Runtime::Cloudflare,
+    )
+    .map_err(worker::Error::RustError)?;
     *cache = Some(InstalledCatalog {
         revision_id,
-        source: source.map(str::to_string),
+        source: watchdog_core::catalog::active_source(),
     });
     Ok(())
 }
@@ -447,12 +480,13 @@ async fn read_config(env: &Env) -> Result<RuntimeConfig> {
     let environment = environment_catalog(env)?;
     let published = published_revision(env).await?;
     let revision_id = (published.fence.revision_id != 0).then_some(published.fence.revision_id);
-    let source = crate::logic::catalog::preferred_catalog(
+    crate::logic::catalog::preferred_catalog(published.document.as_deref(), environment.as_deref())
+        .map_err(|error| worker::Error::RustError(error.into()))?;
+    install_catalog(
+        revision_id,
         published.document.as_deref(),
         environment.as_deref(),
-    )
-    .map_err(|error| worker::Error::RustError(error.to_string()))?;
-    install_catalog(revision_id, source)?;
+    )?;
     let mut vars = HashMap::new();
     let mut keys: std::collections::BTreeSet<String> =
         CONFIG_KEYS.iter().map(|s| s.to_string()).collect();
@@ -494,6 +528,7 @@ async fn read_config(env: &Env) -> Result<RuntimeConfig> {
         let canonical = config_alias(&key).unwrap_or(&key);
         vars.entry(canonical.to_string()).or_insert(value);
     }
+    vars.insert("WATCHDOG_RUNTIME".into(), "cloudflare".into());
     Ok(RuntimeConfig {
         vars,
         catalog: published.fence,

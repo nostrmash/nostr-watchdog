@@ -74,6 +74,62 @@ pub fn assert_probe_url(raw: &str, policy: UrlPolicy<'_>) -> Result<Url, UrlPoli
     Ok(url)
 }
 
+/// A URL an operator typed. It is https on port 443, has no userinfo, and is
+/// not a private, loopback, link-local, or metadata destination. The private
+/// network profile does not relax this: an operator URL is not an internal
+/// probe. Fetching it must not follow redirects. A DNS name can be checked
+/// only where the runtime pins the resolved address.
+pub fn assert_operator_url(raw: &str) -> Result<Url, UrlPolicyError> {
+    let url = Url::parse(raw).map_err(|_| UrlPolicyError {
+        message: "The monitor URL is not a valid absolute URL.",
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(UrlPolicyError {
+            message: "The monitor URL must not include credentials.",
+        });
+    }
+    if url.scheme() != "https" {
+        return Err(UrlPolicyError {
+            message: "The monitor URL must use HTTPS.",
+        });
+    }
+    if url.port().is_some() {
+        return Err(UrlPolicyError {
+            message: "The monitor URL uses a non-default port.",
+        });
+    }
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(UrlPolicyError {
+            message: "The monitor URL is missing a host.",
+        });
+    }
+    if is_metadata_host(&host) {
+        return Err(UrlPolicyError {
+            message: "The monitor URL uses a metadata endpoint.",
+        });
+    }
+    check_host(&host, false)?;
+    Ok(url)
+}
+
+/// True when the host is a DNS name. A public IP literal needs no pin.
+pub fn operator_host_is_name(host: &str) -> bool {
+    !looks_like_address(host)
+}
+
+fn is_metadata_host(host: &str) -> bool {
+    host == "metadata"
+        || host == "metadata.google.internal"
+        || host == "metadata.internal"
+        || host.ends_with(".metadata.google.internal")
+        || host.ends_with(".metadata.internal")
+}
+
 /// The destination rules every probe shares: no local, private, link-local
 /// or metadata host unless the private-network profile is on.
 fn check_host(host: &str, private_network: bool) -> Result<(), UrlPolicyError> {

@@ -119,6 +119,9 @@ pub(crate) struct ProbeContext<'a> {
     pub heartbeat: Option<&'a HeartbeatStored>,
     /// The DNS-over-HTTPS resolver for `dns` checks.
     pub dns_resolver: &'a str,
+    /// False on the Worker, which cannot pin a DNS answer. An operator URL
+    /// that is still a name is not fetched there.
+    pub pins_dns: bool,
 }
 
 /// Where an Alby Hub is and how to authenticate to it.
@@ -145,6 +148,7 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
         progress_seconds,
         heartbeat,
         dns_resolver,
+        pins_dns,
     } = *context;
     let timeout_ms = budget.default_timeout_ms;
     match monitor.kind {
@@ -191,6 +195,7 @@ pub(crate) async fn probe_monitor<H: HttpClient>(
                 spec,
                 &get(&spec.url_var),
                 private_network,
+                pins_dns,
                 budget,
                 &get,
                 http,
@@ -266,12 +271,22 @@ async fn run_http<H: HttpClient>(
     spec: &HttpCheckSpec,
     url: &str,
     private_network: bool,
+    pins_dns: bool,
     budget: ProbeBudget,
     get: &impl Fn(&str) -> String,
     http: &H,
 ) -> CheckResult {
     if url.is_empty() {
         return misconfigured("The readiness URL is not configured.", None);
+    }
+    if spec.url_var.starts_with("OPERATOR_URL_") && !pins_dns {
+        let named = url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+            .is_some_and(|host| watchdog_core::url_policy::operator_host_is_name(&host));
+        if named {
+            return misconfigured("The monitor URL needs a runtime that pins DNS.", None);
+        }
     }
     let host = url::Url::parse(url).map(|item| item.host_str().unwrap_or("").to_string());
     let Ok(host) = host else {
@@ -1438,6 +1453,7 @@ mod tests {
             &monitor.http.unwrap(),
             "https://gateway.example/health/deep",
             false,
+            true,
             ProbeBudget {
                 default_timeout_ms: 1000,
                 cycle_remaining_ms: 5000,
@@ -1462,6 +1478,7 @@ mod tests {
             &spec,
             "https://orders.example/ready",
             false,
+            true,
             ProbeBudget {
                 default_timeout_ms: 5_000,
                 cycle_remaining_ms,
@@ -1584,6 +1601,7 @@ mod tests {
                 progress_seconds: 0,
                 heartbeat: None,
                 dns_resolver: "",
+                pins_dns: true,
             },
             &http,
         )
@@ -1686,6 +1704,7 @@ mod tests {
                 progress_seconds: 0,
                 heartbeat: None,
                 dns_resolver: "",
+                pins_dns: true,
             },
             &http,
         )

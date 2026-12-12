@@ -1,7 +1,7 @@
 mod config;
 pub use config::{
-    active_source, configure, epoch, reload, validate_catalog, CatalogTrust, Runtime,
-    LIVENESS_MAX_BYTES,
+    active_source, configure, epoch, overlay_map, overlay_value, reload, reload_layered,
+    validate_catalog, CatalogTrust, Runtime, LIVENESS_MAX_BYTES,
 };
 
 use serde_json::{json, Value};
@@ -51,6 +51,17 @@ pub fn monitors() -> Vec<MonitorDefinition> {
     if let Some(monitors) = config::monitors() {
         return monitors;
     }
+    builtin_monitors()
+}
+
+/// Projects compiled into the binary. A stored operator layer is merged onto
+/// these when no catalog file is installed.
+pub fn builtin_projects() -> Vec<ProjectDefinition> {
+    PROJECTS.to_vec()
+}
+
+/// Monitors compiled into the binary. This does not read the active catalog.
+pub fn builtin_monitors() -> Vec<MonitorDefinition> {
     vec![
         http(HttpMonitor {
             kind: CheckKind::HttpJson,

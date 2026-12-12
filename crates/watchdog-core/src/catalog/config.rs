@@ -35,6 +35,7 @@ struct Snapshot {
     source: String,
     projects: Vec<ProjectDefinition>,
     monitors: Vec<MonitorDefinition>,
+    overlay: BTreeMap<String, String>,
 }
 
 fn current() -> Option<Arc<Snapshot>> {
@@ -334,10 +335,7 @@ fn valid_probe_secret(key: &str) -> bool {
                 key,
                 "READ_GATEWAY_HEALTH_TOKEN" | "PUBLISH_GATEWAY_HEALTH_TOKEN"
             ))
-        && !matches!(
-            key,
-            "MARMOT_STORAGE_KEY" | "STATUS_READER_TOKEN" | "STATUS_SIGNING_KEY"
-        )
+        && !forbidden_binding(key)
 }
 
 // The value of a target setting is sent to a resolver or opened as a
@@ -378,12 +376,18 @@ fn reject_reference(value: &str, trust: CatalogTrust<'_>) -> Result<(), String> 
 }
 
 fn valid_target_binding(key: &str) -> bool {
-    valid_binding(key)
-        && !crate::settings::CONFIG_KEYS.contains(&key)
-        && !matches!(
-            key,
-            "MARMOT_STORAGE_KEY" | "STATUS_READER_TOKEN" | "STATUS_SIGNING_KEY"
-        )
+    valid_binding(key) && !crate::settings::CONFIG_KEYS.contains(&key) && !forbidden_binding(key)
+}
+
+fn forbidden_binding(key: &str) -> bool {
+    matches!(
+        key,
+        "MARMOT_STORAGE_KEY"
+            | "STATUS_READER_TOKEN"
+            | "STATUS_SIGNING_KEY"
+            | "CATALOG_SEAL_KEY"
+            | "OPERATOR_TOKEN"
+    )
 }
 
 fn valid_label(value: &str) -> bool {
@@ -572,6 +576,9 @@ pub fn validate_catalog(
     runtime: Runtime,
     trust: CatalogTrust<'_>,
 ) -> Result<(), String> {
+    if crate::operator::is_operator_layer(raw) {
+        return crate::operator::validate_layer(raw, runtime);
+    }
     Config::parse_with(raw, runtime, trust).map(|_| ())
 }
 
@@ -704,7 +711,56 @@ fn snapshot(raw: &str, runtime: Runtime) -> Result<Snapshot, String> {
             })
             .collect(),
         monitors: config.monitors.iter().map(Monitor::definition).collect(),
+        overlay: BTreeMap::new(),
     })
+}
+
+/// Installs a stored document. A full catalog replaces the base. An operator
+/// layer is merged onto the file catalog, or onto the built-in catalog when
+/// there is no file.
+pub fn reload_layered(
+    stored: Option<&str>,
+    base: Option<&str>,
+    runtime: Runtime,
+) -> Result<(), String> {
+    let stored = stored.map(str::trim).filter(|text| !text.is_empty());
+    let Some(stored) = stored else {
+        return reload(base, runtime);
+    };
+    if !crate::operator::is_operator_layer(stored) {
+        return reload(Some(stored), runtime);
+    }
+    let (projects, monitors) = match base.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(base) => {
+            let parsed = snapshot(base, runtime)?;
+            (parsed.projects, parsed.monitors)
+        }
+        None => (super::builtin_projects(), super::builtin_monitors()),
+    };
+    let merged = crate::operator::merge(projects, monitors, stored, runtime)?;
+    let next = Snapshot {
+        source: stored.to_string(),
+        projects: merged.projects,
+        monitors: merged.monitors,
+        overlay: merged.overlay,
+    };
+    if current().is_some_and(|active| active.source == next.source) {
+        return Ok(());
+    }
+    install(Some(next));
+    Ok(())
+}
+
+/// The operator overlay for one binding, when a layer is installed.
+pub fn overlay_value(key: &str) -> Option<String> {
+    current().and_then(|active| active.overlay.get(key).cloned())
+}
+
+/// Every overlay binding. Notification lookup merges the map keys itself.
+pub fn overlay_map() -> BTreeMap<String, String> {
+    current()
+        .map(|active| active.overlay.clone())
+        .unwrap_or_default()
 }
 
 fn install(snapshot: Option<Snapshot>) {

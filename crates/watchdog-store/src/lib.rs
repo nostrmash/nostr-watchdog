@@ -8,6 +8,8 @@ mod contract;
 mod model;
 mod request;
 mod schema;
+#[cfg(feature = "seal")]
+mod seal;
 pub mod sql;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -27,6 +29,8 @@ pub use request::{
 pub use schema::{
     schema_status, MIGRATIONS, REQUIRED_COLUMNS, REQUIRED_INDEXES, REQUIRED_TABLES, SCHEMA_VERSION,
 };
+#[cfg(feature = "seal")]
+pub use seal::{open_secret, seal_secret};
 pub use sql::outbox::SETTLEMENT_PREDICATE;
 #[cfg(feature = "sqlite")]
-pub use sqlite::{CatalogSession, SqliteStore};
+pub use sqlite::{CatalogSession, SealedCredentialRow, SqliteStore};

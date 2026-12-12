@@ -23,7 +23,7 @@ use crate::request::{
 use crate::{sql, OperationalStore};
 
 mod catalog;
-pub use catalog::CatalogSession;
+pub use catalog::{CatalogSession, SealedCredentialRow};
 mod heartbeat;
 mod history;
 mod incident;

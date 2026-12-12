@@ -79,8 +79,12 @@ pub fn reload_preferred(
         return reload_catalog(vars);
     }
     let before = watchdog_core::catalog::active_source();
-    let source = preferred_catalog(vars, stored)?;
-    watchdog_core::catalog::reload(source.as_deref(), watchdog_core::catalog::Runtime::Native)?;
+    let base = catalog_source(vars)?;
+    watchdog_core::catalog::reload_layered(
+        stored,
+        base.as_deref(),
+        watchdog_core::catalog::Runtime::Native,
+    )?;
     Ok(watchdog_core::catalog::active_source().as_deref() != before.as_deref())
 }
 

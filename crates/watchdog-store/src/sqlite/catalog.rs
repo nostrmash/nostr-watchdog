@@ -5,10 +5,7 @@
 //! same generation cannot both succeed. A credential secret is sealed with
 //! ChaCha20-Poly1305 under the caller-supplied key and is not written as text.
 
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use sha2::{Digest, Sha256};
 use watchdog_core::catalog::Runtime;
 use watchdog_core::catalog_book::AuditRow;
 use watchdog_core::catalog_book::{
@@ -17,10 +14,21 @@ use watchdog_core::catalog_book::{
 
 use super::SqliteStore;
 use crate::model::StoreError;
+use crate::seal::{open_secret, seal_secret};
 
 pub struct CatalogSession {
     pub book: CatalogBook,
     generation: i64,
+}
+
+/// A credential as it is stored. The ciphertext is sealed. This is the backup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedCredentialRow {
+    pub id: String,
+    pub project_id: String,
+    pub nonce_hex: String,
+    pub ciphertext_hex: String,
+    pub usable: bool,
 }
 
 impl SqliteStore {
@@ -50,6 +58,35 @@ impl SqliteStore {
         document
             .map(Some)
             .ok_or_else(|| StoreError::Database("catalog head names a missing revision".into()))
+    }
+
+    /// Sealed credential rows. The plaintext is not opened.
+    pub fn sealed_credentials(&self) -> Result<Vec<SealedCredentialRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, project_id, nonce, ciphertext, usable FROM catalog_credentials ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut sealed = Vec::new();
+        for row in rows {
+            let (id, project_id, nonce, ciphertext, usable) = row?;
+            sealed.push(SealedCredentialRow {
+                id,
+                project_id,
+                nonce_hex: nonce.map(hex::encode).unwrap_or_default(),
+                ciphertext_hex: ciphertext.map(hex::encode).unwrap_or_default(),
+                usable: usable == 1,
+            });
+        }
+        Ok(sealed)
     }
 
     pub fn open_catalog(&self, key: &[u8; 32]) -> Result<CatalogSession, StoreError> {
@@ -411,49 +448,6 @@ impl SqliteStore {
 enum SelfHostedChange<'a> {
     Publish { document: &'a str },
     Rollback { revision_id: u64 },
-}
-
-fn seal_secret(key: &[u8; 32], id: &str, secret: &str) -> Result<([u8; 12], Vec<u8>), StoreError> {
-    let mut digest = Sha256::new();
-    digest.update(b"watchdog-catalog-credential-v1");
-    digest.update(id.as_bytes());
-    digest.update(secret.as_bytes());
-    let hashed = digest.finalize();
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&hashed[..12]);
-    let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| StoreError::Invalid)?;
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: secret.as_bytes(),
-                aad: id.as_bytes(),
-            },
-        )
-        .map_err(|_| StoreError::Invalid)?;
-    Ok((nonce, ciphertext))
-}
-
-fn open_secret(
-    key: &[u8; 32],
-    id: &str,
-    nonce: &[u8],
-    ciphertext: &[u8],
-) -> Result<String, StoreError> {
-    if nonce.len() != 12 {
-        return Err(StoreError::Invalid);
-    }
-    let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| StoreError::Invalid)?;
-    let plain = cipher
-        .decrypt(
-            Nonce::from_slice(nonce),
-            Payload {
-                msg: ciphertext,
-                aad: id.as_bytes(),
-            },
-        )
-        .map_err(|_| StoreError::Invalid)?;
-    String::from_utf8(plain).map_err(|_| StoreError::Invalid)
 }
 
 fn i64_from_u64(value: u64) -> Result<i64, StoreError> {

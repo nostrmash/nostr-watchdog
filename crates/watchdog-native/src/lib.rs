@@ -10,6 +10,7 @@ pub mod loops;
 pub mod marmot;
 pub mod net;
 pub mod notifier;
+pub mod operator;
 mod primal;
 pub mod relay;
 pub mod routes;

@@ -123,7 +123,14 @@ pub fn email_request(
         ("user-agent", "nostr-watchdog".to_string()),
         ("x-watchdog-delivery", message.id.to_string()),
     ];
-    if let Some(token) = email_token(&get("EMAIL_SUBMIT_TOKEN")) {
+    let upper = project_id.to_ascii_uppercase().replace('-', "_");
+    let specific = get(&format!("EMAIL_SUBMIT_TOKEN_{upper}"));
+    let token_raw = if specific.is_empty() {
+        get("EMAIL_SUBMIT_TOKEN")
+    } else {
+        specific
+    };
+    if let Some(token) = email_token(&token_raw) {
         headers.push(("authorization", format!("Bearer {token}")));
     }
     Ok(WebhookRequest {

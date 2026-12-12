@@ -1215,3 +1215,168 @@ async fn an_operator_publishes_and_rolls_back_a_catalog_without_a_restart() {
         StatusCode::BAD_REQUEST
     );
 }
+
+const SEAL_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[tokio::test]
+async fn an_operator_configures_a_project_without_replacing_builtin_monitors() {
+    let open = Server::start(&[]).await;
+    assert_eq!(
+        open.post(
+            "/v1/operator/projects",
+            Some(OPERATOR),
+            json!({"id":"orders","name":"Orders"})
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let server = Server::start(&[
+        ("CATALOG_SEAL_KEY", SEAL_KEY),
+        ("STATUS_READ_TOKEN", "status-reader-token-0001"),
+    ])
+    .await;
+    let _restore = RestoreBuiltin;
+    for path in [
+        "/v1/operator/projects",
+        "/v1/operator/monitors",
+        "/v1/operator/routes",
+        "/v1/operator/credentials/generate",
+        "/v1/operator/credentials/import",
+        "/v1/operator/catalog/import",
+    ] {
+        assert_eq!(
+            server
+                .post(path, Some("status-reader-token-0001"), json!({}))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+        assert_eq!(
+            server.post(path, None, json!({})).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for path in [
+        "/v1/operator/catalog",
+        "/v1/operator/revisions",
+        "/v1/operator/credentials",
+        "/v1/operator/onboarding?project=orders",
+    ] {
+        assert_eq!(
+            server
+                .get(path, Some("status-reader-token-0001"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+
+    let created = server
+        .post(
+            "/v1/operator/projects",
+            Some(OPERATOR),
+            json!({"id":"orders","name":"Orders"}),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let revision = body(created).await["revision"].as_u64().unwrap();
+    let added = server
+        .post(
+            "/v1/operator/monitors",
+            Some(OPERATOR),
+            json!({
+                "id": "orders-api",
+                "project": "orders",
+                "name": "Orders API",
+                "url": "https://1.1.1.1/health",
+                "expectedRevision": revision
+            }),
+        )
+        .await;
+    assert_eq!(added.status(), StatusCode::OK);
+    let revision = body(added).await["revision"].as_u64().unwrap();
+    let rejected = server
+        .post(
+            "/v1/operator/monitors",
+            Some(OPERATOR),
+            json!({
+                "id": "orders-meta",
+                "project": "orders",
+                "name": "Metadata",
+                "url": "https://169.254.169.254/",
+                "expectedRevision": revision
+            }),
+        )
+        .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let generated = server
+        .post(
+            "/v1/operator/credentials/generate",
+            Some(OPERATOR),
+            json!({"project":"orders","purpose":"nostr_sender","attach":true,"expectedRevision":revision}),
+        )
+        .await;
+    assert_eq!(generated.status(), StatusCode::OK);
+    let generated = body(generated).await;
+    let text = generated.to_string();
+    assert!(!text.contains("nsec1"));
+    assert_eq!(generated["publicKey"].as_str().unwrap().len(), 64);
+    let document = server.get("/v1/operator/catalog", Some(OPERATOR)).await;
+    let document = body(document).await;
+    assert!(!document.to_string().contains("nsec1"));
+    let ids: Vec<_> = watchdog_core::catalog::monitors()
+        .into_iter()
+        .map(|monitor| monitor.id.to_string())
+        .collect();
+    assert!(ids.iter().any(|id| id == "sfs-web"));
+    assert!(ids.iter().any(|id| id == "orders-api"));
+
+    let paused = server
+        .post(
+            "/v1/operator/monitors/pause",
+            Some(OPERATOR),
+            json!({"id":"orders-api","expectedRevision": generated["revision"].as_u64().unwrap()}),
+        )
+        .await;
+    assert_eq!(paused.status(), StatusCode::OK);
+    assert_eq!(
+        watchdog_core::catalog::overlay_value("OPERATOR_ON_ORDERS_API").as_deref(),
+        Some("false")
+    );
+    let backup = server
+        .post("/v1/operator/credentials/backup", Some(OPERATOR), json!({}))
+        .await;
+    assert_eq!(backup.status(), StatusCode::OK);
+    let backup = body(backup).await;
+    assert!(!backup.to_string().contains("nsec1"));
+    let id = generated["id"].as_str().unwrap();
+    let revoked = server
+        .post(
+            "/v1/operator/credentials/revoke",
+            Some(OPERATOR),
+            json!({"id": id}),
+        )
+        .await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let recovered = server
+        .post("/v1/operator/credentials/recover", Some(OPERATOR), backup)
+        .await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let credentials = body(server.get("/v1/operator/credentials", Some(OPERATOR)).await).await;
+    let row = credentials["credentials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    assert_eq!(row["usable"], false);
+    assert!(!credentials.to_string().contains("nsec1"));
+    let setup = server.get("/setup", None).await;
+    assert_eq!(setup.status(), StatusCode::OK);
+    let html = setup.text().await.unwrap();
+    assert!(html.contains("data-view=\"setup\""));
+    assert!(html.contains("does not send a test alert"));
+}
