@@ -661,6 +661,8 @@ pub struct NostrRelaySpec {
     pub require_nips: Vec<u64>,
     /// A passing document slower than this is degraded.
     pub max_latency_ms: Option<i64>,
+    /// When set, the relay's AUTH observation must match. `None` records it.
+    pub expect_auth: Option<bool>,
 }
 
 /// A Blossom blob check. `sha256_var` names the expected digest.

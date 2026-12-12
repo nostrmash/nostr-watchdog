@@ -80,7 +80,9 @@ fn first_check(kind: IncidentKind, probe: CheckKind) -> &'static str {
         (_, CheckKind::PrimalWs) => {
             "Check the public Primal cache socket and the stored note it returns."
         }
-        (_, CheckKind::NostrRelay) => "Check the relay information document.",
+        (_, CheckKind::NostrRelay) => {
+            "Check the relay information document and that a read-only subscription reaches EOSE."
+        }
         (_, CheckKind::Blossom) => "Check that the blob is reachable and its SHA-256 matches.",
     }
 }

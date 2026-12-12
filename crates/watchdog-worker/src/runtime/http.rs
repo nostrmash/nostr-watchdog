@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use futures_util::{future::Either, StreamExt};
 use serde_json::Value;
-use watchdog_engine::{ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse};
+use watchdog_engine::{
+    ConnectRequest, HttpClient, PrimalSocket, ProbeRequest, ProbeResponse, RelaySubscription,
+};
 use worker::{
     AbortController, Delay, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Result,
     Socket,
@@ -67,6 +69,17 @@ impl HttpClient for WorkerHttp {
         crate::primal::WorkerPrimal
             .converse(url, note_id, timeout)
             .await
+    }
+
+    async fn relay_subscribe(
+        &self,
+        url: &str,
+        timeout: Duration,
+        allow_private: bool,
+    ) -> std::result::Result<RelaySubscription, String> {
+        let _ = allow_private;
+        let timeout_ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
+        super::relay::read_subscription(url, timeout_ms).await
     }
 }
 

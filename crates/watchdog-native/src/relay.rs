@@ -13,8 +13,9 @@ use tokio_tungstenite::{
     client_async_tls_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream,
 };
 use url::Url;
+use watchdog_core::protocol::{note_relay_frame, subscription_request, RelayProgress};
 use watchdog_core::url_policy::workers_websocket_url;
-use watchdog_engine::{InboxFrames, RelayIo};
+use watchdog_engine::{InboxFrames, RelayIo, RelaySubscription};
 use watchdog_notify::{
     auth_event_id, auth_frame, parse_relay_frame, AuthPolicy, AuthSession, RelayControl,
     SessionStep,
@@ -55,7 +56,7 @@ pub async fn query_inbox(
     timeout_ms: i64,
 ) -> Result<InboxFrames, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
-    let socket = connect(relay, deadline).await?;
+    let socket = connect(relay, false, deadline).await?;
     // Discovery never signs, even when the caller has a key.
     let _ = signer;
     query_inbox_on(socket, author, deadline).await
@@ -133,8 +134,67 @@ pub async fn publish(
     timeout_ms: i64,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
-    let socket = connect(relay, deadline).await?;
+    let socket = connect(relay, false, deadline).await?;
     publish_on(socket, relay, event_json, signer, deadline).await
+}
+
+/// Reads one public subscription. The socket is not authenticated and no event is published.
+pub async fn read_relay_subscription(
+    relay: &str,
+    allow_private: bool,
+    timeout_ms: i64,
+) -> Result<RelaySubscription, String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
+    let socket = connect(relay, allow_private, deadline).await?;
+    subscription_on(socket, deadline).await
+}
+
+async fn subscription_on<S>(
+    mut socket: WebSocketStream<S>,
+    deadline: Instant,
+) -> Result<RelaySubscription, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let sub = uuid_like();
+    let request = subscription_request(&sub);
+    let started = Instant::now();
+    send_text(&mut socket, &request, deadline).await?;
+    let mut progress = RelayProgress::default();
+    let mut total = 0usize;
+    let read = async {
+        while let Some(message) = socket.next().await {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let message = message.map_err(|_| "relay_malformed".to_string())?;
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+            let Message::Text(text) = message else {
+                continue;
+            };
+            total = total.saturating_add(text.len());
+            if total > MAX_SESSION_BYTES {
+                return Err("relay_response_too_large".to_string());
+            }
+            if note_relay_frame(&mut progress, &sub, &text) {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let read = timeout_until(deadline, read).await;
+    let latency_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let _ = send_text(&mut socket, &format!("[\"CLOSE\",\"{sub}\"]"), deadline).await;
+    let _ = timeout_until(deadline, socket.close(None)).await;
+    if let Ok(Err(error)) = read {
+        return Err(error);
+    }
+    Ok(RelaySubscription {
+        progress,
+        latency_ms,
+    })
 }
 
 /// The publication on an open socket. `relay` is the URL an AUTH event names.
@@ -234,6 +294,7 @@ where
 /// Opens a TLS socket to a relay that passes the outbound policy.
 async fn connect(
     relay: &str,
+    allow_private: bool,
     deadline: Instant,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
     let https = workers_websocket_url(relay).map_err(|error| error.message.to_string())?;
@@ -247,7 +308,7 @@ async fn connect(
     let remaining = deadline.saturating_duration_since(Instant::now());
     let address = timeout_until(
         deadline,
-        crate::net::resolve_pinned(&host, port, false, remaining),
+        crate::net::resolve_pinned(&host, port, allow_private, remaining),
     )
     .await??;
     let stream = timeout_until(deadline, TcpStream::connect(address))
@@ -596,6 +657,34 @@ mod tests {
                 query_inbox(relay, AUTHOR, None, 500).await.is_err(),
                 "{relay}"
             );
+            assert!(
+                read_relay_subscription(relay, false, 500).await.is_err(),
+                "{relay}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_subscription_reaches_eose_without_publishing_or_signing() {
+        let (client, server) = relay(|mut socket| async move {
+            let request = read(&mut socket).await;
+            assert_eq!(request[0], "REQ");
+            assert_eq!(request[2]["limit"], 1);
+            let sub = request[1].as_str().unwrap().to_string();
+            write(&mut socket, json!(["AUTH", "challenge"])).await;
+            write(
+                &mut socket,
+                json!(["EVENT", sub, {"id": "one", "kind": 1, "content": ""}]),
+            )
+            .await;
+            write(&mut socket, json!(["EOSE", sub])).await;
+            assert_eq!(read(&mut socket).await[0], "CLOSE");
+        })
+        .await;
+        let result = subscription_on(client, soon()).await.unwrap();
+        server.await.unwrap();
+        assert!(result.progress.eose);
+        assert!(result.progress.auth_challenged);
+        assert!(!result.progress.malformed);
     }
 }
