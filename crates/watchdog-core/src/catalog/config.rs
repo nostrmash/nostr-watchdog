@@ -6,9 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    CheckKind, DependencyCheck, DnsCheckSpec, DnsRecordType, HttpCheckSpec, JsonPredicate,
-    LivenessFallback, MonitorDefinition, NetCheckSpec, ProjectDefinition, Severity, TcpCheckSpec,
-    TlsCheckSpec,
+    BlossomSpec, CheckKind, DependencyCheck, DnsCheckSpec, DnsRecordType, HttpCheckSpec,
+    JsonPredicate, LivenessFallback, MonitorDefinition, NetCheckSpec, NostrRelaySpec,
+    ProjectDefinition, Severity, TcpCheckSpec, TlsCheckSpec,
 };
 
 /// Where the catalog will run. Some check kinds need a runtime that can open
@@ -89,6 +89,8 @@ struct Monitor {
     tcp: Option<Tcp>,
     dns: Option<Dns>,
     tls: Option<Tls>,
+    relay: Option<Relay>,
+    blossom: Option<Blossom>,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
@@ -100,6 +102,8 @@ enum Kind {
     Dns,
     TlsExpiry,
     SignedHeartbeat,
+    NostrRelay,
+    Blossom,
 }
 
 impl Kind {
@@ -111,6 +115,8 @@ impl Kind {
             Self::Dns => "dns",
             Self::TlsExpiry => "tls_expiry",
             Self::SignedHeartbeat => "signed_heartbeat",
+            Self::NostrRelay => "nostr_relay",
+            Self::Blossom => "blossom",
         }
     }
 }
@@ -157,6 +163,23 @@ struct Tls {
     address_var: String,
     #[serde(default = "default_warn_days")]
     warn_days: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Relay {
+    url_var: String,
+    #[serde(default)]
+    require_nips: Vec<u64>,
+    max_latency_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Blossom {
+    url_var: String,
+    sha256_var: String,
+    max_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -428,6 +451,8 @@ impl Config {
                 (m.tcp.is_some(), m.kind == Kind::Tcp),
                 (m.dns.is_some(), m.kind == Kind::Dns),
                 (m.tls.is_some(), m.kind == Kind::TlsExpiry),
+                (m.relay.is_some(), m.kind == Kind::NostrRelay),
+                (m.blossom.is_some(), m.kind == Kind::Blossom),
             ];
             if sections.iter().any(|(present, wanted)| present != wanted) {
                 return Err(format!(
@@ -465,19 +490,32 @@ impl Config {
             }
             let target =
                 |binding: &String| accept_target(binding, trust) && !senders.contains(binding);
-            let valid_net = m.tcp.as_ref().is_none_or(|tcp| {
-                target(&tcp.address_var)
-                    && tcp
-                        .timeout_ms
-                        .is_none_or(|timeout| (100..=10_000).contains(&timeout))
-            }) && m.dns.as_ref().is_none_or(|dns| {
-                target(&dns.name_var)
-                    && dns.expected.len() <= 16
-                    && dns.expected.iter().all(|value| valid_label(value))
-            }) && m
-                .tls
-                .as_ref()
-                .is_none_or(|tls| target(&tls.address_var) && (1..=365).contains(&tls.warn_days));
+            let valid_net =
+                m.tcp.as_ref().is_none_or(|tcp| {
+                    target(&tcp.address_var)
+                        && tcp
+                            .timeout_ms
+                            .is_none_or(|timeout| (100..=10_000).contains(&timeout))
+                }) && m.dns.as_ref().is_none_or(|dns| {
+                    target(&dns.name_var)
+                        && dns.expected.len() <= 16
+                        && dns.expected.iter().all(|value| valid_label(value))
+                }) && m.tls.as_ref().is_none_or(|tls| {
+                    target(&tls.address_var) && (1..=365).contains(&tls.warn_days)
+                }) && m.relay.as_ref().is_none_or(|relay| {
+                    target(&relay.url_var)
+                        && relay.require_nips.len() <= 16
+                        && relay.require_nips.iter().all(|nip| *nip <= 10_000)
+                        && relay
+                            .max_latency_ms
+                            .is_none_or(|limit| (1..=60_000).contains(&limit))
+                }) && m.blossom.as_ref().is_none_or(|blob| {
+                    target(&blob.url_var)
+                        && target(&blob.sha256_var)
+                        && blob
+                            .max_bytes
+                            .is_none_or(|limit| (1_024..=1_048_576).contains(&limit))
+                });
             if !valid_net {
                 return Err(format!(
                     "invalid {} settings for monitor {}",
@@ -516,6 +554,13 @@ impl Config {
             if let Some(tls) = &monitor.tls {
                 names.push(tls.address_var.as_str());
             }
+            if let Some(relay) = &monitor.relay {
+                names.push(relay.url_var.as_str());
+            }
+            if let Some(blob) = &monitor.blossom {
+                names.push(blob.url_var.as_str());
+                names.push(blob.sha256_var.as_str());
+            }
         }
         names
     }
@@ -541,6 +586,8 @@ impl Monitor {
             Kind::Dns => CheckKind::Dns,
             Kind::TlsExpiry => CheckKind::TlsExpiry,
             Kind::SignedHeartbeat => CheckKind::SignedHeartbeat,
+            Kind::NostrRelay => CheckKind::NostrRelay,
+            Kind::Blossom => CheckKind::Blossom,
         };
         let http = self.http.as_ref().map(|spec| HttpCheckSpec {
             url_var: text(&spec.url_var),
@@ -603,6 +650,16 @@ impl Monitor {
                 })
             })
         };
+        let nostr = self.relay.as_ref().map(|relay| NostrRelaySpec {
+            url_var: text(&relay.url_var),
+            require_nips: relay.require_nips.clone(),
+            max_latency_ms: relay.max_latency_ms,
+        });
+        let blossom = self.blossom.as_ref().map(|blob| BlossomSpec {
+            url_var: text(&blob.url_var),
+            sha256_var: text(&blob.sha256_var),
+            max_bytes: blob.max_bytes.unwrap_or(262_144),
+        });
         MonitorDefinition {
             id: text(&self.id),
             project_id: text(&self.project),
@@ -620,6 +677,8 @@ impl Monitor {
             runbook_path: text(&self.runbook_path),
             http,
             net,
+            nostr,
+            blossom,
             version_vendor: None,
             public: self.public,
         }
@@ -937,6 +996,34 @@ mod tests {
         );
         assert!(!quiet.incident_on_degraded);
         assert!(definition("signed_heartbeat", "", Runtime::Native).incident_on_degraded);
+
+        let relay = definition(
+            "nostr_relay",
+            r#""relay": {"urlVar": "RELAY_URL", "requireNips": [1, 11], "maxLatencyMs": 800}"#,
+            Runtime::Cloudflare,
+        );
+        assert_eq!(
+            relay.nostr,
+            Some(NostrRelaySpec {
+                url_var: "RELAY_URL".into(),
+                require_nips: vec![1, 11],
+                max_latency_ms: Some(800),
+            })
+        );
+        assert!(relay.blossom.is_none() && relay.http.is_none());
+        let blob = definition(
+            "blossom",
+            r#""blossom": {"urlVar": "BLOB_URL", "sha256Var": "BLOB_SHA256"}"#,
+            Runtime::Native,
+        );
+        assert_eq!(
+            blob.blossom,
+            Some(BlossomSpec {
+                url_var: "BLOB_URL".into(),
+                sha256_var: "BLOB_SHA256".into(),
+                max_bytes: 262_144,
+            })
+        );
     }
 
     #[test]
