@@ -27,7 +27,28 @@ fn a_rejected_file_leaves_the_running_catalog() {
     assert!(!watchdog_native::config::reload_catalog(&file).unwrap());
 
     fs::write(&path, "{").unwrap();
-    assert!(watchdog_native::config::reload_catalog(&file).is_err());
+    let error = watchdog_native::config::reload_catalog(&file).unwrap_err();
+    assert!(!error.contains(EXAMPLE), "{error}");
+    assert!(catalog::monitors()
+        .iter()
+        .any(|monitor| monitor.id == "orders-api"));
+
+    // A pasted key is an invalid binding. The refusal names the rule, not the key.
+    let secret = "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+    fs::write(&path, EXAMPLE.replace("ORDERS_BOT_NSEC", secret)).unwrap();
+    let error = watchdog_native::config::reload_catalog(&file).unwrap_err();
+    assert!(!error.contains("nsec1"), "{error}");
+    assert!(!error.contains(secret), "{error}");
+    assert!(catalog::monitors()
+        .iter()
+        .any(|monitor| monitor.id == "orders-api"));
+
+    fs::write(&path, EXAMPLE.replace("\"version\": 1", "\"version\": 2")).unwrap();
+    let error = watchdog_native::config::reload_catalog(&file).unwrap_err();
+    assert_eq!(
+        error,
+        "catalog requires version 1 and nonempty projects and monitors"
+    );
     assert!(catalog::monitors()
         .iter()
         .any(|monitor| monitor.id == "orders-api"));

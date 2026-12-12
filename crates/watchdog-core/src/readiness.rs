@@ -364,4 +364,79 @@ mod tests {
         });
         assert_eq!(configured, ("healthy", false));
     }
+
+    #[test]
+    fn telegram_states_match_the_readiness_table() {
+        let state = |facts: TelegramFacts| assess_telegram(facts);
+        assert_eq!(
+            state(TelegramFacts {
+                token_present: true,
+                chat_map: ChatMap::Absent,
+                route_requested: false,
+                emergency_disable: false,
+                last_send: TelegramSend::None,
+            }),
+            ("intentionally_disabled", false)
+        );
+        assert_eq!(
+            state(TelegramFacts {
+                token_present: false,
+                chat_map: ChatMap::Invalid,
+                route_requested: true,
+                emergency_disable: false,
+                last_send: TelegramSend::None,
+            }),
+            ("requested_but_unconfigured", true)
+        );
+        assert_eq!(
+            state(TelegramFacts {
+                token_present: true,
+                chat_map: ChatMap::Invalid,
+                route_requested: true,
+                emergency_disable: false,
+                last_send: TelegramSend::Accepted,
+            }),
+            ("invalid_configuration", true)
+        );
+        assert_eq!(
+            state(TelegramFacts {
+                token_present: true,
+                chat_map: ChatMap::Valid,
+                route_requested: true,
+                emergency_disable: false,
+                last_send: TelegramSend::None,
+            }),
+            ("configured_unverified", false)
+        );
+        assert_eq!(
+            state(TelegramFacts {
+                token_present: true,
+                chat_map: ChatMap::Valid,
+                route_requested: true,
+                emergency_disable: false,
+                last_send: TelegramSend::Failed,
+            }),
+            ("degraded", false)
+        );
+        assert_eq!(
+            state(TelegramFacts {
+                token_present: true,
+                chat_map: ChatMap::Valid,
+                route_requested: true,
+                emergency_disable: false,
+                last_send: TelegramSend::Rejected,
+            }),
+            ("unavailable", true)
+        );
+        assert_eq!(
+            state(TelegramFacts {
+                token_present: true,
+                chat_map: ChatMap::Valid,
+                route_requested: true,
+                emergency_disable: true,
+                last_send: TelegramSend::Accepted,
+            }),
+            ("unavailable", true)
+        );
+    }
 }
