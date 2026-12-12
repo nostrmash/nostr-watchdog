@@ -290,6 +290,7 @@
     ["marmot", "Marmot group"],
     ["telegram", "Telegram"],
     ["webhook", "Webhook"],
+    ["email", "Email"],
     ["secondary_webhook", "Secondary webhook"],
   ];
 

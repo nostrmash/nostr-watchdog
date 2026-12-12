@@ -139,7 +139,9 @@ pub fn webhook_map_name(destination: Destination) -> Option<&'static str> {
     match destination {
         Destination::Webhook => Some("WEBHOOKS"),
         Destination::SecondaryWebhook => Some("SECONDARY_WEBHOOKS"),
-        Destination::Nostr | Destination::Telegram | Destination::Marmot => None,
+        Destination::Nostr | Destination::Telegram | Destination::Marmot | Destination::Email => {
+            None
+        }
     }
 }
 
@@ -650,6 +652,7 @@ mod tests {
             Destination::Nostr,
             Destination::Marmot,
             Destination::Telegram,
+            Destination::Email,
         ] {
             assert_eq!(webhook_map_name(destination), None);
             assert!(!webhook_configured_for(&get, destination, "orders"));
